@@ -4,6 +4,8 @@
   VISE plugin for native first-person camera. Open the camera menu on gamepad and press <strong>Y</strong> on the first-person prompt. Horizontal first-person FOV is read from a sidecar ini.
 </p>
 
+PortWatch listing assets: [`docs/portwatch/`](docs/portwatch/).
+
 ---
 
 ## Disclaimer
@@ -27,8 +29,7 @@ GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships 
 
 ### Install ![Static Badge](https://img.shields.io/badge/Easiest-o)
 
-1. Download **`NativeFirstPerson-vX.Y.Z.zip`** from [Releases](https://github.com/0xAuro/NativeFirstPerson/releases) (easiest — match the release version), extract `NativeFirstPerson.asi` and `NativeFirstPerson.ini` into the host `plugins/` directory next to your other VISE modules.
-   Or download those two files separately from the same release and copy them there.
+1. Download **`NativeFirstPerson-vX.Y.Z.zip`** from [Releases](https://github.com/0xAuro/NativeFirstPerson/releases) (match the release version), extract `NativeFirstPerson.asi` and `NativeFirstPerson.ini` into the host `plugins/` directory next to your other VISE modules.
 
 No Rust or `cargo` needed.
 

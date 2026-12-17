@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- GitHub Releases ship only `NativeFirstPerson-v{version}.zip` (no loose `.asi` / `.ini` assets).
+
 ## [0.1.1] - 2026-12-16
 
 Same intended ship as `0.1.0`: Windows VISE plugin build with `NativeFirstPerson.asi`, example `NativeFirstPerson.ini`, and `NativeFirstPerson-v0.1.1.zip` release assets.

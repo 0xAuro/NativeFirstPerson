@@ -150,9 +150,8 @@ jobs:
             echo
             echo "### Install"
             echo
-            echo "1. **Easiest:** download \`NativeFirstPerson-v${VER}.zip\` from the assets below, extract \`NativeFirstPerson.asi\` and \`NativeFirstPerson.ini\` into the host **\`plugins/\`** folder (alongside other VISE modules)."
-            echo "2. Or download \`NativeFirstPerson.asi\` and \`NativeFirstPerson.ini\` separately and place both in **\`plugins/\`**."
-            echo "3. Edit \`NativeFirstPerson.ini\` if you want non-default horizontal FOV values."
+            echo "1. Download \`NativeFirstPerson-v${VER}.zip\` from the assets below, extract \`NativeFirstPerson.asi\` and \`NativeFirstPerson.ini\` into the host **\`plugins/\`** folder (alongside other VISE modules)."
+            echo "2. Edit \`NativeFirstPerson.ini\` if you want non-default horizontal FOV values."
             echo
             if [[ -n "${CHANGELOG_SECTION}" ]]; then
               echo "## Changelog"
@@ -186,12 +185,22 @@ jobs:
             echo "_Full history: [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CHANGELOG.md)_"
           } > /tmp/release-notes.md
 
+          delete_loose_release_assets() {
+            for name in NativeFirstPerson.asi NativeFirstPerson.ini; do
+              if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxq "$name"; then
+                gh release delete-asset "$TAG" "$name" -y
+              fi
+            done
+          }
+
           if [[ "${{ steps.ver.outputs.release_exists }}" == "true" ]]; then
-            gh release upload "$TAG" "$ZIP" "$ASI" "$INI" --clobber
+            delete_loose_release_assets
+            gh release upload "$TAG" "$ZIP" --clobber
+            delete_loose_release_assets
             gh release edit "$TAG" --notes-file /tmp/release-notes.md
             exit 0
           fi
 
-          gh release create "$TAG" "$ZIP" "$ASI" "$INI" \
+          gh release create "$TAG" "$ZIP" \
             --title "NativeFirstPerson ${VER}" \
             --notes-file /tmp/release-notes.md
