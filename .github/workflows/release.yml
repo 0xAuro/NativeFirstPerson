@@ -115,7 +115,8 @@ jobs:
           SHA="${SHA//$'\r'/}"
           test -n "$SHA"
 
-          PREV="$(git tag -l 'v*' --sort=-version:refname | grep -v "^${TAG}$" | head -n1 || true)"
+          PREV="$(gh api "repos/${GITHUB_REPOSITORY}/tags" --paginate --jq '.[].name' \
+            | grep -E '^v[0-9]' | grep -vx "${TAG}" | sort -Vr | head -n1 || true)"
 
           CHANGELOG_SECTION=""
           if [[ -f CHANGELOG.md ]]; then
