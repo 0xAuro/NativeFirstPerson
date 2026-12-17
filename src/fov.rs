@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::hooks::{CLASS_IN_VEHICLE, CLASS_ON_FOOT};
+use crate::hooks::{rel32_call_target, CLASS_IN_VEHICLE, CLASS_ON_FOOT};
 use crate::fov_sync;
 use crate::log;
 use larp_loader::callhook::{self, Regs};
@@ -181,7 +181,7 @@ pub unsafe fn install(base: usize) -> bool {
 
     let site = base + PUBLISH_CALL;
     let call = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
-    let Some(publish) = callhook::call_target(call, site) else {
+    let Some(publish) = rel32_call_target(call, site) else {
         log::line(&format!(
             "NativeFirstPerson: FOV hook failed: no call at title+{PUBLISH_CALL:#x} (bytes {call:02x?})"
         ));

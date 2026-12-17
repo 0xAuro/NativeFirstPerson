@@ -163,6 +163,16 @@ pub unsafe fn find_title_base() -> Option<usize> {
     None
 }
 
+/// Resolved `call rel32` destination for `site`, if those five bytes are a call.
+/// vodka `larp-loader` v0.7.6 inlines this in `is_call_to` but does not export `call_target`.
+pub(crate) fn rel32_call_target(code: &[u8], site: usize) -> Option<usize> {
+    if code.len() < 5 || code[0] != 0xE8 {
+        return None;
+    }
+    let rel = i32::from_le_bytes([code[1], code[2], code[3], code[4]]);
+    Some((site as i64 + 5 + i64::from(rel)) as usize)
+}
+
 fn call_targets(site: usize, target: usize) -> bool {
     let code = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
     larp_loader::callhook::is_call_to(code, site, target)
