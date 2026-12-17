@@ -10,13 +10,27 @@
 
 ---
 
+<p align="center">
+  <img alt="GitHub Downloads (all assets, all releases)" src="https://img.shields.io/github/downloads/0xAuro/NativeFirstPerson/total?label=Total%20Downloads&style=for-the-badge">
+  <!-- NFP_RELEASE_DOWNLOAD_BADGE_START --><img alt="GitHub Downloads (specific asset, latest release)" src="https://img.shields.io/github/downloads/0xAuro/NativeFirstPerson/latest/NativeFirstPerson-v0.1.1.zip?displayAssetName=false&style=for-the-badge&link=https%3A%2F%2Fgithub.com%2F0xAuro%2FNativeFirstPerson%2Freleases%2Ftag%2Fv0.1.1"><!-- NFP_RELEASE_DOWNLOAD_BADGE_END -->
+  <img alt="GitHub Issues" src="https://img.shields.io/github/issues/0xAuro/NativeFirstPerson?style=for-the-badge">
+  <img alt="GitHub Last Commit" src="https://img.shields.io/github/last-commit/0xAuro/NativeFirstPerson?style=for-the-badge">
+  <img alt="GitHub Release Version" src="https://img.shields.io/github/v/release/0xAuro/NativeFirstPerson?style=for-the-badge">
+</p>
+
+<p align="center">
+  <img alt="GitHub repo size" src="https://img.shields.io/github/repo-size/0xAuro/NativeFirstPerson?style=for-the-badge">
+  <img alt="GitHub License" src="https://img.shields.io/github/license/0xAuro/NativeFirstPerson?label=License&style=for-the-badge&logo=gnu&logoColor=white">
+  <img alt="GitHub Release Date" src="https://img.shields.io/github/release-date/0xAuro/NativeFirstPerson?style=for-the-badge">
+  <img alt="Rust 1.88" src="https://img.shields.io/badge/Rust-1.88-orange?style=for-the-badge&logo=rust&logoColor=white">
+  <img alt="VISE plugin" src="https://img.shields.io/static/v1?label=VISE&message=plugin&labelColor=555555&color=8B5CF6&style=for-the-badge">
+</p>
+
 ## Disclaimer
 
 GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships no game files, assets, saves, or proprietary SDK binaries. You supply your own copy.
 
 `.asi` plugins run native code inside the host. Only use mods from sources you trust.
-
----
 
 ## Requirements
 
@@ -25,13 +39,12 @@ GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships 
 - A [vodka](https://github.com/skuza-oss/vodka) or compatible port of that host
 - A working `plugins/` folder for VISE modules
 
----
-
 ## Quick start
 
 ### Install ![Static Badge](https://img.shields.io/badge/Easiest-o)
 
-1. Download **`NativeFirstPerson-vX.Y.Z.zip`** from [Releases](https://github.com/0xAuro/NativeFirstPerson/releases) (match the release version), extract `NativeFirstPerson.asi` and `NativeFirstPerson.ini` into the host `plugins/` directory next to your other VISE modules.
+1. Download **`NativeFirstPerson-vX.Y.Z.zip`** from [Releases](https://github.com/0xAuro/NativeFirstPerson/releases) (match the release version).
+2. Extract `NativeFirstPerson.asi` and `NativeFirstPerson.ini` into the host `plugins/` directory next to your other VISE modules.
 
 No Rust or `cargo` needed.
 
@@ -48,9 +61,7 @@ cargo build --release
 
 Rename `target\release\NativeFirstPerson.dll` to `NativeFirstPerson.asi` and install as above.
 
-AV heuristics sometimes flag `target/` or `.cargo/git/checkouts/` (e.g. `blake3` build scripts). Prefer Releases if you do not want to compile locally.
-
----
+> AV heuristics sometimes flag `target/` or `.cargo/git/checkouts/` (e.g. `blake3` build scripts). Prefer Releases if you do not want to compile locally.
 
 ## Config
 
@@ -62,13 +73,9 @@ If the host mirrors first-person FOV in picture settings, live changes from the 
 
 Optional `NativeFirstPerson.log` next to the module when logging is on.
 
----
-
 ## Releases
 
 See [CHANGELOG.md](CHANGELOG.md).
-
----
 
 ## Credits
 
@@ -77,8 +84,6 @@ See [CHANGELOG.md](CHANGELOG.md).
 Original first-person view and camera-prompt behavior: larpcity larp PR **#2767**. Implementation: [@reqlay](https://github.com/reqlay).
 
 Port and FOV INI glue: [@0xAuro](https://github.com/0xAuro).
-
----
 
 ## License
 
