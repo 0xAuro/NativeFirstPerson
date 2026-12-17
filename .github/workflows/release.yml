@@ -1,0 +1,178 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+      force:
+        description: "Rebuild even if the GitHub release already exists (replaces assets)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve tag and version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9] ]]; then
+            echo "Tag must look like v0.1.0 (got: $TAG)" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          CARGO_VER="$(grep -E '^version\s*=' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [[ "$CARGO_VER" != "$VER" ]]; then
+            echo "Cargo.toml version ($CARGO_VER) must match tag ($VER)" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip if release exists
+        id: gate
+        shell: bash
+        run: |
+          if [[ "${{ steps.ver.outputs.release_exists }}" == "true" && "${{ github.event_name }}" == "push" && "${{ inputs.force }}" != "true" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${{ steps.ver.outputs.tag }} already exists — use workflow_dispatch with force=true to replace assets."
+          elif [[ "${{ steps.ver.outputs.release_exists }}" == "true" && "${{ inputs.force }}" != "true" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release exists; pass force=true to rebuild."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Rust
+        if: steps.gate.outputs.skip != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.88"
+
+      - name: Build NativeFirstPerson (release)
+        if: steps.gate.outputs.skip != 'true'
+        run: cargo build --release --locked
+
+      - name: Stage release artifacts
+        if: steps.gate.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\NativeFirstPerson.dll dist\NativeFirstPerson.asi
+          Copy-Item NativeFirstPerson.ini.example dist\NativeFirstPerson.ini
+
+      - name: Create GitHub Release
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VER: ${{ steps.ver.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASI="dist/NativeFirstPerson.asi"
+          INI="dist/NativeFirstPerson.ini"
+          test -f "$ASI"
+          test -f "$INI"
+
+          SHA="$(powershell -NoProfile -Command \
+            "(Get-FileHash -LiteralPath '$ASI' -Algorithm SHA256).Hash.ToLower()")"
+          SHA="${SHA//$'\r'/}"
+          test -n "$SHA"
+
+          PREV="$(git tag -l 'v*' --sort=-version:refname | grep -v "^${TAG}$" | head -n1 || true)"
+
+          CHANGELOG_SECTION=""
+          if [[ -f CHANGELOG.md ]]; then
+            CHANGELOG_SECTION="$(python .github/scripts/changelog_section.py CHANGELOG.md "$VER" || true)"
+          fi
+
+          {
+            echo "## NativeFirstPerson ${VER}"
+            echo
+            echo "Windows **VISE** plugin build from tag \`${TAG}\`."
+            echo
+            echo "This release is a **convenient packaged build** of what is in the repo, not the only way to use NativeFirstPerson."
+            echo
+            echo "> Prefer not to trust a binary? [Clone the source](https://github.com/${GITHUB_REPOSITORY}), \`cargo build --release\`, rename \`NativeFirstPerson.dll\` → \`NativeFirstPerson.asi\`, and copy \`NativeFirstPerson.ini.example\` beside it."
+            echo
+            echo "### Install"
+            echo
+            echo "1. Download \`NativeFirstPerson.asi\` and \`NativeFirstPerson.ini\` from this release."
+            echo "2. Place both in the host **\`plugins/\`** folder (alongside other VISE modules)."
+            echo "3. Edit \`NativeFirstPerson.ini\` if you want non-default horizontal FOV values."
+            echo
+            if [[ -n "${CHANGELOG_SECTION}" ]]; then
+              echo "## Changelog"
+              echo
+              echo "${CHANGELOG_SECTION}"
+              echo
+            elif [[ -z "${PREV}" ]]; then
+              echo "## Initial release"
+              echo
+              echo "First public release of NativeFirstPerson."
+              echo
+            else
+              echo "## What's Changed"
+              echo
+              gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+                -f tag_name="$TAG" \
+                -f previous_tag_name="$PREV" \
+                --jq .body
+              echo
+            fi
+            echo "## Integrity"
+            echo
+            echo "SHA-256 of \`NativeFirstPerson.asi\` (verify the file you downloaded matches this hash):"
+            echo
+            echo "\`\`\`"
+            echo "${SHA}"
+            echo "\`\`\`"
+            echo
+            echo "---"
+            echo
+            echo "_Full history: [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CHANGELOG.md)_"
+          } > /tmp/release-notes.md
+
+          if [[ "${{ steps.ver.outputs.release_exists }}" == "true" ]]; then
+            gh release upload "$TAG" "$ASI" "$INI" --clobber
+            gh release edit "$TAG" --notes-file /tmp/release-notes.md
+            exit 0
+          fi
+
+          gh release create "$TAG" "$ASI" "$INI" \
+            --title "NativeFirstPerson ${VER}" \
+            --notes-file /tmp/release-notes.md

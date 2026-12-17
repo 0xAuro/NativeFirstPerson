@@ -1,0 +1,4 @@
+; First-person horizontal FOV at 16:9. Range 80–120; invalid values reset to 90.
+; default = mod default (90°).
+fov_on_foot = 90
+fov_in_vehicle = 90
