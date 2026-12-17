@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build and publish (e.g. v0.1.0)"
+        description: "Tag to build and publish (e.g. v0.1.0); created on this commit if missing"
         required: true
         default: "v0.1.0"
       force:
@@ -27,9 +27,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          # workflow_dispatch: build from the dispatched commit; gh release create creates the tag if absent.
+          # push.tags: tag already exists — checkout that ref.
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
           fetch-depth: 0
 
       - name: Resolve tag and version
