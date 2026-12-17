@@ -69,7 +69,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 
 ## Credits
 
-**Port, not a from-scratch camera mod.** This repo brings the larpcity **larp** first-person path to a standalone [VISE](https://github.com/skuza-oss/VISE) plugin on a [vodka](https://github.com/skuza-oss/vodka) host.
+**Port, not a from-scratch camera mod.** This repo brings the larpcity **larp** first-person path to a standalone [VISE](https://github.com/letilav0/VISE) plugin on a [vodka](https://github.com/skuza-oss/vodka) host.
 
 Original first-person view and camera-prompt behavior: larpcity larp PR **#2767**. Implementation: [@reqlay](https://github.com/reqlay).
 
