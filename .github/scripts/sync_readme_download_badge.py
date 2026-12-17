@@ -1,22 +1,17 @@
-"""Rewrite the README latest-zip shields badge inside marker comments for a release version."""
+"""Bump README release version strings after a new zip is published.
+
+Invoked by the Release workflow ``sync-readme-badge`` job after a successful upload.
+"""
 
 from __future__ import annotations
 
 import re
 import sys
 from pathlib import Path
-from urllib.parse import quote
 
-START = "<!-- NFP_RELEASE_DOWNLOAD_BADGE_START -->"
-END = "<!-- NFP_RELEASE_DOWNLOAD_BADGE_END -->"
-ZIP_RE = re.compile(r"NativeFirstPerson-v[0-9]+\.[0-9]+\.[0-9]+\.zip")
-LINK_RE = re.compile(r"link=[^&\s\"']+")
-IMG_RE = re.compile(r"<img\b[^>]*>", flags=re.IGNORECASE)
-SRC_ATTR_RE = re.compile(r'src="([^"]*)"', flags=re.IGNORECASE)
-
-REPO_RELEASE_TAG = (
-    "https://github.com/0xAuro/NativeFirstPerson/releases/tag/v{ver}"
-)
+ZIP_IN_README_RE = re.compile(r"NativeFirstPerson-v(\d+\.\d+\.\d+)\.zip")
+MOD_SIZE_SEGMENT_RE = re.compile(r"Mod_Size-[^?&\"')\s>]+", re.IGNORECASE)
+VER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 
 
 def _fail(message: str) -> int:
@@ -24,78 +19,102 @@ def _fail(message: str) -> int:
     return 1
 
 
-def _encoded_release_link(ver: str) -> str:
-    url = REPO_RELEASE_TAG.format(ver=ver)
-    return f"link={quote(url, safe='')}"
+def _mod_size_segment(size_label: str) -> str:
+    msg = size_label.strip().replace(" ", "_")
+    return f"Mod_Size-{msg}-0891b2"
 
 
-def _update_img(img: str, ver: str) -> str:
-    if not ZIP_RE.search(img):
+def _detect_old_ver(text: str) -> str:
+    versions = set(ZIP_IN_README_RE.findall(text))
+    if not versions:
+        return ""
+    if len(versions) > 1:
         raise ValueError(
-            "latest-zip badge <img> src must contain NativeFirstPerson-vX.Y.Z.zip"
+            "README has multiple NativeFirstPerson-vX.Y.Z.zip versions "
+            f"(found: {', '.join(sorted(versions))})"
         )
-    zip_name = f"NativeFirstPerson-v{ver}.zip"
-    new_img = ZIP_RE.sub(zip_name, img)
-    tag_link = _encoded_release_link(ver)
-    if LINK_RE.search(new_img):
-        return LINK_RE.sub(tag_link, new_img, count=1)
-    src_m = SRC_ATTR_RE.search(new_img)
-    if not src_m:
-        raise ValueError("latest-zip badge <img> is missing src=\"...\"")
-    src = src_m.group(1)
-    sep = "&" if "?" in src else "?"
-    new_src = f"{src}{sep}{tag_link}"
-    return SRC_ATTR_RE.sub(f'src="{new_src}"', new_img, count=1)
+    return versions.pop()
+
+
+def _bump_versions(text: str, old_ver: str, new_ver: str) -> str:
+    if old_ver == new_ver:
+        bumped = text
+    else:
+        bumped = text.replace(
+            f"NativeFirstPerson-v{old_ver}.zip",
+            f"NativeFirstPerson-v{new_ver}.zip",
+        )
+        bumped = bumped.replace(f"%2Fv{old_ver}", f"%2Fv{new_ver}")
+        bumped = bumped.replace(f"v{old_ver}", f"v{new_ver}")
+    return bumped
+
+
+def _update_mod_size(text: str, size_label: str) -> tuple[str, bool]:
+    if not MOD_SIZE_SEGMENT_RE.search(text):
+        return text, False
+    segments = {m.group(0) for m in MOD_SIZE_SEGMENT_RE.finditer(text)}
+    if len(segments) > 1:
+        raise ValueError(
+            "README has multiple distinct Mod_Size- shields segments (ambiguous)"
+        )
+    new_seg = _mod_size_segment(size_label)
+    new_text = MOD_SIZE_SEGMENT_RE.sub(new_seg, text)
+    return new_text, new_text != text
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 4:
         print(
-            "usage: sync_readme_download_badge.py README.md VERSION",
+            "usage: sync_readme_download_badge.py README.md VERSION ZIP_SIZE_LABEL",
             file=sys.stderr,
         )
         return 2
+
     path = Path(sys.argv[1])
-    ver = sys.argv[2]
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ver):
-        print(f"VERSION must look like 0.1.0 (got: {ver})", file=sys.stderr)
+    new_ver = sys.argv[2]
+    size_label = sys.argv[3]
+
+    if not VER_RE.fullmatch(new_ver):
+        print(f"VERSION must look like 0.1.0 (got: {new_ver})", file=sys.stderr)
+        return 2
+    if not size_label.strip():
+        print("ZIP_SIZE_LABEL must be non-empty (e.g. 138.2 KiB)", file=sys.stderr)
         return 2
 
     text = path.read_text(encoding="utf-8")
-    start_i = text.find(START)
-    end_i = text.find(END)
-    if start_i == -1 or end_i == -1 or end_i < start_i:
+    try:
+        old_ver = _detect_old_ver(text)
+    except ValueError as exc:
+        return _fail(str(exc))
+    if not old_ver:
         return _fail(
-            "README is missing NFP_RELEASE_DOWNLOAD_BADGE_START/END marker comments"
+            "README has no NativeFirstPerson-vX.Y.Z.zip filename to detect current version"
         )
 
-    head = text[: start_i + len(START)]
-    block = text[start_i + len(START) : end_i]
-    tail = text[end_i:]
-
-    img_m = IMG_RE.search(block)
-    if not img_m:
-        return _fail("README marker block must contain a shields.io <img> badge")
-
+    original = text
     try:
-        new_img = _update_img(img_m.group(0), ver)
+        new_text = _bump_versions(text, old_ver, new_ver)
+        version_changed = new_text != text
+        new_text, mod_changed = _update_mod_size(new_text, size_label)
     except ValueError as exc:
         return _fail(str(exc))
 
-    new_block = block[: img_m.start()] + new_img + block[img_m.end() :]
-    new_text = head + new_block + tail
-    if new_text == text:
+    if new_text == original:
         print(
-            f"README latest-zip badge already at {ver} "
-            f"with release link {_encoded_release_link(ver)}"
+            f"README already at version {new_ver} "
+            f"(from zip NativeFirstPerson-v{old_ver}.zip), mod size unchanged"
         )
         return 0
 
     path.write_text(new_text, encoding="utf-8")
-    print(
-        f"updated README latest-zip badge to NativeFirstPerson-v{ver}.zip "
-        f"and {_encoded_release_link(ver)}"
-    )
+    parts = []
+    if version_changed and old_ver != new_ver:
+        parts.append(f"v{old_ver} -> v{new_ver}")
+    elif version_changed:
+        parts.append(f"version strings refreshed for {new_ver}")
+    if mod_changed:
+        parts.append(f"mod size {size_label!r}")
+    print(f"updated README release strings: {', '.join(parts)}")
     return 0
 
 

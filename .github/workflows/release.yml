@@ -29,6 +29,7 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
       released: ${{ steps.gate.outputs.skip == 'false' }}
+      zip_size_label: ${{ steps.stage.outputs.zip_size_label }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -102,6 +103,7 @@ jobs:
         run: cargo build --release --locked
 
       - name: Stage release artifacts
+        id: stage
         if: steps.gate.outputs.skip != 'true'
         shell: pwsh
         env:
@@ -113,6 +115,13 @@ jobs:
           $zip = "dist/NativeFirstPerson-v${env:VER}.zip"
           if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
           Compress-Archive -LiteralPath dist\NativeFirstPerson.asi, dist\NativeFirstPerson.ini -DestinationPath $zip
+          $bytes = (Get-Item -LiteralPath $zip).Length
+          if ($bytes -ge 1MB) {
+            $label = "{0:N1} MiB" -f ($bytes / 1MB)
+          } else {
+            $label = "{0:N1} KiB" -f ($bytes / 1KB)
+          }
+          "zip_size_label=$label" >> $env:GITHUB_OUTPUT
 
       - name: Create GitHub Release
         if: steps.gate.outputs.skip != 'true'
@@ -209,7 +218,7 @@ jobs:
             --title "NativeFirstPerson ${VER}" \
             --notes-file /tmp/release-notes.md
 
-  # After a successful release upload, bump the shields.io latest-zip filename on main.
+  # After a successful release upload, bump README release strings on main.
   # Push uses the nativefirstperson-release GitHub App token (main ruleset bypass: Always).
   sync-readme-badge:
     needs: build-windows
@@ -234,29 +243,50 @@ jobs:
           app-id: ${{ vars.NFP_APP_ID }}
           private-key: ${{ secrets.NFP_APP_PRIVATE_KEY }}
 
+      - name: Resolve GitHub App committer identity
+        id: app-committer
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          slug="${{ steps.app-token.outputs.app-slug }}"
+          if [[ -z "$slug" ]]; then
+            slug="nativefirstperson-release"
+          fi
+          user_id="$(gh api "/users/${slug}[bot]" --jq .id)"
+          echo "name=${slug}[bot]" >> "$GITHUB_OUTPUT"
+          echo "email=${user_id}+${slug}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
+
       - name: Checkout main
         uses: actions/checkout@v6
         with:
           ref: main
           token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
 
-      # Sync /latest/NativeFirstPerson-v{VER}.zip and shields link= (encoded) to the release tag page.
-      - name: Update README download badge
+      - name: Update README release version strings
         env:
           VER: ${{ needs.build-windows.outputs.version }}
-        run: python .github/scripts/sync_readme_download_badge.py README.md "$VER"
+          ZIP_SIZE_LABEL: ${{ needs.build-windows.outputs.zip_size_label }}
+        run: python .github/scripts/sync_readme_download_badge.py README.md "$VER" "$ZIP_SIZE_LABEL"
 
       - name: Commit and push README if changed
         env:
           TAG: ${{ needs.build-windows.outputs.tag }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GIT_AUTHOR_NAME: ${{ steps.app-committer.outputs.name }}
+          GIT_AUTHOR_EMAIL: ${{ steps.app-committer.outputs.email }}
+          GIT_COMMITTER_NAME: ${{ steps.app-committer.outputs.name }}
+          GIT_COMMITTER_EMAIL: ${{ steps.app-committer.outputs.email }}
         run: |
           set -euo pipefail
           if git diff --quiet README.md; then
-            echo "README release download badge unchanged"
+            echo "README release version strings unchanged"
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "$GIT_AUTHOR_NAME"
+          git config user.email "$GIT_AUTHOR_EMAIL"
           git add README.md
-          git commit -m "chore(readme): sync release download badge to ${TAG}"
+          git commit -m "chore(readme): bump release version strings to ${TAG}"
+          gh auth setup-git
           git push origin main
