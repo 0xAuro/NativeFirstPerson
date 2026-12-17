@@ -13,15 +13,18 @@
 <p align="center">
   <img alt="GitHub Downloads (all assets, all releases)" src="https://img.shields.io/github/downloads/0xAuro/NativeFirstPerson/total?label=Total%20Downloads&style=for-the-badge">
   <!-- NFP_RELEASE_DOWNLOAD_BADGE_START --><img alt="GitHub Downloads (specific asset, latest release)" src="https://img.shields.io/github/downloads/0xAuro/NativeFirstPerson/latest/NativeFirstPerson-v0.1.1.zip?displayAssetName=false&style=for-the-badge&link=https%3A%2F%2Fgithub.com%2F0xAuro%2FNativeFirstPerson%2Freleases%2Ftag%2Fv0.1.1"><!-- NFP_RELEASE_DOWNLOAD_BADGE_END -->
-  <img alt="GitHub Issues" src="https://img.shields.io/github/issues/0xAuro/NativeFirstPerson?style=for-the-badge">
-  <img alt="GitHub Last Commit" src="https://img.shields.io/github/last-commit/0xAuro/NativeFirstPerson?style=for-the-badge">
   <img alt="GitHub Release Version" src="https://img.shields.io/github/v/release/0xAuro/NativeFirstPerson?style=for-the-badge">
 </p>
 
 <p align="center">
-  <img alt="GitHub repo size" src="https://img.shields.io/github/repo-size/0xAuro/NativeFirstPerson?style=for-the-badge">
-  <img alt="GitHub License" src="https://img.shields.io/github/license/0xAuro/NativeFirstPerson?label=License&style=for-the-badge&logo=gnu&logoColor=white">
+  <img alt="GitHub Last Commit" src="https://img.shields.io/github/last-commit/0xAuro/NativeFirstPerson?style=for-the-badge">
   <img alt="GitHub Release Date" src="https://img.shields.io/github/release-date/0xAuro/NativeFirstPerson?style=for-the-badge">
+  <img alt="GitHub repo size" src="https://img.shields.io/github/repo-size/0xAuro/NativeFirstPerson?style=for-the-badge">
+</p>
+
+<p align="center">
+  <img alt="GitHub Issues" src="https://img.shields.io/github/issues/0xAuro/NativeFirstPerson?style=for-the-badge">
+  <img alt="GitHub License" src="https://img.shields.io/github/license/0xAuro/NativeFirstPerson?label=License&style=for-the-badge&logo=gnu&logoColor=white">
   <img alt="Rust 1.88" src="https://img.shields.io/badge/Rust-1.88-orange?style=for-the-badge&logo=rust&logoColor=white">
   <img alt="VISE plugin" src="https://img.shields.io/static/v1?label=VISE&message=plugin&labelColor=555555&color=8B5CF6&style=for-the-badge">
 </p>
