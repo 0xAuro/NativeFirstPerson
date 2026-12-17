@@ -100,10 +100,15 @@ jobs:
       - name: Stage release artifacts
         if: steps.gate.outputs.skip != 'true'
         shell: pwsh
+        env:
+          VER: ${{ steps.ver.outputs.version }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\NativeFirstPerson.dll dist\NativeFirstPerson.asi
           Copy-Item NativeFirstPerson.ini.example dist\NativeFirstPerson.ini
+          $zip = "dist/NativeFirstPerson-v${env:VER}.zip"
+          if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+          Compress-Archive -LiteralPath dist\NativeFirstPerson.asi, dist\NativeFirstPerson.ini -DestinationPath $zip
 
       - name: Create GitHub Release
         if: steps.gate.outputs.skip != 'true'
@@ -116,8 +121,10 @@ jobs:
           set -euo pipefail
           ASI="dist/NativeFirstPerson.asi"
           INI="dist/NativeFirstPerson.ini"
+          ZIP="dist/NativeFirstPerson-v${VER}.zip"
           test -f "$ASI"
           test -f "$INI"
+          test -f "$ZIP"
 
           SHA="$(powershell -NoProfile -Command \
             "(Get-FileHash -LiteralPath '$ASI' -Algorithm SHA256).Hash.ToLower()")"
@@ -143,8 +150,8 @@ jobs:
             echo
             echo "### Install"
             echo
-            echo "1. Download \`NativeFirstPerson.asi\` and \`NativeFirstPerson.ini\` from this release."
-            echo "2. Place both in the host **\`plugins/\`** folder (alongside other VISE modules)."
+            echo "1. **Easiest:** download \`NativeFirstPerson-v${VER}.zip\` from the assets below, extract \`NativeFirstPerson.asi\` and \`NativeFirstPerson.ini\` into the host **\`plugins/\`** folder (alongside other VISE modules)."
+            echo "2. Or download \`NativeFirstPerson.asi\` and \`NativeFirstPerson.ini\` separately and place both in **\`plugins/\`**."
             echo "3. Edit \`NativeFirstPerson.ini\` if you want non-default horizontal FOV values."
             echo
             if [[ -n "${CHANGELOG_SECTION}" ]]; then
@@ -180,11 +187,11 @@ jobs:
           } > /tmp/release-notes.md
 
           if [[ "${{ steps.ver.outputs.release_exists }}" == "true" ]]; then
-            gh release upload "$TAG" "$ASI" "$INI" --clobber
+            gh release upload "$TAG" "$ZIP" "$ASI" "$INI" --clobber
             gh release edit "$TAG" --notes-file /tmp/release-notes.md
             exit 0
           fi
 
-          gh release create "$TAG" "$ASI" "$INI" \
+          gh release create "$TAG" "$ZIP" "$ASI" "$INI" \
             --title "NativeFirstPerson ${VER}" \
             --notes-file /tmp/release-notes.md
