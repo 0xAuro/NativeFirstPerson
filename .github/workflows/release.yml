@@ -25,6 +25,10 @@ concurrency:
 jobs:
   build-windows:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      released: ${{ steps.gate.outputs.skip == 'false' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -204,3 +208,39 @@ jobs:
           gh release create "$TAG" "$ZIP" \
             --title "NativeFirstPerson ${VER}" \
             --notes-file /tmp/release-notes.md
+
+  # After a successful release upload, bump the shields.io latest-zip filename on main.
+  # Main allows GitHub Actions bypass so github-actions[bot] can push this commit.
+  sync-readme-badge:
+    needs: build-windows
+    if: needs.build-windows.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Sync /latest/NativeFirstPerson-v{VER}.zip and shields link= (encoded) to the release tag page.
+      - name: Update README download badge
+        env:
+          VER: ${{ needs.build-windows.outputs.version }}
+        run: python .github/scripts/sync_readme_download_badge.py README.md "$VER"
+
+      - name: Commit and push README if changed
+        env:
+          TAG: ${{ needs.build-windows.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet README.md; then
+            echo "README release download badge unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "chore(readme): sync release download badge to ${TAG}"
+          git push origin main
