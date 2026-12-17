@@ -1,0 +1,169 @@
+//! Title RVAs from larp `55d0a172` (`crates/larp-game/src/hooks.rs`, build
+//! `b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93`).
+//! Camera-selector `0x8317A0` replaced with `view_state::Update` hooks (larpcity larp first-person).
+
+#[derive(Clone, Copy)]
+pub struct ViewStateLayout {
+    pub suppress_owner_at: usize,
+    pub suppress_flag_ptr_at: usize,
+    pub mode_at: usize,
+    pub override_target_at: usize,
+    pub suppress_frame_at: usize,
+    pub suspended_fp_at: usize,
+    pub override_active_at: usize,
+    pub pref_tp_at: usize,
+    pub ped_forbids_fp_at: usize,
+    pub user_toggled_at: usize,
+    pub use_pref_dist_at: usize,
+    pub director_override_at: usize,
+}
+
+/// Mirrors `larp_game::hooks::FirstPerson` at commit `55d0a172`.
+pub struct NativeFirstPersonHooks {
+    pub view_state_pre_toggle_call: usize,
+    pub view_state_pre_toggle_target: usize,
+    pub register_prompt_call: usize,
+    pub register_prompt_target: usize,
+    pub native_prompt_allow_patch: usize,
+    pub cam_postfx_start_call: usize,
+    pub cam_postfx_start_target: usize,
+    pub prompt_mgr: usize,
+    pub prompt_fired: usize,
+    pub dominant_director: usize,
+    pub gameplay_director: usize,
+    pub set_view_mode: usize,
+    pub get_pref_dist: usize,
+    pub apply_dist_mode: usize,
+    pub update_presets: usize,
+    pub view_state_layout: ViewStateLayout,
+}
+
+pub const CLASS_ON_FOOT: u32 = 0x1f13_c983;
+pub const CLASS_IN_VEHICLE: u32 = 0xa2e9_2989;
+
+pub const HOOKS: NativeFirstPersonHooks = NativeFirstPersonHooks {
+    view_state_pre_toggle_call: 0x422_42BA,
+    view_state_pre_toggle_target: 0x20B_9640,
+    register_prompt_call: 0x422_426F,
+    register_prompt_target: 0x41_7E80,
+    native_prompt_allow_patch: 0x36C_A407,
+    cam_postfx_start_call: 0x423_8A7D,
+    cam_postfx_start_target: 0xB2_CB00,
+    prompt_mgr: 0xA9B_3E18,
+    prompt_fired: 0x14_C9A0,
+    dominant_director: 0x98C_14E8,
+    gameplay_director: 0x99F_ECE8,
+    set_view_mode: 0x571_1080,
+    get_pref_dist: 0x6D_E5D0,
+    apply_dist_mode: 0x571_0FC0,
+    update_presets: 0x422_4500,
+    view_state_layout: ViewStateLayout {
+        suppress_owner_at: 0x30,
+        suppress_flag_ptr_at: 0x38,
+        mode_at: 0x98,
+        override_target_at: 0xA8,
+        suppress_frame_at: 0xD3,
+        suspended_fp_at: 0xD4,
+        override_active_at: 0xD6,
+        pref_tp_at: 0xD8,
+        ped_forbids_fp_at: 0xDE,
+        user_toggled_at: 0xDF,
+        use_pref_dist_at: 0xE8,
+        director_override_at: 0xE9,
+    },
+};
+
+pub fn title_base_matches_public(base: usize) -> bool {
+    title_base_matches(base)
+}
+
+fn title_base_matches(base: usize) -> bool {
+    let site = base + HOOKS.view_state_pre_toggle_call;
+    let target = base + HOOKS.view_state_pre_toggle_target;
+    call_targets(site, target)
+}
+
+/// VISE maps the title image as a loaded module (see `vise.log` `matched target image`).
+unsafe fn find_mapped_title_module() -> Option<usize> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    const NAME: &[u16] = &[
+        b'g' as u16,
+        b'a' as u16,
+        b'm' as u16,
+        b'e' as u16,
+        b'_' as u16,
+        b's' as u16,
+        b'c' as u16,
+        b'a' as u16,
+        b'r' as u16,
+        b'l' as u16,
+        b'e' as u16,
+        b't' as u16,
+        b't' as u16,
+        b'_' as u16,
+        b'm' as u16,
+        b'a' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b'.' as u16,
+        b'e' as u16,
+        b'x' as u16,
+        b'e' as u16,
+        0,
+    ];
+    let h = unsafe { GetModuleHandleW(NAME.as_ptr()) };
+    if h.is_null() {
+        return None;
+    }
+    let base = h as usize;
+    title_base_matches(base).then_some(base)
+}
+
+pub unsafe fn find_title_base() -> Option<usize> {
+    if let Some(base) = unsafe { find_mapped_title_module() } {
+        return Some(base);
+    }
+
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, VirtualQuery,
+    };
+    let site_off = HOOKS.view_state_pre_toggle_call;
+    let mut addr = 0usize;
+    let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    loop {
+        let n = VirtualQuery(addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>());
+        if n == 0 {
+            break;
+        }
+        let region = mbi.BaseAddress as usize;
+        let end = region + mbi.RegionSize;
+        if mbi.State == windows_sys::Win32::System::Memory::MEM_COMMIT
+            && matches!(
+                mbi.Protect,
+                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+            )
+            && end > site_off + 5
+        {
+            let mut p = region;
+            let last = end.saturating_sub(site_off + 5);
+            while p <= last {
+                if title_base_matches(p) {
+                    return Some(p);
+                }
+                p += 0x1000;
+            }
+        }
+        if end <= addr {
+            break;
+        }
+        addr = end;
+    }
+    None
+}
+
+fn call_targets(site: usize, target: usize) -> bool {
+    let code = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    larp_loader::callhook::is_call_to(code, site, target)
+}
