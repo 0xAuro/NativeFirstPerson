@@ -86,13 +86,13 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.88"
+          toolchain: "1.100.1"
 
       - name: Fetch dependencies
         if: steps.gate.outputs.skip != 'true'
         run: cargo fetch --locked
 
-      - name: Patch vodka larp-loader for Rust 1.88
+      - name: Patch vodka larp-loader __cpuid for stable Rust
         if: steps.gate.outputs.skip != 'true'
         shell: pwsh
         run: ./.github/scripts/patch-vodka-larp-loader-cpuid.ps1
