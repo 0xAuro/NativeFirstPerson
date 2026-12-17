@@ -1,10 +1,12 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/0xAuro/NativeFirstPerson/refs/heads/main/docs/portwatch/icon.png" alt="NFP Logo" width="100">
+</p>
+
 <h1 align="center">NativeFirstPerson</h1>
 
 <p align="center">
   VISE plugin for native first-person camera. Open the camera menu on gamepad and press <strong>Y</strong> on the first-person prompt. Horizontal first-person FOV is read from a sidecar ini.
 </p>
-
-PortWatch listing assets: [`docs/portwatch/`](docs/portwatch/).
 
 ---
 
