@@ -5,7 +5,7 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 description = "VISE plugin: first-person camera toggle and horizontal FOV"
 repository = "https://github.com/0xAuro/NativeFirstPerson"
-rust-version = "1.88"
+rust-version = "1.87"
 publish = false
 
 [lib]
