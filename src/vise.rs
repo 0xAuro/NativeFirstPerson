@@ -220,7 +220,7 @@ pub unsafe extern "C" fn vise_plugin_init(
         (*info).abi_major = 1;
         (*info).abi_minor = 0;
         (*info).name = static_view("NativeFirstPerson");
-        (*info).version = static_view("0.1.0");
+        (*info).version = static_view("0.1.1");
         (*info).author = static_view("0xAuro");
         vise_log(host, VISE_LOG_INFO, "NativeFirstPerson: vise_plugin_init OK");
     }
