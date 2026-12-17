@@ -17,7 +17,7 @@ GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships 
 ## Requirements
 
 - Windows 10 or 11 x64
-- A host with the [VISE loader](https://github.com/skuza-oss/VISE) installed
+- A host with the [VISE loader](https://github.com/letilav0/VISE) installed
 - A [vodka](https://github.com/skuza-oss/vodka) or compatible port of that host
 - A working `plugins/` folder for VISE modules
 
