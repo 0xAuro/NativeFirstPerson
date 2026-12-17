@@ -210,7 +210,7 @@ jobs:
             --notes-file /tmp/release-notes.md
 
   # After a successful release upload, bump the shields.io latest-zip filename on main.
-  # Main allows GitHub Actions bypass so github-actions[bot] can push this commit.
+  # Push uses the nativefirstperson-release GitHub App token (main ruleset bypass: Always).
   sync-readme-badge:
     needs: build-windows
     if: needs.build-windows.outputs.released == 'true'
@@ -218,11 +218,27 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Require NFP GitHub App repository variable
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${{ vars.NFP_APP_ID }}" ]]; then
+            echo "::error::Repository variable NFP_APP_ID is not set. sync-readme-badge must push to main with the nativefirstperson-release GitHub App token (ruleset bypass); GITHUB_TOKEN is not used." >&2
+            exit 1
+          fi
+
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.NFP_APP_ID }}
+          private-key: ${{ secrets.NFP_APP_PRIVATE_KEY }}
+
       - name: Checkout main
         uses: actions/checkout@v6
         with:
           ref: main
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
 
       # Sync /latest/NativeFirstPerson-v{VER}.zip and shields link= (encoded) to the release tag page.
       - name: Update README download badge
