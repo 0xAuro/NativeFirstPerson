@@ -4,6 +4,8 @@
   VISE plugin for native first-person camera. Open the camera menu on gamepad and press <strong>Y</strong> on the first-person prompt. Horizontal first-person FOV is read from a sidecar ini.
 </p>
 
+PortWatch listing assets: [`docs/portwatch/`](docs/portwatch/).
+
 ---
 
 ## Disclaimer
