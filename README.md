@@ -27,8 +27,8 @@ GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships 
 
 ### Install ![Static Badge](https://img.shields.io/badge/Easiest-o)
 
-1. Download `NativeFirstPerson.asi` and `NativeFirstPerson.ini` from [Releases](https://github.com/0xAuro/NativeFirstPerson/releases).
-2. Put both in the host `plugins/` directory next to your other VISE modules.
+1. Download **`NativeFirstPerson-vX.Y.Z.zip`** from [Releases](https://github.com/0xAuro/NativeFirstPerson/releases) (easiest — match the release version), extract `NativeFirstPerson.asi` and `NativeFirstPerson.ini` into the host `plugins/` directory next to your other VISE modules.
+   Or download those two files separately from the same release and copy them there.
 
 No Rust or `cargo` needed.
 
