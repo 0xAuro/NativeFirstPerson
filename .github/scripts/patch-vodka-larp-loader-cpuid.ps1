@@ -1,6 +1,5 @@
 ﻿# vodka tag v0.7.6 (larp-loader) calls std::arch::x86_64::__cpuid without unsafe.
-# Rust 1.88 rejects that (E0133). The larp-* crates declare rust-version = "1.88",
-# so release CI must stay on 1.88 and patch the cached git dependency after fetch.
+# Stable Rust rejects that (E0133). Patch the cached git dependency after cargo fetch.
 # Idempotent: safe to re-run if __cpuid calls are already wrapped in unsafe { }.
 
 $ErrorActionPreference = 'Stop'

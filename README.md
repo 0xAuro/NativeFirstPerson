@@ -25,7 +25,7 @@
 <p align="center">
   <img alt="GitHub Issues" src="https://img.shields.io/github/issues/0xAuro/NativeFirstPerson?style=for-the-badge">
   <img alt="GitHub License" src="https://img.shields.io/github/license/0xAuro/NativeFirstPerson?label=License&style=for-the-badge&logo=gnu&logoColor=white">
-  <img alt="Rust 1.88" src="https://img.shields.io/badge/Rust-1.88-orange?style=for-the-badge&logo=rust&logoColor=white">
+  <img alt="Rust 1.100.1" src="https://img.shields.io/badge/Rust-1.100.1-orange?style=for-the-badge&logo=rust&logoColor=white">
   <img alt="VISE plugin" src="https://img.shields.io/static/v1?label=VISE&message=plugin&labelColor=555555&color=8B5CF6&style=for-the-badge">
 </p>
 
