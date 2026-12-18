@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-18
+
 ### Changed
 
 - Redesigned the in-game **Native First Person** Pause Menu settings page to be a full-screen layout with a smooth purple gradient backdrop, sharper text, clean sliders, and a side panel that explains each highlighted option.
