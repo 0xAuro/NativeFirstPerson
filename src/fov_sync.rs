@@ -1,37 +1,47 @@
 //! First-person FOV: `NativeFirstPerson.ini` plus live F10 from `settings.ini` (`[picture]`).
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
 
 use crate::log;
 
 /// Title storage id (persistent local storage folder name).
 const TITLE_STORAGE: &str = "7952987A";
+const POLL_INTERVAL_MS: u64 = 250;
 
-pub const FOV_MIN: u8 = 80;
+pub const FOV_MIN: u8 = 70;
 pub const FOV_MAX: u8 = 120;
 pub const DEFAULT_ON_FOOT: u8 = 90;
 pub const DEFAULT_IN_VEHICLE: u8 = 90;
 
-static INI_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-static INI_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
+struct WatchedFile {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+}
+
+static NATIVE_WATCH: Mutex<Option<WatchedFile>> = Mutex::new(None);
+static SETTINGS_WATCH: Mutex<Option<WatchedFile>> = Mutex::new(None);
 static ON_FOOT: AtomicU8 = AtomicU8::new(0);
 static IN_VEHICLE: AtomicU8 = AtomicU8::new(0);
-
-static SETTINGS_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-static SETTINGS_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
-/// Whole degrees from `settings.ini` `first_person_fov`; 0 means default / use native ini split.
 static SETTINGS_FOV: AtomicU8 = AtomicU8::new(0);
+static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
+static POLL_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn check_updates_enabled() -> bool {
+    CHECK_UPDATES.load(Ordering::Relaxed)
+}
 
 pub fn native_ini_path_for_dir(module_dir: &Path) -> PathBuf {
     module_dir.join("NativeFirstPerson.ini")
 }
 
 fn ini_header() -> &'static str {
-    "; First-person horizontal FOV at 16:9. Range 80–120; invalid values reset to 90.\n\
+    "; First-person horizontal FOV at 16:9. Range 70–120; invalid values reset to 90.\n\
      ; default = mod default (90°).\n"
 }
 
@@ -45,6 +55,7 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.trim()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Parsed {
     Default,
     Degrees(u8),
@@ -57,19 +68,15 @@ fn parse_key(value: &str) -> Parsed {
     }
     let token = value.split_whitespace().next().unwrap_or(value).trim();
     let f = match token.parse::<f32>() {
-        Ok(v) => v,
-        Err(_) => return Parsed::Invalid,
+        Ok(v) if v.is_finite() => v,
+        _ => return Parsed::Invalid,
     };
     let d = f.round() as i32;
-    if (70..=120).contains(&d) {
-        Parsed::Degrees(clamp_fov(d as u8))
+    if (i32::from(FOV_MIN)..=i32::from(FOV_MAX)).contains(&d) {
+        Parsed::Degrees(d as u8)
     } else {
         Parsed::Invalid
     }
-}
-
-fn clamp_fov(degrees: u8) -> u8 {
-    degrees.clamp(FOV_MIN, FOV_MAX)
 }
 
 fn effective_slot(stored: u8, default: u8) -> u8 {
@@ -80,9 +87,43 @@ fn effective_slot(stored: u8, default: u8) -> u8 {
     }
 }
 
+fn format_slot(stored: u8) -> Cow<'static, str> {
+    if stored == 0 {
+        Cow::Borrowed("default")
+    } else {
+        Cow::Owned(stored.to_string())
+    }
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    let token = value.split_whitespace().next().unwrap_or(value).trim();
+    if token.eq_ignore_ascii_case("true")
+        || token == "1"
+        || token.eq_ignore_ascii_case("yes")
+        || token.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if token.eq_ignore_ascii_case("false")
+        || token == "0"
+        || token.eq_ignore_ascii_case("no")
+        || token.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn write_ini(path: &Path, foot: u8, vehicle: u8) {
+    let f = format_slot(foot);
+    let v = format_slot(vehicle);
+    let check = if CHECK_UPDATES.load(Ordering::Relaxed) {
+        "true"
+    } else {
+        "false"
+    };
     let body = format!(
-        "{}fov_on_foot = {foot}\nfov_in_vehicle = {vehicle}\n",
+        "{}fov_on_foot = {f}\nfov_in_vehicle = {v}\ncheck_updates = {check}\n",
         ini_header()
     );
     let _ = std::fs::write(path, body);
@@ -113,19 +154,22 @@ fn load_native_ini(path: &Path) {
                     vehicle = Parsed::Degrees(DEFAULT_IN_VEHICLE);
                 }
             }
+            "check_updates" => {
+                if let Some(enabled) = parse_bool(value) {
+                    CHECK_UPDATES.store(enabled, Ordering::Relaxed);
+                }
+            }
             _ => {}
         }
     }
 
     let foot_deg = match foot {
-        Parsed::Default => 0,
+        Parsed::Default | Parsed::Invalid => 0,
         Parsed::Degrees(d) => d,
-        Parsed::Invalid => 0,
     };
     let veh_deg = match vehicle {
-        Parsed::Default => 0,
+        Parsed::Default | Parsed::Invalid => 0,
         Parsed::Degrees(d) => d,
-        Parsed::Invalid => 0,
     };
 
     ON_FOOT.store(foot_deg, Ordering::Relaxed);
@@ -133,39 +177,25 @@ fn load_native_ini(path: &Path) {
 
     if invalid {
         log::line("NativeFirstPerson: invalid FOV in ini reset to 90");
-        let f = if foot_deg == 0 {
-            DEFAULT_ON_FOOT
-        } else {
-            foot_deg
-        };
-        let v = if veh_deg == 0 {
-            DEFAULT_IN_VEHICLE
-        } else {
-            veh_deg
-        };
-        write_ini(path, f, v);
+        write_ini(path, foot_deg, veh_deg);
     }
 }
 
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
 fn reload_native_if_changed(force: bool) {
-    let path = INI_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let Some(path) = path else {
+    let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(watch) = guard.as_mut() else {
         return;
     };
-    let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
-    if !force {
-        let same = {
-            let g = INI_MTIME.lock().unwrap_or_else(|e| e.into_inner());
-            g.as_ref().zip(mtime.as_ref()).is_some_and(|(a, b)| a == b)
-        };
-        if same {
-            return;
-        }
+    let mtime = file_mtime(&watch.path);
+    if !force && watch.mtime == mtime {
+        return;
     }
-    load_native_ini(&path);
-    if let Some(t) = mtime {
-        *INI_MTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
-    }
+    load_native_ini(&watch.path);
+    watch.mtime = file_mtime(&watch.path);
 }
 
 fn resolve_settings_ini() -> Option<PathBuf> {
@@ -178,28 +208,31 @@ fn resolve_settings_ini() -> Option<PathBuf> {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-        for ancestor in dir.ancestors().take(8) {
-            let candidate = ancestor
-                .join("gta-save")
-                .join(TITLE_STORAGE)
-                .join("settings.ini");
-            if candidate.is_file() {
-                return Some(candidate);
+            for ancestor in dir.ancestors().take(8) {
+                let candidate = ancestor
+                    .join("gta-save")
+                    .join(TITLE_STORAGE)
+                    .join("settings.ini");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                let candidate = ancestor
+                    .join("data")
+                    .join(TITLE_STORAGE)
+                    .join("settings.ini");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
-            let candidate = ancestor
-                .join("data")
-                .join(TITLE_STORAGE)
-                .join("settings.ini");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
         }
     }
     None
 }
 
 fn parse_settings_fov(text: &str) -> Parsed {
+    let has_picture = text
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case("[picture]"));
     let mut in_picture = false;
     let mut last = Parsed::Default;
     for line in text.lines() {
@@ -211,64 +244,68 @@ fn parse_settings_fov(text: &str) -> Parsed {
         let Some((key, value)) = entry(line) else {
             continue;
         };
-        if key == "first_person_fov" && (in_picture || !text.contains("[picture]")) {
+        if key == "first_person_fov" && (in_picture || !has_picture) {
             last = parse_key(value);
         }
     }
     last
 }
 
-fn mirror_settings_to_native(degrees: u8) {
-    let path = INI_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let Some(path) = path else {
+fn mirror_settings_to_native(foot: u8, vehicle: u8) {
+    let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(watch) = guard.as_mut() else {
         return;
     };
-    write_ini(&path, degrees, degrees);
-    ON_FOOT.store(degrees, Ordering::Relaxed);
-    IN_VEHICLE.store(degrees, Ordering::Relaxed);
-    if let Ok(m) = std::fs::metadata(&path) {
-        if let Ok(t) = m.modified() {
-            *INI_MTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
-        }
-    }
+    write_ini(&watch.path, foot, vehicle);
+    ON_FOOT.store(foot, Ordering::Relaxed);
+    IN_VEHICLE.store(vehicle, Ordering::Relaxed);
+    watch.mtime = file_mtime(&watch.path);
 }
 
-fn load_settings_ini(path: &Path) {
+fn load_settings_ini(path: &Path) -> Option<u8> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     match parse_settings_fov(&text) {
-        Parsed::Default => SETTINGS_FOV.store(0, Ordering::Relaxed),
+        Parsed::Default => {
+            SETTINGS_FOV.store(0, Ordering::Relaxed);
+            Some(0)
+        }
         Parsed::Degrees(d) => {
             SETTINGS_FOV.store(d, Ordering::Relaxed);
-            mirror_settings_to_native(d);
+            Some(d)
         }
         Parsed::Invalid => {
             log::line("NativeFirstPerson: invalid first_person_fov in settings.ini ignored");
             SETTINGS_FOV.store(0, Ordering::Relaxed);
+            None
         }
     }
 }
 
-fn reload_settings_if_changed(force: bool) {
-    let path = SETTINGS_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let Some(path) = path else {
-        return;
-    };
-    let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
-    if !force {
-        let same = {
-            let g = SETTINGS_MTIME.lock().unwrap_or_else(|e| e.into_inner());
-            g.as_ref().zip(mtime.as_ref()).is_some_and(|(a, b)| a == b)
+fn reload_settings_if_changed(force: bool, apply_mirror: bool) {
+    let path = {
+        let mut guard = SETTINGS_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(watch) = guard.as_mut() else {
+            return;
         };
-        if same {
+        let mtime = file_mtime(&watch.path);
+        if !force && watch.mtime == mtime {
             return;
         }
-    }
+        watch.mtime = mtime;
+        watch.path.clone()
+    };
     let before = SETTINGS_FOV.load(Ordering::Relaxed);
-    load_settings_ini(&path);
-    if let Some(t) = mtime {
-        *SETTINGS_MTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+    let Some(after) = load_settings_ini(&path) else {
+        return;
+    };
+    if apply_mirror && after != before {
+        if after != 0 {
+            mirror_settings_to_native(after, after);
+        } else {
+            // F10 slider explicitly reset from a non-default value back to default.
+            mirror_settings_to_native(DEFAULT_ON_FOOT, DEFAULT_IN_VEHICLE);
+        }
     }
-    let after = SETTINGS_FOV.load(Ordering::Relaxed);
     if after != before {
         log::line(&format!(
             "NativeFirstPerson: F10 settings.ini first_person_fov -> {}",
@@ -282,10 +319,15 @@ fn reload_settings_if_changed(force: bool) {
 }
 
 pub fn init(native_ini: PathBuf) {
-    if !native_ini.exists() {
+    let created_native = !native_ini.exists();
+    if created_native {
         write_ini(&native_ini, DEFAULT_ON_FOOT, DEFAULT_IN_VEHICLE);
     }
-    *INI_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(native_ini);
+    let native_mtime = file_mtime(&native_ini);
+    *NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(WatchedFile {
+        path: native_ini,
+        mtime: native_mtime,
+    });
     reload_native_if_changed(true);
 
     if let Some(settings) = resolve_settings_ini() {
@@ -293,11 +335,26 @@ pub fn init(native_ini: PathBuf) {
             "NativeFirstPerson: F10 settings at {}",
             settings.display()
         ));
-        *SETTINGS_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings.clone());
-        reload_settings_if_changed(true);
+        let settings_mtime = file_mtime(&settings);
+        let settings_is_newer = created_native
+            || match (settings_mtime, native_mtime) {
+                (Some(s), Some(n)) => s > n,
+                (Some(_), None) => true,
+                _ => false,
+            };
+        *SETTINGS_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(WatchedFile {
+            path: settings,
+            mtime: settings_mtime,
+        });
+        reload_settings_if_changed(true, settings_is_newer);
     } else {
-        log::line("NativeFirstPerson: settings.ini not found (F10 file sync off; env LARP_DATA_DIR)");
+        log::line(
+            "NativeFirstPerson: settings.ini not found (F10 file sync off; env LARP_DATA_DIR)",
+        );
     }
+
+    let _ = POLL_EPOCH.get_or_init(Instant::now);
+    LAST_POLL_MS.store(0, Ordering::Relaxed);
 
     log::line(&format!(
         "NativeFirstPerson: FOV native ini (foot={}, vehicle={}); settings={}",
@@ -307,14 +364,23 @@ pub fn init(native_ini: PathBuf) {
     ));
 }
 
+fn should_poll_now() -> bool {
+    let epoch = POLL_EPOCH.get_or_init(Instant::now);
+    let now_ms = epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let last = LAST_POLL_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < POLL_INTERVAL_MS {
+        return false;
+    }
+    LAST_POLL_MS
+        .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
 /// Called from the camera hook while in first-person (view mode 2).
 pub fn horizontal_fov(in_vehicle: bool) -> f32 {
-    reload_native_if_changed(false);
-    reload_settings_if_changed(false);
-
-    let settings = SETTINGS_FOV.load(Ordering::Relaxed);
-    if settings != 0 {
-        return f32::from(settings);
+    if should_poll_now() {
+        reload_native_if_changed(false);
+        reload_settings_if_changed(false, true);
     }
 
     let stored = if in_vehicle {
@@ -328,4 +394,120 @@ pub fn horizontal_fov(in_vehicle: bool) -> f32 {
         DEFAULT_ON_FOOT
     };
     f32::from(effective_slot(stored, default))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nfp_test_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parse_key_respects_70_to_120_range() {
+        assert_eq!(parse_key("default"), Parsed::Default);
+        assert_eq!(parse_key("DEFAULT"), Parsed::Default);
+        assert_eq!(parse_key("70"), Parsed::Degrees(70));
+        assert_eq!(parse_key("75"), Parsed::Degrees(75));
+        assert_eq!(parse_key("80"), Parsed::Degrees(80));
+        assert_eq!(parse_key("105.4"), Parsed::Degrees(105));
+        assert_eq!(parse_key("120"), Parsed::Degrees(120));
+        assert_eq!(parse_key("69"), Parsed::Invalid);
+        assert_eq!(parse_key("121"), Parsed::Invalid);
+        assert_eq!(parse_key("NaN"), Parsed::Invalid);
+        assert_eq!(parse_key("abc"), Parsed::Invalid);
+        assert_eq!(parse_bool("true"), Some(true));
+        assert_eq!(parse_bool("OFF"), Some(false));
+        assert_eq!(parse_bool("1"), Some(true));
+        assert_eq!(parse_bool("0"), Some(false));
+        assert_eq!(parse_bool("maybe"), None);
+    }
+
+    #[test]
+    fn parse_settings_fov_handles_case_insensitive_picture_section() {
+        let ini = "[Audio]\nfirst_person_fov = 115\n[Picture]\nfirst_person_fov = 98\n[Misc]\nfirst_person_fov = 85\n";
+        assert_eq!(parse_settings_fov(ini), Parsed::Degrees(98));
+
+        let no_section = "first_person_fov = 104\n";
+        assert_eq!(parse_settings_fov(no_section), Parsed::Degrees(104));
+
+        let wrong_section = "[Graphics]\nfirst_person_fov = 104\n[Picture]\n";
+        assert_eq!(parse_settings_fov(wrong_section), Parsed::Default);
+    }
+
+    #[test]
+    fn load_native_ini_resets_only_invalid_key_and_preserves_default() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("invalid_reset");
+        let ini = dir.join("NativeFirstPerson.ini");
+        std::fs::write(&ini, "fov_on_foot = 65\nfov_in_vehicle = default\n").unwrap();
+
+        load_native_ini(&ini);
+        assert_eq!(ON_FOOT.load(Ordering::Relaxed), 90);
+        assert_eq!(IN_VEHICLE.load(Ordering::Relaxed), 0);
+
+        let rewritten = std::fs::read_to_string(&ini).unwrap();
+        assert!(rewritten.contains("fov_on_foot = 90"));
+        assert!(rewritten.contains("fov_in_vehicle = default"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_native_ini_edit_is_not_shadowed_by_unchanged_settings() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("precedence");
+        let native = dir.join("NativeFirstPerson.ini");
+        let settings = dir.join("settings.ini");
+
+        std::fs::write(&native, "fov_on_foot = 90\nfov_in_vehicle = 90\n").unwrap();
+        std::fs::write(&settings, "[picture]\nfirst_person_fov = 105\n").unwrap();
+
+        *NATIVE_WATCH.lock().unwrap() = Some(WatchedFile {
+            path: native.clone(),
+            mtime: file_mtime(&native),
+        });
+        *SETTINGS_WATCH.lock().unwrap() = Some(WatchedFile {
+            path: settings.clone(),
+            mtime: file_mtime(&settings),
+        });
+
+        // Simulate F10 settings change -> mirrors 105 to NativeFirstPerson.ini.
+        SETTINGS_FOV.store(0, Ordering::Relaxed);
+        reload_settings_if_changed(true, true);
+        assert_eq!(ON_FOOT.load(Ordering::Relaxed), 105);
+        assert_eq!(IN_VEHICLE.load(Ordering::Relaxed), 105);
+
+        // User edits NativeFirstPerson.ini afterwards (settings.ini unchanged).
+        std::fs::write(&native, "fov_on_foot = 112\nfov_in_vehicle = 88\n").unwrap();
+        reload_native_if_changed(true);
+        reload_settings_if_changed(false, true);
+        assert_eq!(ON_FOOT.load(Ordering::Relaxed), 112);
+        assert_eq!(IN_VEHICLE.load(Ordering::Relaxed), 88);
+
+        // Changing an unrelated setting in settings.ini (first_person_fov still 105)
+        // must not overwrite manual NativeFirstPerson.ini edits.
+        std::fs::write(&settings, "[picture]\ngamma = 24\nfirst_person_fov = 105\n").unwrap();
+        reload_settings_if_changed(true, true);
+        assert_eq!(ON_FOOT.load(Ordering::Relaxed), 112);
+        assert_eq!(IN_VEHICLE.load(Ordering::Relaxed), 88);
+
+        // Resetting first_person_fov in F10 back to default resets both slots to 90.
+        std::fs::write(
+            &settings,
+            "[picture]\ngamma = 24\nfirst_person_fov = default\n",
+        )
+        .unwrap();
+        reload_settings_if_changed(true, true);
+        assert_eq!(ON_FOOT.load(Ordering::Relaxed), 90);
+        assert_eq!(IN_VEHICLE.load(Ordering::Relaxed), 90);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

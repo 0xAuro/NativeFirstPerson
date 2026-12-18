@@ -73,6 +73,10 @@ pub const HOOKS: NativeFirstPersonHooks = NativeFirstPersonHooks {
     },
 };
 
+pub(crate) fn ptr_ok(addr: u64) -> bool {
+    (0x10000..0x0000_7FFF_FFFF_0000).contains(&addr)
+}
+
 pub fn title_base_matches_public(base: usize) -> bool {
     title_base_matches(base)
 }
@@ -127,25 +131,40 @@ pub unsafe fn find_title_base() -> Option<usize> {
     }
 
     use windows_sys::Win32::System::Memory::{
-        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, VirtualQuery,
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
     };
     let site_off = HOOKS.view_state_pre_toggle_call;
     let mut addr = 0usize;
     let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
     loop {
-        let n = VirtualQuery(addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>());
+        let n = VirtualQuery(
+            addr as _,
+            &mut mbi,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        );
         if n == 0 {
             break;
         }
         let region = mbi.BaseAddress as usize;
-        let end = region + mbi.RegionSize;
-        if mbi.State == windows_sys::Win32::System::Memory::MEM_COMMIT
+        let end = region.saturating_add(mbi.RegionSize);
+        if mbi.State == MEM_COMMIT
             && matches!(
                 mbi.Protect,
                 PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
             )
             && end > site_off + 5
         {
+            // Check AllocationBase first in case .text is mapped separately from the PE header.
+            let alloc_base = mbi.AllocationBase as usize;
+            if alloc_base != 0
+                && alloc_base <= region
+                && alloc_base + site_off >= region
+                && alloc_base + site_off + 5 <= end
+                && title_base_matches(alloc_base)
+            {
+                return Some(alloc_base);
+            }
             let mut p = region;
             let last = end.saturating_sub(site_off + 5);
             while p <= last {
@@ -173,7 +192,45 @@ pub(crate) fn rel32_call_target(code: &[u8], site: usize) -> Option<usize> {
     Some((site as i64 + 5 + i64::from(rel)) as usize)
 }
 
-fn call_targets(site: usize, target: usize) -> bool {
+pub(crate) fn call_targets(site: usize, target: usize) -> bool {
     let code = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
     larp_loader::callhook::is_call_to(code, site, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ptr_ok, rel32_call_target};
+
+    #[test]
+    fn rel32_resolves_positive_and_negative_offsets() {
+        let mut forward = [0xE8, 0, 0, 0, 0];
+        forward[1..5].copy_from_slice(&0x1234i32.to_le_bytes());
+        assert_eq!(
+            rel32_call_target(&forward, 0x1000),
+            Some(0x1000 + 5 + 0x1234)
+        );
+
+        let mut backward = [0xE8, 0, 0, 0, 0];
+        backward[1..5].copy_from_slice(&(-0x200i32).to_le_bytes());
+        assert_eq!(
+            rel32_call_target(&backward, 0x2000),
+            Some(0x2000 + 5 - 0x200)
+        );
+    }
+
+    #[test]
+    fn rel32_rejects_non_call_and_short_slice() {
+        assert_eq!(rel32_call_target(&[0xE8, 1, 2, 3], 0x1000), None);
+        assert_eq!(rel32_call_target(&[0xE9, 0, 0, 0, 0], 0x1000), None);
+    }
+
+    #[test]
+    fn ptr_ok_bounds() {
+        assert!(!ptr_ok(0));
+        assert!(!ptr_ok(0xFFFF));
+        assert!(ptr_ok(0x10000));
+        assert!(ptr_ok(0x0000_7FFF_FFFE_FFFF));
+        assert!(!ptr_ok(0x0000_7FFF_FFFF_0000));
+        assert!(!ptr_ok(u64::MAX));
+    }
 }

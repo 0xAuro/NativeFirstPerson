@@ -1,26 +1,26 @@
-//! Game-process first-person mod: camera menu on gamepad, Y on first-person prompt; FOV INI. Stock vodka + VISE plugin.
+//! Standalone VISE plugin: native first-person camera toggle (gamepad camera menu Y prompt) and horizontal FOV INI.
 
 #![allow(unsafe_op_in_unsafe_fn)]
+// `[lib] name = "NativeFirstPerson"` intentionally produces `NativeFirstPerson.dll`.
+#![allow(non_snake_case)]
 
 mod firstperson;
 mod fov;
 mod fov_sync;
-mod fp_state;
 mod hooks;
 mod log;
 mod thread_pause;
+mod update_check;
 mod vise;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
-use std::time::Duration;
+use std::sync::Once;
 
 pub(crate) static INSTALLED: AtomicBool = AtomicBool::new(false);
-static STARTED: AtomicBool = AtomicBool::new(false);
 static MODULE: AtomicUsize = AtomicUsize::new(0);
 
 fn module_dir() -> Option<std::path::PathBuf> {
-    let h = MODULE.load(Ordering::Relaxed) as isize;
+    let h = MODULE.load(Ordering::Relaxed);
     if h == 0 {
         return None;
     }
@@ -39,45 +39,27 @@ fn module_dir() -> Option<std::path::PathBuf> {
     path.parent().map(std::path::Path::to_path_buf)
 }
 
-fn init_fov_config() {
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if ONCE.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let native = module_dir()
-        .map(|dir| fov_sync::native_ini_path_for_dir(&dir))
-        .unwrap_or_else(|| std::path::PathBuf::from("plugins/NativeFirstPerson.ini"));
-    fov_sync::init(native);
-}
-
-fn worker() {
-    loop {
-        if INSTALLED.load(Ordering::Acquire) {
-            return;
+/// Initializes sidecar logging and FOV configuration once outside the DLL loader lock.
+pub(crate) fn ensure_runtime_init() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let h = MODULE.load(Ordering::Acquire);
+        if h != 0 {
+            log::init_beside_module(h);
         }
-        init_fov_config();
-        let Some(base) = (unsafe { hooks::find_title_base() }) else {
-            thread::sleep(Duration::from_millis(25));
-            continue;
-        };
-        vise::try_install_with_base(base, None);
-        if INSTALLED.load(Ordering::Acquire) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+        log::line("NativeFirstPerson: runtime initialized");
+        let native = module_dir()
+            .map(|dir| fov_sync::native_ini_path_for_dir(&dir))
+            .unwrap_or_else(|| std::path::PathBuf::from("plugins/NativeFirstPerson.ini"));
+        fov_sync::init(native);
+        update_check::start_async_if_enabled();
+    });
 }
 
-fn spawn_worker_once() {
-    if STARTED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    thread::Builder::new()
-        .name("NativeFirstPerson".into())
-        .spawn(worker)
-        .ok();
-}
-
+/// Windows DLL entry point invoked by the OS loader.
+///
+/// # Safety
+/// Must only be called by the Windows loader with a valid module handle and attach/detach reason.
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(
     module: *mut std::ffi::c_void,
@@ -87,9 +69,9 @@ pub unsafe extern "system" fn DllMain(
     const DLL_PROCESS_ATTACH: u32 = 1;
     if reason == DLL_PROCESS_ATTACH {
         MODULE.store(module as usize, Ordering::Release);
-        log::init_beside_module(module as usize);
-        log::line("NativeFirstPerson: DllMain attach");
-        spawn_worker_once();
+        unsafe {
+            windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls(module);
+        }
     }
     1
 }

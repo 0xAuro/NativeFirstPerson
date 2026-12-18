@@ -1,0 +1,23 @@
+changelog:
+  exclude:
+    labels:
+      - documentation
+      - docs
+      - chore
+      - ci
+      - automation
+      - ignore-for-release
+    authors:
+      - nativefirstperson-release[bot]
+  categories:
+    - title: Features
+      labels:
+        - enhancement
+        - feature
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+    - title: Other Changes
+      labels:
+        - "*"

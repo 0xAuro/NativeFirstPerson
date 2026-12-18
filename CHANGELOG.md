@@ -7,9 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-17
+
+### Added
+
+- Startup update check (`check_updates = true` in `NativeFirstPerson.ini`) that shows a left-aligned DX12 overlay toast via VISE `register_hud` (with `VISE::_SHOW_HINT` fallback) when a newer GitHub release is available.
+- Unit tests for hook helpers, view-state toggle logic, FOV math, INI sync, update checks, and release scripts, plus a GitHub Actions CI workflow (`fmt`, `clippy`, `test`).
+
 ### Changed
 
+- Expanded supported horizontal FOV range to **70–120** (matching vodka's F10 slider) in both `NativeFirstPerson.ini` and `settings.ini`.
 - GitHub Releases ship only `NativeFirstPerson-v{version}.zip` (no loose `.asi` / `.ini` assets).
+
+### Fixed
+
+- Moved runtime initialization out of `DllMain` (avoiding OS loader-lock I/O and thread-spawn hazards) and serialized hook installation so `on_tick` cannot race or deadlock.
+- Pre-validated all hook and patch sites before modifying code, stopping per-tick retry/log spam on incompatible builds or hosts that already hook those sites.
+- Throttled INI mtime polling to 250 ms instead of stat'ing files on every rendered camera frame.
+- Prevented unchanged `settings.ini` values or unrelated F10 setting edits from overriding manual `NativeFirstPerson.ini` edits, and preserved `default` when resetting an invalid sibling key.
 
 ## [0.1.1] - 2026-12-16
 

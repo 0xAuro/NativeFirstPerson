@@ -1,6 +1,6 @@
 [package]
 name = "native-first-person"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "VISE plugin: first-person camera toggle and horizontal FOV"
@@ -16,6 +16,7 @@ name = "NativeFirstPerson"
 larp-loader = { git = "https://github.com/skuza-oss/vodka", tag = "v0.7.6", package = "larp-loader" }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Threading",

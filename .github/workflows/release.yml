@@ -9,7 +9,7 @@ on:
       tag:
         description: "Tag to build and publish (e.g. v0.1.0); created on this commit if missing"
         required: true
-        default: "v0.1.1"
+        default: "v0.1.2"
       force:
         description: "Rebuild even if the GitHub release already exists (replaces assets)"
         type: boolean
@@ -73,12 +73,9 @@ jobs:
         id: gate
         shell: bash
         run: |
-          if [[ "${{ steps.ver.outputs.release_exists }}" == "true" && "${{ github.event_name }}" == "push" && "${{ inputs.force }}" != "true" ]]; then
+          if [[ "${{ steps.ver.outputs.release_exists }}" == "true" && "${{ inputs.force }}" != "true" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "Release ${{ steps.ver.outputs.tag }} already exists — use workflow_dispatch with force=true to replace assets."
-          elif [[ "${{ steps.ver.outputs.release_exists }}" == "true" && "${{ inputs.force }}" != "true" ]]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "Release exists; pass force=true to rebuild."
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -159,7 +156,7 @@ jobs:
             echo
             echo "This release is a **convenient packaged build** of what is in the repo, not the only way to use NativeFirstPerson."
             echo
-            echo "> Prefer not to trust a binary? [Clone the source](https://github.com/${GITHUB_REPOSITORY}), \`cargo build --release\`, rename \`NativeFirstPerson.dll\` → \`NativeFirstPerson.asi\`, and copy \`NativeFirstPerson.ini.example\` beside it."
+            echo "> Prefer not to trust a binary? [Clone the source](https://github.com/${GITHUB_REPOSITORY}), run \`cargo fetch --locked\`, \`./.github/scripts/patch-vodka-larp-loader-cpuid.ps1\`, and \`cargo build --release --locked\`, rename \`NativeFirstPerson.dll\` → \`NativeFirstPerson.asi\`, and copy \`NativeFirstPerson.ini.example\` beside it."
             echo
             echo "### Install"
             echo
@@ -177,10 +174,9 @@ jobs:
               echo "First public release of NativeFirstPerson."
               echo
             else
-              echo "## What's Changed"
-              echo
               gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
                 -f tag_name="$TAG" \
+                -f target_commitish="${GITHUB_SHA}" \
                 -f previous_tag_name="$PREV" \
                 --jq .body
               echo
@@ -240,7 +236,7 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@v2
         with:
-          app-id: ${{ vars.NFP_APP_ID }}
+          client-id: ${{ vars.NFP_APP_ID }}
           private-key: ${{ secrets.NFP_APP_PRIVATE_KEY }}
 
       - name: Resolve GitHub App committer identity

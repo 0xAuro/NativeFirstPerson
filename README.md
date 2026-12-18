@@ -5,7 +5,7 @@
 <h1 align="center">NativeFirstPerson</h1>
 
 <p align="center">
-  VISE plugin for native first-person camera. Open the camera menu on gamepad and press <strong>Y</strong> on the first-person prompt. Horizontal first-person FOV is read from a sidecar ini.
+  Standalone <a href="https://github.com/letilav0/VISE">VISE</a> plugin that enables the native first-person camera and customizable horizontal FOV across any compatible port. Open the in-game camera menu on gamepad and press <strong>Y</strong> on the first-person prompt.
 </p>
 
 ---
@@ -33,12 +33,12 @@ GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships 
 
 `.asi` plugins run native code inside the host. Only use mods from sources you trust.
 
-## Requirements
+## Compatibility & Requirements
 
 - Windows 10 or 11 x64
-- A host with the [VISE loader](https://github.com/letilav0/VISE) installed
-- A [vodka](https://github.com/skuza-oss/vodka) or compatible port of that host
-- A working `plugins/` folder for VISE modules
+- A supported title build (hooks target the base image directly, so it works on **any port/runtime** with VISE — such as [vodka](https://github.com/skuza-oss/vodka) and other compatible hosts — that does not already include larp PR `#2767`)
+- Not needed on upstream **larp** (which already ships this feature natively; if loaded there, byte prechecks safely disable the plugin instead of conflicting)
+- [VISE loader](https://github.com/letilav0/VISE) installed with a working `plugins/` folder
 
 ## Quick start
 
@@ -57,28 +57,31 @@ No Rust or `cargo` needed.
 ```powershell
 git clone https://github.com/0xAuro/NativeFirstPerson.git
 cd NativeFirstPerson
-cargo build --release
+cargo fetch --locked
+.\.github\scripts\patch-vodka-larp-loader-cpuid.ps1
+cargo build --release --locked
 ```
 
-Rename `target\release\NativeFirstPerson.dll` to `NativeFirstPerson.asi` and install as above.
+Rename `target\release\NativeFirstPerson.dll` to `NativeFirstPerson.asi`, copy `NativeFirstPerson.ini.example` to `NativeFirstPerson.ini`, and install both in `plugins/`.
 
 > AV heuristics sometimes flag `target/` or `.cargo/git/checkouts/` (e.g. `blake3` build scripts). Prefer Releases if you do not want to compile locally.
 
 ## Config / How to use
 
-`NativeFirstPerson.ini` lives beside `NativeFirstPerson.asi`.
+- Open the in-game **camera menu** on gamepad and press **Y** on the first-person prompt to toggle first-person view.
+- `NativeFirstPerson.ini` lives beside `NativeFirstPerson.asi` and hot-reloads while you play.
 
-### Option 1: Edit the INI
+### Option 1: Edit the INI (all ports)
 
-- Set `fov_on_foot` and `fov_in_vehicle` to `default` or a number from **80** to **120** (horizontal at 16:9). Invalid values reset to **90°**.
+- Set `fov_on_foot` and `fov_in_vehicle` independently to `default` or a number from **70** to **120** (horizontal at 16:9). Invalid values reset to **90°**.
+- Set `check_updates = true` (default) or `false` to control the one-shot startup check against `https://github.com/0xAuro/NativeFirstPerson/releases/latest` (shows an in-game VISE hint box when a newer release is available).
 
-### Option 2: vodka F10 FOV slider
+### Option 2: Live F10 FOV slider (vodka & compatible hosts)
 
-- In vodka’s **F10** menu, move the FOV slider and confirm to apply.
-- Foot and vehicle FOV are not set separately; one value applies to both.
-- The value is written to `NativeFirstPerson.ini` and overwrites what was there.
+- On hosts that expose an **F10** picture menu writing `settings.ini` (such as [vodka](https://github.com/skuza-oss/vodka)), moving the **First-person FOV** slider (`70–120`) and confirming applies live and writes that value to both slots in `NativeFirstPerson.ini`.
+- Changing unrelated F10 settings does not overwrite your `NativeFirstPerson.ini` values.
 
-> Optional `NativeFirstPerson.log` next to the module when logging is on.
+> Diagnostic output is written to `NativeFirstPerson.log` next to the plugin.
 
 ## Releases
 
@@ -86,11 +89,11 @@ See [CHANGELOG.md](CHANGELOG.md).
 
 ## Credits
 
-**Port, not a from-scratch camera mod.** This repo brings the larpcity **larp** first-person path to a standalone [VISE](https://github.com/letilav0/VISE) plugin on a [vodka](https://github.com/skuza-oss/vodka) host.
+**Port, not a from-scratch camera mod.** This repo brings the larpcity **larp** native first-person path to a standalone [VISE](https://github.com/letilav0/VISE) plugin compatible with any port running the supported title build.
 
 Original first-person view and camera-prompt behavior: larpcity larp PR **#2767**. Implementation: [@reqlay](https://github.com/reqlay).
 
-Port and FOV INI glue: [@0xAuro](https://github.com/0xAuro).
+Standalone VISE port and FOV INI glue: [@0xAuro](https://github.com/0xAuro).
 
 ## License
 

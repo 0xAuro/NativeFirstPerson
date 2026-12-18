@@ -1,15 +1,26 @@
 //! Briefly suspend other threads in this process while patching title code.
 
-pub fn with_other_threads_paused<R>(f: impl FnOnce() -> R) -> R {
-    let suspended = suspend_other_threads();
-    let out = f();
-    for h in suspended {
-        unsafe {
-            windows_sys::Win32::System::Threading::ResumeThread(h);
-            windows_sys::Win32::Foundation::CloseHandle(h);
+struct SuspendedThreads(Vec<*mut std::ffi::c_void>);
+
+impl Drop for SuspendedThreads {
+    fn drop(&mut self) {
+        for h in self.0.drain(..) {
+            unsafe {
+                windows_sys::Win32::System::Threading::ResumeThread(h);
+                windows_sys::Win32::Foundation::CloseHandle(h);
+            }
         }
     }
-    out
+}
+
+/// Suspends all other threads in the current process for the duration of `f`,
+/// resuming them on return or unwind.
+///
+/// Callers should pre-validate inputs and minimize allocations inside `f`
+/// (note that `larp-loader::callhook::redirect_call` still allocates internally).
+pub fn with_other_threads_paused<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = SuspendedThreads(suspend_other_threads());
+    f()
 }
 
 fn suspend_other_threads() -> Vec<*mut std::ffi::c_void> {
