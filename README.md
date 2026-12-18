@@ -5,7 +5,7 @@
 <h1 align="center">NativeFirstPerson</h1>
 
 <p align="center">
-  Standalone <a href="https://github.com/letilav0/VISE">VISE</a> plugin that enables the native first-person camera and customizable horizontal FOV across any compatible port. Open the in-game camera menu on gamepad and press <strong>Y</strong> on the first-person prompt.
+  Standalone <a href="https://github.com/letilav0/VISE">VISE</a> plugin that enables the native first-person camera and customizable horizontal FOV (with an in-game Pause Menu settings page and sidecar INI) across any compatible port. Open the in-game camera menu on gamepad and press <strong>Y</strong> on the first-person prompt.
 </p>
 
 ---
@@ -71,12 +71,17 @@ Rename `target\release\NativeFirstPerson.dll` to `NativeFirstPerson.asi`, copy `
 - Open the in-game **camera menu** on gamepad and press **Y** on the first-person prompt to toggle first-person view.
 - `NativeFirstPerson.ini` lives beside `NativeFirstPerson.asi` and hot-reloads while you play.
 
-### Option 1: Edit the INI (all ports)
+### Option 1: In-game Pause Menu (all ports, VISE ABI 1.5+)
+
+- Open the game's **Pause Menu** and select **Native First Person** to adjust **On-Foot FOV (`70–120` / Default)**, **In-Vehicle FOV (`70–120` / Default)**, **Startup Update Alerts**, or **Reset FOV to Default** live with gamepad (`D-Pad` / `LB`/`RB` ±5° / `A` / `B`) or keyboard (`Arrows`/`WASD`, `Shift` ±5°, `Enter`, `Esc`).
+- Changes apply immediately and save to `NativeFirstPerson.ini`.
+
+### Option 2: Edit the INI (all ports)
 
 - Set `fov_on_foot` and `fov_in_vehicle` independently to `default` or a number from **70** to **120** (horizontal at 16:9). Invalid values reset to **90°**.
-- Set `check_updates = true` (default) or `false` to control the one-shot startup check against `https://github.com/0xAuro/NativeFirstPerson/releases/latest` (shows an in-game VISE hint box when a newer release is available).
+- Set `check_updates = true` (default) or `false` to control the one-shot startup check against `https://github.com/0xAuro/NativeFirstPerson/releases/latest` (shows an in-game VISE overlay toast when a newer release is available).
 
-### Option 2: Live F10 FOV slider (vodka & compatible hosts)
+### Option 3: Live F10 FOV slider (vodka & compatible hosts)
 
 - On hosts that expose an **F10** picture menu writing `settings.ini` (such as [vodka](https://github.com/skuza-oss/vodka)), moving the **First-person FOV** slider (`70–120`) and confirming applies live and writes that value to both slots in `NativeFirstPerson.ini`.
 - Changing unrelated F10 settings does not overwrite your `NativeFirstPerson.ini` values.
