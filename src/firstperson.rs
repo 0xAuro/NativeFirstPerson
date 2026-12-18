@@ -3,10 +3,10 @@
 //! `apps/larp/src/hooks.rs` `first_person` → `larp_hle::firstperson::install_view_state`.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use crate::hooks::NativeFirstPersonHooks;
+use crate::hooks::{call_targets, ptr_ok, NativeFirstPersonHooks};
 use larp_loader::callhook::{self, Regs};
 
 const THIRD_PERSON: u32 = 0;
@@ -22,9 +22,8 @@ const GP_FP_ACTIVE_AT: usize = 0xBEC;
 const GP_SWITCHED_TO_TP_AT: usize = 0xBF1;
 const GP_SWITCHED_TO_FP_AT: usize = 0xBF2;
 
-const SYNC_NONE: u8 = 0;
-const SYNC_OFF: u8 = 1;
-const SYNC_ON: u8 = 2;
+const PATCH_AT: &[u8] = &[0xB8, 0x98, 0x01, 0x00, 0x00];
+const PATCH_TO: &[u8] = &[0xB8, 0x01, 0x00, 0x00, 0x00];
 
 struct ViewStateRuntime {
     layout: crate::hooks::ViewStateLayout,
@@ -42,26 +41,10 @@ struct ViewStateRuntime {
 
 static ON: AtomicBool = AtomicBool::new(false);
 static APPLIED: AtomicBool = AtomicBool::new(false);
-/// Pending native-prompt toggle (larp `NATIVE_SYNC`; menu sync not used in this ASI).
-static NATIVE_SYNC: AtomicU8 = AtomicU8::new(SYNC_NONE);
 static VS_RT: OnceLock<ViewStateRuntime> = OnceLock::new();
-
-/// Same as `larp_hle::firstperson::set`.
-pub fn set(on: bool) {
-    NATIVE_SYNC.store(SYNC_NONE, Ordering::Release);
-    ON.store(on, Ordering::Release);
-}
-
-pub fn on() -> bool {
-    ON.load(Ordering::Acquire)
-}
 
 thread_local! {
     static VS_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
-}
-
-fn ptr_ok(addr: u64) -> bool {
-    addr >= 0x10000 && addr < 0x0000_7FFF_FFFF_0000
 }
 
 struct ViewStateOps {
@@ -82,8 +65,14 @@ fn title_native_fp_pressed() -> bool {
         if !ptr_ok(mgr) {
             return false;
         }
-        let count = (mgr as *const u8).add(PROMPT_FIRED_COUNT_AT).cast::<u32>().read_unaligned();
-        let list = (mgr as *const u8).add(PROMPT_FIRED_LIST_AT).cast::<u64>().read_unaligned();
+        let count = (mgr as *const u8)
+            .add(PROMPT_FIRED_COUNT_AT)
+            .cast::<u32>()
+            .read_unaligned();
+        let list = (mgr as *const u8)
+            .add(PROMPT_FIRED_LIST_AT)
+            .cast::<u64>()
+            .read_unaligned();
         if count == 0 || !ptr_ok(list) {
             return false;
         }
@@ -140,7 +129,10 @@ unsafe extern "C" fn cam_postfx_start_entered(regs: *mut Regs) {
         if !ptr_ok(meta) {
             return;
         }
-        let fp_blink_hash = (meta as *const u8).add(GP_META_FP_BLINK_AT).cast::<u32>().read_unaligned();
+        let fp_blink_hash = (meta as *const u8)
+            .add(GP_META_FP_BLINK_AT)
+            .cast::<u32>()
+            .read_unaligned();
         should_suppress_cam_blink(
             layer,
             regs.rcx as u32,
@@ -158,7 +150,9 @@ unsafe extern "C" fn cam_postfx_start_entered(regs: *mut Regs) {
 
 unsafe fn title_set_view_mode(vs: *mut u8, mode: u32) {
     if let Some(rt) = VS_RT.get() {
-        unsafe { std::mem::transmute::<usize, extern "C" fn(*mut u8, u32)>(rt.set_view_mode)(vs, mode) };
+        unsafe {
+            std::mem::transmute::<usize, extern "C" fn(*mut u8, u32)>(rt.set_view_mode)(vs, mode)
+        };
     }
 }
 
@@ -172,7 +166,13 @@ unsafe fn title_get_pref_dist(vs: *mut u8) -> u32 {
 
 unsafe fn title_apply_dist_mode(vs: *mut u8, dist: u32, fallback_ac: u32) {
     if let Some(rt) = VS_RT.get() {
-        unsafe { std::mem::transmute::<usize, extern "C" fn(*mut u8, u32, u32)>(rt.apply_dist_mode)(vs, dist, fallback_ac) };
+        unsafe {
+            std::mem::transmute::<usize, extern "C" fn(*mut u8, u32, u32)>(rt.apply_dist_mode)(
+                vs,
+                dist,
+                fallback_ac,
+            )
+        };
     }
 }
 
@@ -182,10 +182,19 @@ unsafe fn title_update_presets(vs: *mut u8) {
     }
 }
 
-unsafe fn step_view_state(vs: *mut u8, layout: &crate::hooks::ViewStateLayout, ops: &ViewStateOps) {
+unsafe fn step_view_state(
+    vs: *mut u8,
+    layout: &crate::hooks::ViewStateLayout,
+    ops: &ViewStateOps,
+    on_flag: &AtomicBool,
+    applied_flag: &AtomicBool,
+) {
     unsafe {
         let mode_ptr = vs.add(layout.mode_at).cast::<u32>();
-        let override_target = vs.add(layout.override_target_at).cast::<i32>().read_unaligned();
+        let override_target = vs
+            .add(layout.override_target_at)
+            .cast::<i32>()
+            .read_unaligned();
         let suppress_frame = vs.add(layout.suppress_frame_at).read();
         let suspended_fp_ptr = vs.add(layout.suspended_fp_at);
         let override_active = vs.add(layout.override_active_at).read();
@@ -196,8 +205,14 @@ unsafe fn step_view_state(vs: *mut u8, layout: &crate::hooks::ViewStateLayout, o
         let director_override = vs.add(layout.director_override_at).read();
 
         let ext_suppress = {
-            let owner = vs.add(layout.suppress_owner_at).cast::<u64>().read_unaligned();
-            let flag_ptr = vs.add(layout.suppress_flag_ptr_at).cast::<u64>().read_unaligned();
+            let owner = vs
+                .add(layout.suppress_owner_at)
+                .cast::<u64>()
+                .read_unaligned();
+            let flag_ptr = vs
+                .add(layout.suppress_flag_ptr_at)
+                .cast::<u64>()
+                .read_unaligned();
             owner != 0 && ptr_ok(flag_ptr) && (flag_ptr as *const u8).read_unaligned() != 0
         };
 
@@ -208,7 +223,8 @@ unsafe fn step_view_state(vs: *mut u8, layout: &crate::hooks::ViewStateLayout, o
         let blocked_for_entry = suppress_frame != 0
             || ped_forbids_fp != 0
             || (override_active != 0 && override_target == THIRD_PERSON as i32);
-        let suppressed = blocked_for_entry || suspended_fp != 0 || director_override != 0 || ext_suppress;
+        let suppressed =
+            blocked_for_entry || suspended_fp != 0 || director_override != 0 || ext_suppress;
 
         // Mirror `view_state::Update`'s native prompt guards before syncing option state,
         // then let the title's own prompt handler apply the toggle right below.
@@ -216,32 +232,30 @@ unsafe fn step_view_state(vs: *mut u8, layout: &crate::hooks::ViewStateLayout, o
             if director_override == 0 {
                 if mode == THIRD_PERSON {
                     if !blocked_for_entry {
-                        ON.store(true, Ordering::Release);
-                        APPLIED.store(true, Ordering::Relaxed);
-                        NATIVE_SYNC.store(SYNC_ON, Ordering::Release);
+                        on_flag.store(true, Ordering::Release);
+                        applied_flag.store(true, Ordering::Relaxed);
                     }
                 } else {
-                    ON.store(false, Ordering::Release);
-                    APPLIED.store(false, Ordering::Relaxed);
-                    NATIVE_SYNC.store(SYNC_OFF, Ordering::Release);
+                    on_flag.store(false, Ordering::Release);
+                    applied_flag.store(false, Ordering::Relaxed);
                 }
             }
             return;
         }
 
-        if on() {
-            let applied = APPLIED.load(Ordering::Relaxed);
+        if on_flag.load(Ordering::Acquire) {
+            let applied = applied_flag.load(Ordering::Relaxed);
             if gameplay_dominant && !suppressed && (!applied || mode == THIRD_PERSON) {
                 (ops.set_view_mode)(vs, FIRST_PERSON);
                 user_toggled_ptr.write(1);
                 pref_tp_ptr.write(0);
                 (ops.update_presets)(vs);
-                APPLIED.store(true, Ordering::Relaxed);
+                applied_flag.store(true, Ordering::Relaxed);
             }
             return;
         }
 
-        if !APPLIED.load(Ordering::Relaxed) {
+        if !applied_flag.load(Ordering::Relaxed) {
             return;
         }
 
@@ -250,7 +264,7 @@ unsafe fn step_view_state(vs: *mut u8, layout: &crate::hooks::ViewStateLayout, o
             return;
         }
 
-        APPLIED.store(false, Ordering::Relaxed);
+        applied_flag.store(false, Ordering::Relaxed);
         (ops.set_view_mode)(vs, THIRD_PERSON);
         if use_pref_dist != 0 {
             let dist = (ops.get_pref_dist)(vs);
@@ -290,7 +304,7 @@ unsafe extern "C" fn view_state_pre_toggle_returned(_rax: u64, slot: *mut u64) {
         is_gameplay_dominant: title_is_gameplay_dominant,
         native_fp_pressed: title_native_fp_pressed,
     };
-    unsafe { step_view_state(vs as *mut u8, &rt.layout, &OPS) };
+    unsafe { step_view_state(vs as *mut u8, &rt.layout, &OPS, &ON, &APPLIED) };
 }
 
 fn should_inject_native_fp_prompt(mgr: u64, existing_hash: u32, ctx: u64) -> bool {
@@ -314,13 +328,53 @@ unsafe extern "C" fn register_prompt_entered(regs: *mut Regs) {
     }
 }
 
+/// Validates every hook/patch site before any title bytes are modified.
+///
 /// # Safety
-/// Mapped title at `base`, no title threads yet.
-pub unsafe fn install_view_state(base: usize, p: &NativeFirstPersonHooks) -> bool {
-    let after_stub = match callhook::after_stub(view_state_pre_toggle_returned) {
-        Ok(stub) => stub,
-        Err(_) => return false,
-    };
+/// Mapped title image at `base`.
+pub unsafe fn precheck_view_state(base: usize, p: &NativeFirstPersonHooks) -> Result<(), String> {
+    if !call_targets(
+        base + p.view_state_pre_toggle_call,
+        base + p.view_state_pre_toggle_target,
+    ) {
+        return Err(format!(
+            "view_state_pre_toggle_call mismatch at title+{:#x}",
+            p.view_state_pre_toggle_call
+        ));
+    }
+    let patch_site = base + p.native_prompt_allow_patch;
+    let found = unsafe { std::slice::from_raw_parts(patch_site as *const u8, PATCH_AT.len()) };
+    if found != PATCH_AT && found != PATCH_TO {
+        return Err(format!(
+            "native_prompt_allow_patch mismatch at title+{:#x}: {found:02x?}",
+            p.native_prompt_allow_patch
+        ));
+    }
+    if !call_targets(
+        base + p.register_prompt_call,
+        base + p.register_prompt_target,
+    ) {
+        return Err(format!(
+            "register_prompt_call mismatch at title+{:#x}",
+            p.register_prompt_call
+        ));
+    }
+    if !call_targets(
+        base + p.cam_postfx_start_call,
+        base + p.cam_postfx_start_target,
+    ) {
+        return Err(format!(
+            "cam_postfx_start_call mismatch at title+{:#x}",
+            p.cam_postfx_start_call
+        ));
+    }
+    Ok(())
+}
+
+/// Allocates the return stub and initializes runtime addresses before pausing threads.
+pub fn prepare_view_state(base: usize, p: &NativeFirstPersonHooks) -> Result<(), String> {
+    let after_stub = callhook::after_stub(view_state_pre_toggle_returned)
+        .map_err(|e| format!("after_stub failed: {e}"))?;
     let _ = VS_RT.set(ViewStateRuntime {
         layout: p.view_state_layout,
         after_stub,
@@ -334,19 +388,26 @@ pub unsafe fn install_view_state(base: usize, p: &NativeFirstPersonHooks) -> boo
         dominant_director: base + p.dominant_director,
         gameplay_director: base + p.gameplay_director,
     });
+    Ok(())
+}
 
+/// Applies all pre-validated view-state hooks and byte patches.
+///
+/// # Safety
+/// Mapped title at `base`; caller must have run [`precheck_view_state`] and
+/// [`prepare_view_state`] and paused other threads.
+pub unsafe fn install_view_state_hooks(base: usize, p: &NativeFirstPersonHooks) -> bool {
     let site = base + p.view_state_pre_toggle_call;
     let target = base + p.view_state_pre_toggle_target;
     if unsafe { callhook::redirect_call(site, target, view_state_pre_toggle_entered) }.is_err() {
         return false;
     }
 
-    const PATCH_AT: &[u8] = &[0xB8, 0x98, 0x01, 0x00, 0x00];
-    const PATCH_TO: &[u8] = &[0xB8, 0x01, 0x00, 0x00, 0x00];
     let patch_site = base + p.native_prompt_allow_patch;
-    let patch_ok = unsafe { callhook::patch_bytes(patch_site, PATCH_AT, PATCH_TO) }.is_ok()
-        || unsafe { callhook::patch_bytes(patch_site, PATCH_TO, PATCH_TO) }.is_ok();
-    if !patch_ok {
+    let found = unsafe { std::slice::from_raw_parts(patch_site as *const u8, PATCH_AT.len()) };
+    if found != PATCH_TO
+        && unsafe { callhook::patch_bytes(patch_site, PATCH_AT, PATCH_TO) }.is_err()
+    {
         return false;
     }
 
@@ -374,4 +435,187 @@ pub unsafe fn install_view_state(base: usize, p: &NativeFirstPersonHooks) -> boo
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hooks::HOOKS;
+    use std::cell::Cell;
+
+    thread_local! {
+        static MOCK_DOMINANT: Cell<bool> = const { Cell::new(true) };
+        static MOCK_PRESSED: Cell<bool> = const { Cell::new(false) };
+        static MOCK_PREF_DIST: Cell<u32> = const { Cell::new(2) };
+        static MOCK_SET_CALLS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        static MOCK_DIST_CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+        static MOCK_PRESET_CALLS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    unsafe fn mock_set_view_mode(vs: *mut u8, mode: u32) {
+        MOCK_SET_CALLS.with(|c| c.borrow_mut().push(mode));
+        unsafe {
+            vs.add(HOOKS.view_state_layout.mode_at)
+                .cast::<u32>()
+                .write(mode)
+        };
+    }
+
+    unsafe fn mock_get_pref_dist(_vs: *mut u8) -> u32 {
+        MOCK_PREF_DIST.with(Cell::get)
+    }
+
+    unsafe fn mock_apply_dist_mode(_vs: *mut u8, dist: u32, fallback_ac: u32) {
+        MOCK_DIST_CALLS.with(|c| c.borrow_mut().push((dist, fallback_ac)));
+    }
+
+    unsafe fn mock_update_presets(_vs: *mut u8) {
+        MOCK_PRESET_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    fn mock_is_dominant() -> bool {
+        MOCK_DOMINANT.with(Cell::get)
+    }
+
+    fn mock_native_pressed() -> bool {
+        MOCK_PRESSED.with(Cell::get)
+    }
+
+    const MOCK_OPS: ViewStateOps = ViewStateOps {
+        set_view_mode: mock_set_view_mode,
+        get_pref_dist: mock_get_pref_dist,
+        apply_dist_mode: mock_apply_dist_mode,
+        update_presets: mock_update_presets,
+        is_gameplay_dominant: mock_is_dominant,
+        native_fp_pressed: mock_native_pressed,
+    };
+
+    fn reset_mocks() {
+        MOCK_DOMINANT.with(|c| c.set(true));
+        MOCK_PRESSED.with(|c| c.set(false));
+        MOCK_PREF_DIST.with(|c| c.set(2));
+        MOCK_SET_CALLS.with(|c| c.borrow_mut().clear());
+        MOCK_DIST_CALLS.with(|c| c.borrow_mut().clear());
+        MOCK_PRESET_CALLS.with(|c| c.set(0));
+    }
+
+    #[test]
+    fn native_prompt_toggle_and_restore_cycle() {
+        reset_mocks();
+        let mut vs = [0u8; 0x100];
+        let on_flag = AtomicBool::new(false);
+        let applied_flag = AtomicBool::new(false);
+
+        // User presses native FP prompt in third-person -> marks ON & APPLIED.
+        MOCK_PRESSED.with(|c| c.set(true));
+        unsafe {
+            step_view_state(
+                vs.as_mut_ptr(),
+                &HOOKS.view_state_layout,
+                &MOCK_OPS,
+                &on_flag,
+                &applied_flag,
+            )
+        };
+        assert!(on_flag.load(Ordering::Acquire));
+        assert!(applied_flag.load(Ordering::Acquire));
+        assert!(MOCK_SET_CALLS.with(|c| c.borrow().is_empty()));
+
+        // Next tick with prompt no longer pressed and game still in 3P -> forces 1P.
+        MOCK_PRESSED.with(|c| c.set(false));
+        unsafe {
+            step_view_state(
+                vs.as_mut_ptr(),
+                &HOOKS.view_state_layout,
+                &MOCK_OPS,
+                &on_flag,
+                &applied_flag,
+            )
+        };
+        assert_eq!(
+            MOCK_SET_CALLS.with(|c| c.borrow().clone()),
+            vec![FIRST_PERSON]
+        );
+        assert_eq!(vs[HOOKS.view_state_layout.user_toggled_at], 1);
+        assert_eq!(vs[HOOKS.view_state_layout.pref_tp_at], 0);
+        assert_eq!(MOCK_PRESET_CALLS.with(Cell::get), 1);
+
+        // Turn OFF via flag -> restores 3P and applies preferred distance when enabled.
+        on_flag.store(false, Ordering::Release);
+        vs[HOOKS.view_state_layout.use_pref_dist_at] = 1;
+        MOCK_PREF_DIST.with(|c| c.set(0));
+        unsafe {
+            step_view_state(
+                vs.as_mut_ptr(),
+                &HOOKS.view_state_layout,
+                &MOCK_OPS,
+                &on_flag,
+                &applied_flag,
+            )
+        };
+        assert!(!applied_flag.load(Ordering::Acquire));
+        assert_eq!(
+            MOCK_SET_CALLS.with(|c| c.borrow().clone()),
+            vec![FIRST_PERSON, THIRD_PERSON]
+        );
+        assert_eq!(
+            MOCK_DIST_CALLS.with(|c| c.borrow().clone()),
+            vec![(DEFAULT_TP_DIST, 1)]
+        );
+        assert_eq!(vs[HOOKS.view_state_layout.pref_tp_at], 1);
+    }
+
+    #[test]
+    fn suppress_cam_blink_only_when_active_in_gameplay() {
+        assert!(should_suppress_cam_blink(
+            FP_BLINK_LAYER,
+            42,
+            42,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_suppress_cam_blink(
+            FP_BLINK_LAYER,
+            42,
+            42,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_suppress_cam_blink(
+            FP_BLINK_LAYER,
+            42,
+            42,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_suppress_cam_blink(
+            FP_BLINK_LAYER,
+            42,
+            42,
+            true,
+            true,
+            false,
+            true
+        ));
+        assert!(!should_suppress_cam_blink(
+            0x10, 42, 42, true, true, false, false
+        ));
+    }
+
+    #[test]
+    fn inject_prompt_checks_ptrs_and_skips_duplicate() {
+        assert!(should_inject_native_fp_prompt(0x20000, 0x1234, 0x30000));
+        assert!(!should_inject_native_fp_prompt(
+            0x20000,
+            NATIVE_FP_PROMPT_HASH,
+            0x30000
+        ));
+        assert!(!should_inject_native_fp_prompt(0, 0x1234, 0x30000));
+    }
 }

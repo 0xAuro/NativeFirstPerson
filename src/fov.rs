@@ -1,9 +1,9 @@
 //! First-person FOV at the title's final camera handoff (from `apps/larp/first_person_fov.rs`).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::hooks::{rel32_call_target, CLASS_IN_VEHICLE, CLASS_ON_FOOT};
 use crate::fov_sync;
+use crate::hooks::{ptr_ok, rel32_call_target, CLASS_IN_VEHICLE, CLASS_ON_FOOT, HOOKS};
 use crate::log;
 use larp_loader::callhook::{self, Regs};
 
@@ -14,16 +14,13 @@ const STACK_FRAME: usize = 0x1d0;
 const FOV: usize = 0x50;
 const VIEW_STATE: usize = 0x0507_3c20;
 const VIEW_VTABLE: usize = 0x065b_7d70;
-const VIEW_MODE: usize = 0x98;
 const GAMEPLAY_VTABLE: usize = 0x065b_6020;
-const GAMEPLAY: usize = 0x099f_ece8;
-const DIRECTOR: usize = 0x098c_14e8;
 const DIRECTORS: usize = 0x098c_14f4;
 const CAMERA: usize = 0x098c_1580;
 const CAMERA_CLASS: usize = 0x098c_1590;
 const CAMERAS: usize = 0x098c_15b4;
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static LAST_APPLY_LOG: AtomicUsize = AtomicUsize::new(0);
+static LAST_APPLY_LOG: AtomicU64 = AtomicU64::new(0);
 static LAST_SKIP_LOG: AtomicUsize = AtomicUsize::new(0);
 
 fn apply_label(in_vehicle: bool) -> &'static str {
@@ -35,7 +32,9 @@ fn apply_label(in_vehicle: bool) -> &'static str {
 }
 
 fn adjusted(native: f32, horizontal: f32) -> Option<f32> {
-    if !(80.0..=120.0).contains(&horizontal) || !(1.0..=130.0).contains(&native) {
+    if !(f32::from(fov_sync::FOV_MIN)..=f32::from(fov_sync::FOV_MAX)).contains(&horizontal)
+        || !(1.0..=130.0).contains(&native)
+    {
         return None;
     }
     let half_tan = |degrees: f32| (f64::from(degrees).to_radians() * 0.5).tan();
@@ -70,6 +69,9 @@ impl Selection {
 
     unsafe fn lens(self, base: usize, view: usize) -> Option<f32> {
         let director = self.director;
+        if !ptr_ok(director as u64) || !ptr_ok(view as u64) {
+            return None;
+        }
         unsafe {
             if (director as *const usize).read() != base + GAMEPLAY_VTABLE
                 || ((director + 0x258) as *const u32).read() != 1
@@ -81,9 +83,8 @@ impl Selection {
             }
         }
         unsafe {
-            if view == 0
-                || (view as *const usize).read() != base + VIEW_VTABLE
-                || ((view + VIEW_MODE) as *const u32).read() != 2
+            if (view as *const usize).read() != base + VIEW_VTABLE
+                || ((view + HOOKS.view_state_layout.mode_at) as *const u32).read() != 2
             {
                 return None;
             }
@@ -95,8 +96,8 @@ impl Selection {
 unsafe fn gameplay_lens(base: usize) -> Option<(f32, bool)> {
     let selected = unsafe {
         Selection {
-            gameplay: ((base + GAMEPLAY) as *const usize).read(),
-            director: ((base + DIRECTOR) as *const usize).read(),
+            gameplay: ((base + HOOKS.gameplay_director) as *const usize).read(),
+            director: ((base + HOOKS.dominant_director) as *const usize).read(),
             directors: ((base + DIRECTORS) as *const u32).read(),
             camera: ((base + CAMERA) as *const usize).read(),
             cameras: ((base + CAMERAS) as *const u32).read(),
@@ -106,7 +107,8 @@ unsafe fn gameplay_lens(base: usize) -> Option<(f32, bool)> {
     if !selected.gameplay_only() {
         return None;
     }
-    let view_state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(base + VIEW_STATE) };
+    let view_state =
+        unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(base + VIEW_STATE) };
     unsafe { selected.lens(base, view_state()) }.map(|native| (native, selected.in_vehicle()))
 }
 
@@ -122,15 +124,13 @@ fn apply(lens: &mut f32, native: f32, horizontal: f32, in_vehicle: bool) {
         if LAST_SKIP_LOG.swap(key, Ordering::Relaxed) != key {
             log::line(&format!(
                 "NativeFirstPerson: fov skip stack={:.2} director_native={:.2} (want horiz={})",
-                *lens,
-                native,
-                horizontal as u8
+                *lens, native, horizontal as u8
             ));
         }
         return;
     }
     *lens = value;
-    let key = (if in_vehicle { 0x1_0000 } else { 0 }) | (horizontal.to_bits() as usize);
+    let key = (if in_vehicle { 1u64 << 32 } else { 0 }) | u64::from(horizontal.to_bits());
     if LAST_APPLY_LOG.swap(key, Ordering::Relaxed) != key {
         log::line(&format!(
             "NativeFirstPerson: fov apply {}={}",
@@ -158,9 +158,11 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
     apply(lens, native, horizontal, in_vehicle);
 }
 
+/// Validates FOV hook byte expectations and resolves the publish call target.
+///
 /// # Safety
-/// Mapped title image at `base`, idle.
-pub unsafe fn install(base: usize) -> bool {
+/// Mapped title image at `base`.
+pub unsafe fn precheck(base: usize) -> Option<usize> {
     const CHECKS: &[(usize, &[u8])] = &[
         (PUBLISH_CALL - 8, &[0x48, 0x8d, 0x8c, 0x24, 0xd0, 1, 0, 0]),
         (0x00f5_202a, &[0xe8, 0x81, 0xd8, 0x45, 0x04]),
@@ -168,14 +170,12 @@ pub unsafe fn install(base: usize) -> bool {
         (VIEW_STATE, &[0x48, 0x83, 0xec, 0x28, 0xe8, 0xa7, 0, 0, 0]),
     ];
     for &(rva, expected) in CHECKS {
-        let got = unsafe {
-            std::slice::from_raw_parts((base + rva) as *const u8, expected.len())
-        };
+        let got = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
         if got != expected {
             log::line(&format!(
                 "NativeFirstPerson: FOV byte check failed at title+{rva:#x}"
             ));
-            return false;
+            return None;
         }
     }
 
@@ -185,7 +185,7 @@ pub unsafe fn install(base: usize) -> bool {
         log::line(&format!(
             "NativeFirstPerson: FOV hook failed: no call at title+{PUBLISH_CALL:#x} (bytes {call:02x?})"
         ));
-        return false;
+        return None;
     };
     let expected = base + PUBLISH_REF;
     if publish != expected {
@@ -194,20 +194,55 @@ pub unsafe fn install(base: usize) -> bool {
             publish.saturating_sub(base)
         ));
     }
+    Some(publish)
+}
 
-    match unsafe { callhook::redirect_call(site, publish, before_publish) } {
-        Ok(()) => {
-            BASE.store(base, Ordering::Release);
-            log::line(&format!(
-                "NativeFirstPerson: first-person FOV hook installed (call title+{PUBLISH_CALL:#x} -> publish {publish:#x})"
-            ));
-            true
-        }
-        Err(e) => {
-            log::line(&format!(
-                "NativeFirstPerson: first-person FOV hook failed: {e}"
-            ));
-            false
-        }
+/// Installs the FOV hook after [`precheck`] succeeds.
+///
+/// # Safety
+/// Mapped title image at `base`, other threads paused, and `publish` returned by [`precheck`].
+pub unsafe fn install_checked(base: usize, publish: usize) -> Result<(), String> {
+    let site = base + PUBLISH_CALL;
+    unsafe { callhook::redirect_call(site, publish, before_publish) }.map_err(|e| e.to_string())?;
+    BASE.store(base, Ordering::Release);
+    Ok(())
+}
+
+pub fn publish_call_rva() -> usize {
+    PUBLISH_CALL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{adjusted, apply};
+
+    #[test]
+    fn adjusted_rejects_out_of_range_inputs() {
+        assert_eq!(adjusted(54.0, 69.0), None);
+        assert!(adjusted(54.0, 70.0).is_some());
+        assert_eq!(adjusted(54.0, 121.0), None);
+        assert_eq!(adjusted(0.5, 90.0), None);
+        assert_eq!(adjusted(131.0, 90.0), None);
+        assert_eq!(adjusted(f32::NAN, 90.0), None);
+        assert_eq!(adjusted(54.0, f32::NAN), None);
+    }
+
+    #[test]
+    fn adjusted_16_9_baseline_at_54_vertical() {
+        // 90 deg horizontal at 16:9 corresponds to 2 * atan(tan(45) * 9/16) ~= 58.7155 deg vertical.
+        let v = adjusted(54.0, 90.0).expect("valid FOV");
+        assert!((v - 58.7155).abs() < 0.01, "got {v}");
+    }
+
+    #[test]
+    fn apply_only_rewrites_when_lens_matches_director_native() {
+        let mut lens = 54.0f32;
+        apply(&mut lens, 54.0, 90.0, false);
+        assert!((lens - adjusted(54.0, 90.0).unwrap()).abs() < 1e-5);
+
+        // If stack lens differs from director native (e.g. blend/override), leave untouched.
+        let mut blended = 40.0f32;
+        apply(&mut blended, 54.0, 90.0, true);
+        assert_eq!(blended, 40.0);
     }
 }
