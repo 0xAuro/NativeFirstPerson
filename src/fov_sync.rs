@@ -89,8 +89,8 @@ pub fn native_ini_path_for_dir(module_dir: &Path) -> PathBuf {
 }
 
 fn ini_header() -> &'static str {
-    "; First-person horizontal FOV at 16:9. Range 70–120; invalid values reset to 90.\n\
-     ; default = mod default (90°).\n"
+    "; First-person horizontal FOV at 16:9. Range 70-120; invalid values reset to 90.\n\
+     ; default = mod default (90 deg).\n"
 }
 
 fn entry(line: &str) -> Option<(&str, &str)> {
@@ -439,11 +439,16 @@ fn should_poll_now() -> bool {
 }
 
 /// Called from the camera hook while in first-person (view mode 2).
-pub fn horizontal_fov(in_vehicle: bool) -> f32 {
+/// Throttled (250 ms) hot-reload of `NativeFirstPerson.ini` and `settings.ini`.
+pub fn poll_if_due() {
     if should_poll_now() {
         reload_native_if_changed(false);
         reload_settings_if_changed(false, true);
     }
+}
+
+pub fn horizontal_fov(in_vehicle: bool) -> f32 {
+    poll_if_due();
 
     let stored = if in_vehicle {
         IN_VEHICLE.load(Ordering::Relaxed)

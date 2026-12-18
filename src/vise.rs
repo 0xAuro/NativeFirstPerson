@@ -484,6 +484,13 @@ unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifie
     if down == 0 || !PAUSE_PAGE_OPEN.load(Ordering::Acquire) {
         return;
     }
+    let accepted = KEY_POLLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .accept_from_vise_key(vk_code);
+    if !accepted {
+        return;
+    }
     if let Some(action) = pause_menu::action_from_vk(vk_code, modifiers) {
         PAUSE_PAGE
             .lock()
@@ -494,7 +501,6 @@ unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifie
 
 fn close_pause_page_now() {
     PAUSE_PAGE_OPEN.store(false, Ordering::Release);
-    *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
     *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
     let close_fns = {
@@ -522,6 +528,7 @@ fn close_pause_page_now() {
 }
 
 fn sync_pause_entry_registration() {
+    fov_sync::poll_if_due();
     let want_entry = fov_sync::pause_menu_enabled();
     let Some(lock) = SESSION.get() else {
         return;

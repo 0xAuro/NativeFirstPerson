@@ -268,13 +268,15 @@ struct XInputState {
 type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
 /// Fallback Win32 keyboard poller so pause-page navigation still works on hosts where VISE
-/// `register_key` events are suppressed or intercepted.
+/// `register_key` events are suppressed or intercepted, deduplicated against `on_key` so keys
+/// never double-fire.
 pub struct KeyboardPoller {
     prev_mask: u16,
     ignore_until: Option<Instant>,
+    last_polled: [Option<Instant>; 12],
 }
 
-const POLLED_VKS: &[u32] = &[
+const POLLED_VKS: &[u32; 12] = &[
     0x26, 0x57, // Up, W
     0x28, 0x53, // Down, S
     0x25, 0x41, // Left, A
@@ -288,7 +290,12 @@ impl KeyboardPoller {
         Self {
             prev_mask: 0,
             ignore_until: None,
+            last_polled: [None; 12],
         }
+    }
+
+    fn vk_index(vk: u32) -> Option<usize> {
+        POLLED_VKS.iter().position(|&k| k == vk)
     }
 
     fn sample_mask() -> (u16, u32) {
@@ -323,11 +330,29 @@ impl KeyboardPoller {
         let (mask, _) = Self::sample_mask();
         self.prev_mask = mask;
         self.ignore_until = Some(Instant::now() + std::time::Duration::from_millis(160));
+        self.last_polled = [None; 12];
+    }
+
+    /// Called by VISE's `on_key` callback. Returns `false` if the poller already emitted this
+    /// press within the last 80 ms; otherwise marks the key bit as already seen so `poll()` will
+    /// not emit a duplicate.
+    pub fn accept_from_vise_key(&mut self, vk: u32) -> bool {
+        let Some(idx) = Self::vk_index(vk) else {
+            return true;
+        };
+        self.prev_mask |= 1u16 << idx;
+        if let Some(t) = self.last_polled[idx] {
+            if t.elapsed() < std::time::Duration::from_millis(80) {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn poll(&mut self) -> Vec<MenuAction> {
         let (mask, mods) = Self::sample_mask();
-        if self.ignore_until.is_some_and(|t| Instant::now() < t) {
+        let now = Instant::now();
+        if self.ignore_until.is_some_and(|t| now < t) {
             self.prev_mask = mask;
             return Vec::new();
         }
@@ -339,6 +364,7 @@ impl KeyboardPoller {
         for (i, &vk) in POLLED_VKS.iter().enumerate() {
             if (pressed & (1u16 << i)) != 0 {
                 if let Some(act) = action_from_vk(vk, mods) {
+                    self.last_polled[i] = Some(now);
                     actions.push(act);
                 }
             }
