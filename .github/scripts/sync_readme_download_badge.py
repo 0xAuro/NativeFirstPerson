@@ -38,14 +38,13 @@ def _detect_old_ver(text: str) -> str:
 
 def _bump_versions(text: str, old_ver: str, new_ver: str) -> str:
     if old_ver == new_ver:
-        bumped = text
-    else:
-        bumped = text.replace(
-            f"NativeFirstPerson-v{old_ver}.zip",
-            f"NativeFirstPerson-v{new_ver}.zip",
-        )
-        bumped = bumped.replace(f"%2Fv{old_ver}", f"%2Fv{new_ver}")
-        bumped = bumped.replace(f"v{old_ver}", f"v{new_ver}")
+        return text
+    bumped = text.replace(
+        f"NativeFirstPerson-v{old_ver}.zip",
+        f"NativeFirstPerson-v{new_ver}.zip",
+    )
+    bumped = bumped.replace(f"%2Fv{old_ver}", f"%2Fv{new_ver}")
+    bumped = bumped.replace(f"releases/tag/v{old_ver}", f"releases/tag/v{new_ver}")
     return bumped
 
 
