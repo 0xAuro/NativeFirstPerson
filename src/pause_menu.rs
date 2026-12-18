@@ -681,6 +681,20 @@ fn poll_xinput_mask() -> (u16, bool) {
     (mask, any_connected)
 }
 
+pub fn any_gamepad_connected() -> bool {
+    if let Some(api) = resolve_sdl3_pad_api() {
+        let mut count: i32 = 0;
+        let ids = unsafe { (api.get_gamepads)(&mut count) };
+        if !ids.is_null() {
+            unsafe { (api.sdl_free)(ids.cast::<c_void>()) };
+        }
+        if count > 0 {
+            return true;
+        }
+    }
+    poll_xinput_mask().1
+}
+
 /// Edge-triggered + auto-repeat SDL3/XInput poller used while the pause settings page is open.
 pub struct GamepadPoller {
     prev_mask: u16,

@@ -258,6 +258,7 @@ static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAUSE_PAGE_OPEN: AtomicBool = AtomicBool::new(false);
 static PAUSE_PAGE_VISIBLE: AtomicBool = AtomicBool::new(false);
 static INPUT_IS_GAMEPAD: AtomicBool = AtomicBool::new(false);
+static INPUT_DEVICE_INIT: AtomicBool = AtomicBool::new(false);
 static TICK_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -502,6 +503,9 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset_on_open();
+    if !INPUT_DEVICE_INIT.swap(true, Ordering::AcqRel) {
+        INPUT_IS_GAMEPAD.store(pause_menu::any_gamepad_connected(), Ordering::Release);
+    }
     *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::FadingIn(Instant::now());
     PAUSE_PAGE_VISIBLE.store(true, Ordering::Release);
     PAUSE_PAGE_OPEN.store(true, Ordering::Release);
@@ -1542,12 +1546,13 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
 
         let tx = x + accent_w + pad_x;
         let mut ty = y + pad_y;
-        (d.draw_text)(
-            d.ctx,
+        draw_crisp_text(
+            d,
             tx,
             ty,
             view_of(title),
-            title_scale,
+            19.5 * s,
+            VISE_FONT_BOLD,
             0.98,
             0.98,
             1.0,
@@ -1555,12 +1560,13 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             VISE_TEXT_ALIGN_LEFT,
         );
         ty += th + gap;
-        (d.draw_text)(
-            d.ctx,
+        draw_crisp_text(
+            d,
             tx,
             ty,
             view_of(&line1),
-            body_scale,
+            17.0 * s,
+            VISE_FONT_REGULAR,
             0.86,
             0.89,
             0.94,
@@ -1568,12 +1574,13 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             VISE_TEXT_ALIGN_LEFT,
         );
         ty += l1h + gap * 0.7;
-        (d.draw_text)(
-            d.ctx,
+        draw_crisp_text(
+            d,
             tx,
             ty,
             view_of(line2),
-            sub_scale,
+            15.0 * s,
+            VISE_FONT_REGULAR,
             0.66,
             0.73,
             0.84,
@@ -1731,9 +1738,7 @@ fn update_vehicle_state() {
 
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     LAST_TICK_MS.store(monotonic_ms(), Ordering::Relaxed);
-    if PAUSE_PAGE_OPEN.load(Ordering::Acquire) {
-        *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
-        PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
+    if PAUSE_PAGE_VISIBLE.load(Ordering::Acquire) {
         close_pause_page_now();
     }
     if crate::INSTALLED.load(Ordering::Acquire) {
