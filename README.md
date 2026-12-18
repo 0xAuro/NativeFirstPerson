@@ -64,15 +64,21 @@ Rename `target\release\NativeFirstPerson.dll` to `NativeFirstPerson.asi` and ins
 
 > AV heuristics sometimes flag `target/` or `.cargo/git/checkouts/` (e.g. `blake3` build scripts). Prefer Releases if you do not want to compile locally.
 
-## Config
+## Config / How to use
 
 `NativeFirstPerson.ini` lives beside `NativeFirstPerson.asi`.
 
-`fov_on_foot` and `fov_in_vehicle`: `default` or a number from 80 to 120 (horizontal at 16:9). Invalid values reset to 90°.
+### Option 1: Edit the INI
 
-If the host mirrors first-person FOV in picture settings, live changes from the in-game picture menu can override on-foot FOV while you play.
+- Set `fov_on_foot` and `fov_in_vehicle` to `default` or a number from **80** to **120** (horizontal at 16:9). Invalid values reset to **90°**.
 
-Optional `NativeFirstPerson.log` next to the module when logging is on.
+### Option 2: vodka F10 FOV slider
+
+- In vodka’s **F10** menu, move the FOV slider and confirm to apply.
+- Foot and vehicle FOV are not set separately; one value applies to both.
+- The value is written to `NativeFirstPerson.ini` and overwrites what was there.
+
+> Optional `NativeFirstPerson.log` next to the module when logging is on.
 
 ## Releases
 
