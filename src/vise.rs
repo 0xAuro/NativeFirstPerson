@@ -3,6 +3,7 @@
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use crate::hooks;
 use crate::log;
@@ -18,13 +19,18 @@ const VISE_ERR_NOT_SUPPORTED: i32 = 3;
 const VISE_LOG_INFO: i32 = 2;
 const VISE_LOG_WARN: i32 = 3;
 const VISE_LOG_ERROR: i32 = 4;
+const VISE_TEXT_ALIGN_LEFT: i32 = 0;
 
-/// `VISE::_SHOW_HINT` built-in native hash (`"VISEHNT1"`).
+/// `VISE::_SHOW_HINT` built-in native hash (`"VISEHNT1"`), fallback if DX12 HUD is unavailable.
 const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
-const UPDATE_HINT_SECONDS: f32 = 12.0;
-const UPDATE_HINT_INITIAL_DELAY_S: f64 = 3.0;
+const UPDATE_HINT_SECONDS: f32 = 16.0;
+const UPDATE_HINT_INITIAL_DELAY_S: f64 = 4.0;
 const UPDATE_HINT_RETRY_INTERVAL_S: f64 = 2.0;
 const UPDATE_HINT_MAX_ATTEMPTS: u32 = 10;
+
+const TOAST_TOTAL_S: f32 = 14.0;
+const TOAST_FADE_IN_S: f32 = 0.35;
+const TOAST_FADE_OUT_S: f32 = 0.60;
 
 #[repr(C)]
 pub struct ViseStrView {
@@ -57,12 +63,31 @@ struct ViseNativeCtx {
     returns: [u64; 4],
 }
 
+#[repr(C)]
+struct ViseDrawApi {
+    size: u32,
+    ctx: *mut c_void,
+    viewport_width: f32,
+    viewport_height: f32,
+    draw_rect: unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32),
+    draw_rect_outline:
+        unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32),
+    draw_line: unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32),
+    draw_text:
+        unsafe extern "C" fn(*mut c_void, f32, f32, ViseStrView, f32, f32, f32, f32, f32, i32),
+    measure_text: unsafe extern "C" fn(*mut c_void, ViseStrView, f32, *mut f32, *mut f32),
+}
+
+type ViseHudFn = unsafe extern "C" fn(*mut c_void, *const ViseDrawApi);
 type ViseLogFn = unsafe extern "C" fn(*mut c_void, i32, ViseStrView);
 type ViseRegisterTickFn =
     unsafe extern "C" fn(*mut c_void, ViseTickFn, *mut c_void, *mut ViseHandle) -> i32;
 type ViseUnregisterTickFn = unsafe extern "C" fn(*mut c_void, ViseHandle) -> i32;
 type ViseInvokeNativeFn = unsafe extern "C" fn(*mut c_void, u64, *mut ViseNativeCtx) -> i32;
 type ViseTargetImageFn = unsafe extern "C" fn(*mut c_void, *mut ViseTargetImageInfo) -> i32;
+type ViseRegisterHudFn =
+    unsafe extern "C" fn(*mut c_void, ViseHudFn, *mut c_void, *mut ViseHandle) -> i32;
+type ViseUnregisterHudFn = unsafe extern "C" fn(*mut c_void, ViseHandle) -> i32;
 
 type ViseTickFn = unsafe extern "C" fn(*mut c_void, f64);
 
@@ -89,6 +114,7 @@ struct HostSession {
     invoke_native: Option<ViseInvokeNativeFn>,
     target_image: Option<ViseTargetImageFn>,
     tick: ViseHandle,
+    hud: Option<ViseHandle>,
 }
 
 struct UpdateHintState {
@@ -100,6 +126,8 @@ struct UpdateHintState {
 static SESSION: std::sync::OnceLock<Mutex<Option<HostSession>>> = std::sync::OnceLock::new();
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 static INSTALL_FAILED: AtomicBool = AtomicBool::new(false);
+static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TOAST_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
 static HINT_STATE: Mutex<UpdateHintState> = Mutex::new(UpdateHintState {
     elapsed_s: 0.0,
     next_try_s: UPDATE_HINT_INITIAL_DELAY_S,
@@ -248,6 +276,165 @@ pub fn try_install_with_base(base: usize, host: Option<usize>) {
     );
 }
 
+fn toast_alpha(elapsed_s: f32) -> f32 {
+    if elapsed_s < 0.0 || elapsed_s >= TOAST_TOTAL_S {
+        return 0.0;
+    }
+    let fade_in = (elapsed_s / TOAST_FADE_IN_S).clamp(0.0, 1.0);
+    let fade_out = ((TOAST_TOTAL_S - elapsed_s) / TOAST_FADE_OUT_S).clamp(0.0, 1.0);
+    fade_in.min(fade_out)
+}
+
+unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
+    if draw.is_null() || !update_check::has_pending() {
+        return;
+    }
+    let d = unsafe { &*draw };
+    if (d.size as usize) < std::mem::size_of::<ViseDrawApi>()
+        || d.viewport_width <= 0.0
+        || d.viewport_height <= 0.0
+    {
+        return;
+    }
+    let Some(notice) = update_check::peek_pending() else {
+        return;
+    };
+
+    let elapsed_s = {
+        let mut started = TOAST_STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        let t0 = *started.get_or_insert_with(Instant::now);
+        t0.elapsed().as_secs_f32()
+    };
+    if elapsed_s >= TOAST_TOTAL_S {
+        update_check::clear_pending();
+        *TOAST_STARTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    }
+    let alpha = toast_alpha(elapsed_s);
+    if alpha <= 0.001 {
+        return;
+    }
+
+    let s = (d.viewport_height / 1080.0).clamp(0.75, 2.0);
+    let title = notice.hint_title();
+    let line1 = format!(
+        "v{} available (installed: v{})",
+        notice.latest, notice.current
+    );
+    let line2 = "Download the latest release on GitHub";
+
+    let title_scale = 1.08 * s;
+    let body_scale = 0.94 * s;
+    let sub_scale = 0.84 * s;
+
+    let measure = |text: &str, scale: f32| -> (f32, f32) {
+        let (mut w, mut h) = (0.0f32, 0.0f32);
+        unsafe { (d.measure_text)(d.ctx, view_of(text), scale, &mut w, &mut h) };
+        (w.max(0.0), h.max(14.0 * scale))
+    };
+
+    let (tw, th) = measure(title, title_scale);
+    let (l1w, l1h) = measure(&line1, body_scale);
+    let (l2w, l2h) = measure(line2, sub_scale);
+
+    let accent_w = 4.0 * s;
+    let pad_x = 16.0 * s;
+    let pad_y = 12.0 * s;
+    let gap = 5.0 * s;
+    let text_w = tw.max(l1w).max(l2w);
+    let card_w = (accent_w + pad_x * 2.0 + text_w).min(d.viewport_width * 0.45);
+    let card_h = pad_y * 2.0 + th + gap + l1h + gap * 0.7 + l2h;
+
+    // Left-aligned, slightly above vertical center so it stays clear of the bottom-left radar.
+    let x = 28.0 * s;
+    let y = (d.viewport_height * 0.42 - card_h * 0.5).max(24.0 * s);
+    let rounding = 8.0 * s;
+
+    unsafe {
+        // Dark translucent backdrop
+        (d.draw_rect)(
+            d.ctx,
+            x,
+            y,
+            card_w,
+            card_h,
+            0.07,
+            0.08,
+            0.11,
+            0.88 * alpha,
+            rounding,
+        );
+        // Subtle border
+        (d.draw_rect_outline)(
+            d.ctx,
+            x,
+            y,
+            card_w,
+            card_h,
+            1.0,
+            1.0,
+            1.0,
+            0.14 * alpha,
+            rounding,
+            1.0 * s,
+        );
+        // Left VISE-purple accent bar
+        (d.draw_rect)(
+            d.ctx,
+            x,
+            y,
+            accent_w,
+            card_h,
+            0.55,
+            0.36,
+            0.96,
+            0.95 * alpha,
+            2.0 * s,
+        );
+
+        let tx = x + accent_w + pad_x;
+        let mut ty = y + pad_y;
+        (d.draw_text)(
+            d.ctx,
+            tx,
+            ty,
+            view_of(title),
+            title_scale,
+            0.98,
+            0.98,
+            1.0,
+            alpha,
+            VISE_TEXT_ALIGN_LEFT,
+        );
+        ty += th + gap;
+        (d.draw_text)(
+            d.ctx,
+            tx,
+            ty,
+            view_of(&line1),
+            body_scale,
+            0.86,
+            0.89,
+            0.94,
+            alpha,
+            VISE_TEXT_ALIGN_LEFT,
+        );
+        ty += l1h + gap * 0.7;
+        (d.draw_text)(
+            d.ctx,
+            tx,
+            ty,
+            view_of(line2),
+            sub_scale,
+            0.66,
+            0.73,
+            0.84,
+            0.92 * alpha,
+            VISE_TEXT_ALIGN_LEFT,
+        );
+    }
+}
+
 unsafe fn show_hud_hint(
     host: *const ViseHostHeader,
     invoke: ViseInvokeNativeFn,
@@ -277,7 +464,7 @@ unsafe fn show_hud_hint(
 }
 
 fn maybe_show_update_hint(dt: f64) {
-    if !update_check::has_pending() {
+    if HUD_ACTIVE.load(Ordering::Acquire) || !update_check::has_pending() {
         return;
     }
     let should_try = {
@@ -425,6 +612,20 @@ pub unsafe extern "C" fn vise_plugin_init(
 
     let invoke_native = host_ptr::<ViseInvokeNativeFn>(host, 64);
     let target_image = host_ptr::<ViseTargetImageFn>(host, 96);
+    let mut hud = None;
+    if let Some(register_hud) = host_ptr::<ViseRegisterHudFn>(host, 152) {
+        let mut hud_handle = ViseHandle {
+            id: 0,
+            generation: 0,
+        };
+        if unsafe { register_hud((*host).ctx, on_hud, std::ptr::null_mut(), &mut hud_handle) }
+            == VISE_OK
+            && hud_handle.id != 0
+        {
+            HUD_ACTIVE.store(true, Ordering::Release);
+            hud = Some(hud_handle);
+        }
+    }
 
     unsafe {
         (*info).size = std::mem::size_of::<VisePluginInfo>() as u32;
@@ -445,6 +646,7 @@ pub unsafe extern "C" fn vise_plugin_init(
         invoke_native,
         target_image,
         tick,
+        hud,
     });
 
     VISE_OK
@@ -469,6 +671,12 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
     if session.host != host as usize {
         *guard = Some(session);
         return;
+    }
+    if let Some(hud_handle) = session.hud {
+        HUD_ACTIVE.store(false, Ordering::Release);
+        if let Some(unreg_hud) = host_ptr::<ViseUnregisterHudFn>(host, 160) {
+            let _ = unreg_hud((*host).ctx, hud_handle);
+        }
     }
     if let Some(unreg) = host_ptr::<ViseUnregisterTickFn>(host, 32) {
         let _ = unreg((*host).ctx, session.tick);
