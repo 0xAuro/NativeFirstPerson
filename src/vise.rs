@@ -36,7 +36,10 @@ const VISE_LOG_INFO: i32 = 2;
 const VISE_LOG_WARN: i32 = 3;
 const VISE_LOG_ERROR: i32 = 4;
 const VISE_TEXT_ALIGN_LEFT: i32 = 0;
+const VISE_TEXT_ALIGN_CENTER: i32 = 1;
 const VISE_TEXT_ALIGN_RIGHT: i32 = 2;
+const VISE_FONT_REGULAR: i32 = 0;
+const VISE_FONT_BOLD: i32 = 1;
 
 /// `VISE::_SHOW_HINT` built-in native hash (`"VISEHNT1"`), fallback if DX12 HUD is unavailable.
 const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
@@ -95,6 +98,7 @@ struct ViseNativeCtx {
 #[repr(C)]
 struct ViseDrawApi {
     size: u32,
+    reserved: u32,
     ctx: *mut c_void,
     viewport_width: f32,
     viewport_height: f32,
@@ -105,6 +109,55 @@ struct ViseDrawApi {
     draw_text:
         unsafe extern "C" fn(*mut c_void, f32, f32, ViseStrView, f32, f32, f32, f32, f32, i32),
     measure_text: unsafe extern "C" fn(*mut c_void, ViseStrView, f32, *mut f32, *mut f32),
+    draw_text_px: Option<
+        unsafe extern "C" fn(*mut c_void, f32, f32, ViseStrView, f32, i32, f32, f32, f32, f32, i32),
+    >,
+    measure_text_px:
+        Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32)>,
+}
+
+/// Draws pixel-snapped crisp text using `draw_text_px` when the VISE host provides it,
+/// falling back to scaled `draw_text` on older hosts.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_crisp_text(
+    draw: &ViseDrawApi,
+    x: f32,
+    y: f32,
+    text: ViseStrView,
+    size_px: f32,
+    weight: i32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    align: i32,
+) {
+    let sx = x.round();
+    let sy = y.round();
+    let has_px = (draw.size as usize) >= std::mem::size_of::<ViseDrawApi>();
+    if has_px {
+        if let Some(f) = draw.draw_text_px {
+            unsafe {
+                f(
+                    draw.ctx,
+                    sx,
+                    sy,
+                    text,
+                    size_px.round(),
+                    weight,
+                    r,
+                    g,
+                    b,
+                    a,
+                    align,
+                );
+            }
+            return;
+        }
+    }
+    unsafe {
+        (draw.draw_text)(draw.ctx, sx, sy, text, size_px / 18.0, r, g, b, a, align);
+    }
 }
 
 #[repr(C)]
@@ -204,6 +257,8 @@ static INSTALL_FAILED: AtomicBool = AtomicBool::new(false);
 static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAUSE_PAGE_OPEN: AtomicBool = AtomicBool::new(false);
 static PAUSE_PAGE_VISIBLE: AtomicBool = AtomicBool::new(false);
+static INPUT_IS_GAMEPAD: AtomicBool = AtomicBool::new(false);
+static INPUT_DEVICE_INIT: AtomicBool = AtomicBool::new(false);
 static TICK_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -448,6 +503,9 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset_on_open();
+    if !INPUT_DEVICE_INIT.swap(true, Ordering::AcqRel) {
+        INPUT_IS_GAMEPAD.store(pause_menu::any_gamepad_connected(), Ordering::Release);
+    }
     *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::FadingIn(Instant::now());
     PAUSE_PAGE_VISIBLE.store(true, Ordering::Release);
     PAUSE_PAGE_OPEN.store(true, Ordering::Release);
@@ -473,7 +531,7 @@ unsafe extern "C" fn on_pause_command(
     _entry: ViseHandle,
     _cmd: *const VisePauseCommand,
 ) -> i32 {
-    if PAUSE_PAGE_OPEN.load(Ordering::Acquire) {
+    if PAUSE_PAGE_VISIBLE.load(Ordering::Acquire) {
         1
     } else {
         0
@@ -484,6 +542,7 @@ unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifie
     if down == 0 || !PAUSE_PAGE_OPEN.load(Ordering::Acquire) {
         return;
     }
+    INPUT_IS_GAMEPAD.store(false, Ordering::Release);
     let accepted = KEY_POLLER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -499,10 +558,7 @@ unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifie
     }
 }
 
-fn close_pause_page_now() {
-    PAUSE_PAGE_OPEN.store(false, Ordering::Release);
-    PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
-    *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
+fn release_pause_page_to_host() {
     let close_fns = {
         let guard = SESSION
             .get()
@@ -525,6 +581,13 @@ fn close_pause_page_now() {
             let _ = unsafe { f((*host_ptr).ctx, entry) };
         }
     }
+}
+
+fn close_pause_page_now() {
+    PAUSE_PAGE_OPEN.store(false, Ordering::Release);
+    PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
+    *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
+    release_pause_page_to_host();
 }
 
 fn sync_pause_entry_registration() {
@@ -577,43 +640,215 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
+/// Draws a silky-smooth 128-band vertical Vice City purple-plum gradient backdrop
+/// with exact non-overlapping edges so there are zero seams or blocky artifacts.
+unsafe fn draw_vice_backdrop(d: &ViseDrawApi, alpha: f32) {
+    const BANDS: usize = 128;
+    let vw = d.viewport_width;
+    let vh = d.viewport_height;
+    // Top (#4D2456) -> bottom (#231331), fully opaque when alpha == 1.0
+    let (r0, g0, b0) = (0.302f32, 0.141f32, 0.337f32);
+    let (r1, g1, b1) = (0.137f32, 0.075f32, 0.192f32);
+    for i in 0..BANDS {
+        let y0 = ((i as f32) * vh / (BANDS as f32)).round();
+        let y1 = (((i + 1) as f32) * vh / (BANDS as f32)).round();
+        let h = y1 - y0;
+        if h <= 0.0 {
+            continue;
+        }
+        let t = (i as f32 + 0.5) / (BANDS as f32);
+        let r = r0 + (r1 - r0) * t;
+        let g = g0 + (g1 - g0) * t;
+        let b = b0 + (b1 - b0) * t;
+        (d.draw_rect)(d.ctx, 0.0, y0, vw, h, r, g, b, alpha, 0.0);
+    }
+}
+
+/// Draws GTA VI's signature bright-white-to-translucent-lavender selected row gradient bar
+/// using exact non-overlapping pixel slices (no double-alpha vertical seam stripes).
+unsafe fn draw_selected_row_bar(d: &ViseDrawApi, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    const SEGMENTS: usize = 128;
+    let sy = y.round();
+    let sh = h.round();
+    for i in 0..SEGMENTS {
+        let sx = (x + (i as f32) * w / (SEGMENTS as f32)).round();
+        let nx = (x + ((i + 1) as f32) * w / (SEGMENTS as f32)).round();
+        let sw = nx - sx;
+        if sw <= 0.0 {
+            continue;
+        }
+        let t = (i as f32 + 0.5) / (SEGMENTS as f32);
+        let fade = ((t - 0.38) / 0.62).clamp(0.0, 1.0);
+        let r = 0.98 - fade * 0.24;
+        let g = 0.97 - fade * 0.27;
+        let b = 0.99 - fade * 0.20;
+        let a = (0.96 - fade * 0.54) * alpha;
+        (d.draw_rect)(d.ctx, sx, sy, sw, sh, r, g, b, a, 0.0);
+    }
+}
+
+/// Draws a fading Vice City pink horizontal rule (left-aligned, fades out smoothly to the right).
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_fading_rule(
+    d: &ViseDrawApi,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    max_alpha: f32,
+) {
+    const SEGMENTS: usize = 24;
+    let seg_w = w / (SEGMENTS as f32);
+    let sy = y.round();
+    let sh = h.max(1.0).round();
+    for i in 0..SEGMENTS {
+        let t = (i as f32 + 0.5) / (SEGMENTS as f32);
+        let a = max_alpha * (1.0 - t) * (1.0 - t * 0.35);
+        if a <= 0.002 {
+            continue;
+        }
+        let sx = (x + (i as f32) * seg_w).round();
+        let nx = (x + ((i + 1) as f32) * seg_w).round();
+        (d.draw_rect)(d.ctx, sx, sy, (nx - sx).max(1.0), sh, r, g, b, a, 0.0);
+    }
+}
+
+/// Draws a GTA VI bottom-right prompt (`LABEL [KEYCAP]`) with optional hover highlight.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_footer_prompt(
+    d: &ViseDrawApi,
+    right_x: f32,
+    y: f32,
+    h: f32,
+    label: &str,
+    keycap: &str,
+    keycap_w: f32,
+    hovered: bool,
+    s: f32,
+    alpha: f32,
+) -> (f32, f32) {
+    let cap_h = (26.0 * s).round();
+    let cap_w = keycap_w.round();
+    let cap_x = (right_x - cap_w).round();
+    let cap_y = (y + (h - cap_h) * 0.5).round();
+    let label_size = 16.5 * s;
+    let label_x = cap_x - 10.0 * s;
+    let label_y = y + (h - label_size) * 0.5 - 1.0 * s;
+
+    draw_crisp_text(
+        d,
+        label_x,
+        label_y,
+        view_of(label),
+        label_size,
+        VISE_FONT_BOLD,
+        0.96,
+        0.95,
+        0.99,
+        (if hovered { 1.0 } else { 0.88 }) * alpha,
+        VISE_TEXT_ALIGN_RIGHT,
+    );
+
+    if hovered {
+        (d.draw_rect)(
+            d.ctx,
+            cap_x,
+            cap_y,
+            cap_w,
+            cap_h,
+            0.96,
+            0.96,
+            0.99,
+            0.95 * alpha,
+            4.0 * s,
+        );
+    } else {
+        (d.draw_rect_outline)(
+            d.ctx,
+            cap_x,
+            cap_y,
+            cap_w,
+            cap_h,
+            0.95,
+            0.94,
+            0.98,
+            0.78 * alpha,
+            4.0 * s,
+            1.4 * s.max(1.0),
+        );
+    }
+
+    let cap_text_size = 13.0 * s;
+    let (kr, kg, kb) = if hovered {
+        (0.10, 0.08, 0.14)
+    } else {
+        (0.96, 0.96, 0.99)
+    };
+    draw_crisp_text(
+        d,
+        cap_x + cap_w * 0.5,
+        cap_y + (cap_h - cap_text_size) * 0.5 - 0.5 * s,
+        view_of(keycap),
+        cap_text_size,
+        VISE_FONT_BOLD,
+        kr,
+        kg,
+        kb,
+        alpha,
+        VISE_TEXT_ALIGN_CENTER,
+    );
+
+    let est_label_w = (label.len() as f32) * 9.5 * s;
+    let left_x = label_x - est_label_w;
+    (left_x, right_x - left_x)
+}
+
 unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
-    let s = (d.viewport_height / 1080.0).clamp(0.75, 2.0);
-    let card_w = (600.0 * s).min(d.viewport_width * 0.74);
-    let pad_x = 24.0 * s;
-    let pad_y = 20.0 * s;
-    let row_h = 52.0 * s;
-    let row_gap = 8.0 * s;
-    let header_h = 46.0 * s;
-    let footer_h = 28.0 * s;
-    let card_h =
-        pad_y * 2.0 + header_h + (row_h + row_gap) * (MenuRow::COUNT as f32) + 12.0 * s + footer_h;
+    let vw = d.viewport_width;
+    let vh = d.viewport_height;
+    let s = (vh / 1080.0).clamp(0.75, 2.0);
 
-    let x = (d.viewport_width - card_w) * 0.5;
-    let base_y = (d.viewport_height - card_h) * 0.5;
-    let rounding = 10.0 * s;
-    let inner_w = card_w - pad_x * 2.0;
-    let track_w = 150.0 * s;
-    let track_x = x + card_w - pad_x - 14.0 * s - track_w;
+    // Native GTA VI full-screen two-column Settings geometry
+    let margin_x = 48.0 * s;
+    let left_x = margin_x;
+    let left_w = (vw * 0.485).clamp(520.0 * s, 920.0 * s);
+    let right_x = left_x + left_w + (vw * 0.09).clamp(64.0 * s, 160.0 * s);
+    let right_w = (vw - right_x - margin_x).max(220.0 * s);
 
-    // Close button rect in top-right of card header.
-    let back_w = 80.0 * s;
-    let back_h = 28.0 * s;
-    let back_x = x + card_w - pad_x - back_w;
+    let section_y = 192.0 * s;
+    let rows_top_base = section_y + 42.0 * s;
+    let row_h = 56.0 * s;
+
+    // Slider geometry inside left column rows (track on the right, value to its right)
+    let val_col_w = 88.0 * s;
+    let track_w = (left_w * 0.30).clamp(150.0 * s, 250.0 * s);
+    let track_x = left_x + left_w - val_col_w - track_w;
+
+    // Bottom-right clickable BACK prompt rect
+    let footer_h = 36.0 * s;
+    let footer_y = vh - 58.0 * s;
+    let back_right_x = vw - margin_x;
+    let back_hit_w = 148.0 * s;
+    let back_hit_x = back_right_x - back_hit_w;
 
     let mut back_hovered = false;
     let (st, alpha, y_offset) = if PAUSE_PAGE_OPEN.load(Ordering::Acquire) {
         // Poll gamepad + keyboard fallback on the render thread because script ticks pause in Pause Menu.
         let pad_action = PAD_POLLER.lock().unwrap_or_else(|e| e.into_inner()).poll();
         let key_actions = KEY_POLLER.lock().unwrap_or_else(|e| e.into_inner()).poll();
-        let rows_top = base_y + pad_y + header_h;
-        let back_y = base_y + pad_y;
-        let mouse = pause_menu::query_mouse(d.viewport_width, d.viewport_height);
+        let mouse = pause_menu::query_mouse(vw, vh);
 
         let (st, should_close) = {
             let mut st = PAUSE_PAGE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(action) = pad_action {
+                INPUT_IS_GAMEPAD.store(true, Ordering::Release);
                 st.apply(action);
+            }
+            if !key_actions.is_empty() {
+                INPUT_IS_GAMEPAD.store(false, Ordering::Release);
             }
             for act in key_actions {
                 st.apply(act);
@@ -622,11 +857,14 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
             if let Some((mx, my, raw_down)) = mouse {
                 let mut mt = MOUSE_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
                 let (just_pressed, down, moved) = mt.update(mx, my, raw_down);
+                if moved || just_pressed {
+                    INPUT_IS_GAMEPAD.store(false, Ordering::Release);
+                }
 
-                let inside_card =
-                    mx >= x && mx <= x + card_w && my >= base_y && my <= base_y + card_h;
-                back_hovered =
-                    mx >= back_x && mx <= back_x + back_w && my >= back_y && my <= back_y + back_h;
+                back_hovered = mx >= back_hit_x
+                    && mx <= back_right_x
+                    && my >= footer_y
+                    && my <= footer_y + footer_h;
 
                 if let Some(drag_row) = mt.dragging_row() {
                     if down {
@@ -641,15 +879,13 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                             st.dirty_fov = true;
                         }
                     }
-                } else if just_pressed && (back_hovered || !inside_card) {
+                } else if just_pressed && back_hovered {
                     st.apply(MenuAction::Back);
-                } else if inside_card && (moved || just_pressed) {
+                } else if moved || just_pressed {
                     for idx in 0..MenuRow::COUNT {
-                        let ry = rows_top + (idx as f32) * (row_h + row_gap);
-                        let in_row = mx >= x + pad_x
-                            && mx <= x + pad_x + inner_w
-                            && my >= ry
-                            && my <= ry + row_h;
+                        let ry = rows_top_base + (idx as f32) * row_h;
+                        let in_row =
+                            mx >= left_x && mx <= left_x + left_w && my >= ry && my <= ry + row_h;
                         if in_row {
                             st.selected = idx;
                             if just_pressed {
@@ -691,11 +927,13 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         };
 
         if should_close {
+            // Keep PAUSE_PAGE_VISIBLE true and hold pause-page ownership until fade-out finishes
+            // so the B/Esc press is swallowed by `on_pause_command` and never exits GTA VI's Pause Menu.
+            PAUSE_PAGE_OPEN.store(false, Ordering::Release);
             *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::FadingOut {
                 started: Instant::now(),
                 snapshot: st,
             };
-            close_pause_page_now();
             (st, 1.0f32, 0.0f32)
         } else {
             let anim = *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner());
@@ -705,7 +943,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                 }
                 _ => 1.0,
             };
-            (st, t, (1.0 - t) * 12.0 * s)
+            (st, t, (1.0 - t) * 10.0 * s)
         }
     } else {
         let anim = *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner());
@@ -715,6 +953,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                 if p >= 1.0 {
                     *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
                     PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
+                    release_pause_page_to_host();
                     return;
                 }
                 let t = 1.0 - ease_out_cubic(p);
@@ -731,162 +970,132 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         return;
     }
 
-    let y = base_y + y_offset;
-    let rows_top = y + pad_y + header_h;
-    let back_y = y + pad_y;
+    // 1. Full-screen Vice City native Settings backdrop
+    draw_vice_backdrop(d, alpha);
 
-    // Subtle full-screen dim behind the pause settings card.
-    (d.draw_rect)(
-        d.ctx,
-        0.0,
-        0.0,
-        d.viewport_width,
-        d.viewport_height,
-        0.0,
-        0.0,
-        0.0,
-        0.42 * alpha,
-        0.0,
-    );
-    // Main panel
-    (d.draw_rect)(
-        d.ctx,
-        x,
-        y,
-        card_w,
-        card_h,
-        0.06,
-        0.07,
-        0.10,
-        0.94 * alpha,
-        rounding,
-    );
-    (d.draw_rect_outline)(
-        d.ctx,
-        x,
-        y,
-        card_w,
-        card_h,
-        1.0,
-        1.0,
-        1.0,
-        0.16 * alpha,
-        rounding,
-        1.2 * s,
-    );
-    // Top VISE-purple accent strip
-    (d.draw_rect)(
-        d.ctx,
-        x,
-        y,
-        card_w,
-        4.0 * s,
-        0.55,
-        0.36,
-        0.96,
-        0.95 * alpha,
-        2.0 * s,
-    );
-
-    // Header
-    (d.draw_text)(
-        d.ctx,
-        x + pad_x,
-        y + pad_y,
+    // 2. Top-left page header & active pill tab
+    draw_crisp_text(
+        d,
+        left_x,
+        32.0 * s + y_offset * 0.4,
         view_of("NATIVE FIRST PERSON"),
-        1.24 * s,
+        34.0 * s,
+        VISE_FONT_BOLD,
         0.98,
-        0.98,
+        0.97,
         1.0,
         alpha,
         VISE_TEXT_ALIGN_LEFT,
     );
-    (d.draw_text)(
-        d.ctx,
-        back_x - 14.0 * s,
-        y + pad_y + 6.0 * s,
-        view_of(concat!("v", env!("CARGO_PKG_VERSION"))),
-        0.86 * s,
-        0.65,
-        0.70,
-        0.80,
-        0.9 * alpha,
-        VISE_TEXT_ALIGN_RIGHT,
-    );
-    // Clickable [ Back ] button
+
+    let tab_y = (82.0 * s + y_offset * 0.4).round();
+    let tab_w = 104.0 * s;
+    let tab_h = 28.0 * s;
     (d.draw_rect)(
         d.ctx,
-        back_x,
-        back_y,
-        back_w,
-        back_h,
-        if back_hovered { 0.55 } else { 1.0 },
-        if back_hovered { 0.36 } else { 1.0 },
-        if back_hovered { 0.96 } else { 1.0 },
-        (if back_hovered { 0.38 } else { 0.10 }) * alpha,
-        5.0 * s,
-    );
-    (d.draw_text)(
-        d.ctx,
-        back_x + back_w * 0.5,
-        back_y + 6.0 * s,
-        view_of("Back"),
-        0.86 * s,
-        0.96,
+        left_x.round(),
+        tab_y,
+        tab_w.round(),
+        tab_h.round(),
         0.97,
+        0.96,
+        0.99,
+        0.96 * alpha,
+        2.0 * s,
+    );
+    draw_crisp_text(
+        d,
+        left_x + tab_w * 0.5,
+        tab_y + (tab_h - 15.0 * s) * 0.5 - 0.5 * s,
+        view_of("SETTINGS"),
+        15.0 * s,
+        VISE_FONT_BOLD,
+        0.13,
+        0.08,
+        0.18,
+        alpha,
+        VISE_TEXT_ALIGN_CENTER,
+    );
+    draw_crisp_text(
+        d,
+        left_x + tab_w + 14.0 * s,
+        tab_y + (tab_h - 15.0 * s) * 0.5 - 0.5 * s,
+        view_of(concat!("v", env!("CARGO_PKG_VERSION"))),
+        15.0 * s,
+        VISE_FONT_REGULAR,
+        0.82,
+        0.74,
+        0.88,
+        0.82 * alpha,
+        VISE_TEXT_ALIGN_LEFT,
+    );
+
+    // 3. Left column: section header + native rows
+    let rows_top = rows_top_base + y_offset;
+    draw_crisp_text(
+        d,
+        left_x,
+        section_y + y_offset,
+        view_of("CAMERA & GENERAL"),
+        23.0 * s,
+        VISE_FONT_BOLD,
+        0.97,
+        0.96,
         1.0,
         alpha,
-        1, // VISE_TEXT_ALIGN_CENTER
+        VISE_TEXT_ALIGN_LEFT,
     );
 
     let labels = [
-        "First-Person FOV (On Foot)",
-        "First-Person FOV (Vehicle)",
+        "On-Foot FOV",
+        "In-Vehicle FOV",
         "Startup Update Alerts",
         "Reset FOV to Default",
     ];
 
     for (idx, label) in labels.iter().enumerate() {
-        let ry = rows_top + (idx as f32) * (row_h + row_gap);
+        let ry = (rows_top + (idx as f32) * row_h).round();
         let selected = st.selected == idx;
-        let bg_a = (if selected { 0.22 } else { 0.06 }) * alpha;
-        (d.draw_rect)(
-            d.ctx,
-            x + pad_x,
-            ry,
-            inner_w,
-            row_h,
-            if selected { 0.55 } else { 1.0 },
-            if selected { 0.36 } else { 1.0 },
-            if selected { 0.96 } else { 1.0 },
-            bg_a,
-            6.0 * s,
-        );
+
         if selected {
-            (d.draw_rect)(
-                d.ctx,
-                x + pad_x,
-                ry,
-                4.0 * s,
-                row_h,
-                0.55,
-                0.36,
-                0.96,
-                alpha,
-                2.0 * s,
-            );
+            draw_selected_row_bar(d, left_x, ry, left_w, row_h, alpha);
         }
 
-        (d.draw_text)(
+        // Subtle horizontal divider under each row (matches GTA VI Settings list)
+        (d.draw_rect)(
             d.ctx,
-            x + pad_x + 14.0 * s,
-            ry + 16.0 * s,
-            view_of(label),
-            0.98 * s,
-            0.96,
-            0.97,
+            left_x.round(),
+            (ry + row_h - 1.0).round(),
+            left_w.round(),
             1.0,
-            (if selected { 1.0 } else { 0.85 }) * alpha,
+            1.0,
+            1.0,
+            1.0,
+            0.14 * alpha,
+            0.0,
+        );
+
+        let (lr, lg, lb, la) = if selected {
+            (0.11, 0.08, 0.15, alpha)
+        } else {
+            (0.95, 0.93, 0.98, 0.90 * alpha)
+        };
+        let label_size = 20.0 * s;
+        draw_crisp_text(
+            d,
+            left_x + 18.0 * s,
+            ry + (row_h - label_size) * 0.5 - 1.0 * s,
+            view_of(label),
+            label_size,
+            if selected {
+                VISE_FONT_BOLD
+            } else {
+                VISE_FONT_REGULAR
+            },
+            lr,
+            lg,
+            lb,
+            la,
             VISE_TEXT_ALIGN_LEFT,
         );
 
@@ -898,117 +1107,326 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                     (st.vehicle_slot, pause_menu::vehicle_label(st.vehicle_slot))
                 };
                 let frac = pause_menu::slot_fraction(slot);
-                let track_h = 6.0 * s;
-                let track_y = ry + row_h * 0.5 - track_h * 0.5;
+                let track_h = (10.0 * s).round();
+                let track_y = (ry + (row_h - track_h) * 0.5).round();
+                let tx = track_x.round();
+                let tw = track_w.round();
 
-                // Track background
-                (d.draw_rect)(
-                    d.ctx,
-                    track_x,
-                    track_y,
-                    track_w,
-                    track_h,
-                    1.0,
-                    1.0,
-                    1.0,
-                    0.18 * alpha,
-                    3.0 * s,
-                );
-                // Filled track
-                if frac > 0.0 {
+                if selected {
+                    // Light bar with dark border & crisp vertical thumb (matches GTA VI selected slider)
                     (d.draw_rect)(
                         d.ctx,
-                        track_x,
+                        tx,
                         track_y,
-                        track_w * frac,
+                        tw,
                         track_h,
-                        0.55,
-                        0.36,
-                        0.96,
-                        0.95 * alpha,
-                        3.0 * s,
+                        0.72,
+                        0.68,
+                        0.78,
+                        0.55 * alpha,
+                        0.0,
+                    );
+                    if frac > 0.0 {
+                        (d.draw_rect)(
+                            d.ctx,
+                            tx,
+                            track_y,
+                            (tw * frac).round(),
+                            track_h,
+                            0.94,
+                            0.43,
+                            0.63,
+                            0.95 * alpha,
+                            0.0,
+                        );
+                    }
+                    (d.draw_rect_outline)(
+                        d.ctx,
+                        tx,
+                        track_y,
+                        tw,
+                        track_h,
+                        0.18,
+                        0.14,
+                        0.24,
+                        0.65 * alpha,
+                        0.0,
+                        1.0,
+                    );
+                } else {
+                    // Dark subtle trough + Vice City pink fill (#F06EA0)
+                    (d.draw_rect)(
+                        d.ctx,
+                        tx,
+                        track_y,
+                        tw,
+                        track_h,
+                        0.16,
+                        0.10,
+                        0.22,
+                        0.55 * alpha,
+                        0.0,
+                    );
+                    if frac > 0.0 {
+                        (d.draw_rect)(
+                            d.ctx,
+                            tx,
+                            track_y,
+                            (tw * frac).round(),
+                            track_h,
+                            0.94,
+                            0.43,
+                            0.63,
+                            0.96 * alpha,
+                            0.0,
+                        );
+                    }
+                }
+
+                // Vertical thumb marker
+                let thumb_w = (4.0 * s).round().max(2.0);
+                let thumb_h = (18.0 * s).round();
+                let thumb_x = (tx + tw * frac - thumb_w * 0.5).round();
+                let thumb_y = (ry + (row_h - thumb_h) * 0.5).round();
+                (d.draw_rect)(
+                    d.ctx, thumb_x, thumb_y, thumb_w, thumb_h, 0.99, 0.98, 1.0, alpha, 0.0,
+                );
+                if selected {
+                    (d.draw_rect_outline)(
+                        d.ctx,
+                        thumb_x,
+                        thumb_y,
+                        thumb_w,
+                        thumb_h,
+                        0.16,
+                        0.12,
+                        0.22,
+                        0.75 * alpha,
+                        0.0,
+                        1.0,
                     );
                 }
-                // Knob
-                let knob_s = 13.0 * s;
-                let knob_x = track_x + track_w * frac - knob_s * 0.5;
-                let knob_y = ry + row_h * 0.5 - knob_s * 0.5;
-                (d.draw_rect)(
-                    d.ctx,
-                    knob_x,
-                    knob_y,
-                    knob_s,
-                    knob_s,
-                    0.98,
-                    0.98,
-                    1.0,
-                    alpha,
-                    knob_s * 0.5,
-                );
-                // Value text to the left of slider track
-                (d.draw_text)(
-                    d.ctx,
-                    track_x - 12.0 * s,
-                    ry + 16.0 * s,
+
+                // Value right-aligned next to slider track
+                let val_size = 19.0 * s;
+                draw_crisp_text(
+                    d,
+                    left_x + left_w - 18.0 * s,
+                    ry + (row_h - val_size) * 0.5 - 1.0 * s,
                     view_of(&val_text),
-                    0.94 * s,
-                    0.88,
-                    0.91,
-                    0.98,
-                    alpha,
+                    val_size,
+                    if selected {
+                        VISE_FONT_BOLD
+                    } else {
+                        VISE_FONT_REGULAR
+                    },
+                    lr,
+                    lg,
+                    lb,
+                    la,
                     VISE_TEXT_ALIGN_RIGHT,
                 );
             }
             MenuRow::UpdateAlerts => {
-                let text = if st.check_updates { "ON" } else { "OFF" };
-                let (r, g, b) = if st.check_updates {
-                    (0.42, 0.88, 0.58)
+                let text = if st.check_updates { "On" } else { "Off" };
+                let (vr, vg, vb) = if selected {
+                    (0.11, 0.08, 0.15)
+                } else if st.check_updates {
+                    (0.96, 0.62, 0.78)
                 } else {
-                    (0.75, 0.78, 0.84)
+                    (0.80, 0.76, 0.86)
                 };
-                (d.draw_text)(
-                    d.ctx,
-                    x + card_w - pad_x - 14.0 * s,
-                    ry + 16.0 * s,
+                let val_size = 19.0 * s;
+                draw_crisp_text(
+                    d,
+                    left_x + left_w - 18.0 * s,
+                    ry + (row_h - val_size) * 0.5 - 1.0 * s,
                     view_of(text),
-                    0.96 * s,
-                    r,
-                    g,
-                    b,
+                    val_size,
+                    if selected {
+                        VISE_FONT_BOLD
+                    } else {
+                        VISE_FONT_REGULAR
+                    },
+                    vr,
+                    vg,
+                    vb,
                     alpha,
                     VISE_TEXT_ALIGN_RIGHT,
                 );
             }
             MenuRow::ResetDefaults => {
-                (d.draw_text)(
-                    d.ctx,
-                    x + card_w - pad_x - 14.0 * s,
-                    ry + 16.0 * s,
-                    view_of("A / Click"),
-                    0.88 * s,
-                    0.68,
-                    0.74,
-                    0.84,
-                    0.95 * alpha,
+                let val_size = 17.5 * s;
+                let reset_hint = if INPUT_IS_GAMEPAD.load(Ordering::Acquire) {
+                    "Press A"
+                } else {
+                    "Enter / Click"
+                };
+                draw_crisp_text(
+                    d,
+                    left_x + left_w - 18.0 * s,
+                    ry + (row_h - val_size) * 0.5 - 1.0 * s,
+                    view_of(reset_hint),
+                    val_size,
+                    VISE_FONT_REGULAR,
+                    lr,
+                    lg,
+                    lb,
+                    (if selected { 0.85 } else { 0.68 }) * alpha,
                     VISE_TEXT_ALIGN_RIGHT,
                 );
             }
         }
     }
 
-    // Footer legend
-    let fy = y + card_h - pad_y - 16.0 * s;
-    (d.draw_text)(
-        d.ctx,
-        x + pad_x,
-        fy,
-        view_of("D-Pad / Arrows / Mouse: Adjust   LB/RB or Shift: +/-5   B / Esc / Back: Close"),
-        0.78 * s,
-        0.65,
-        0.71,
-        0.82,
-        0.92 * alpha,
+    // Bottom-left item index counter (e.g. "1 / 4")
+    let counter_y = vh - 126.0 * s;
+    let cur_str = format!("{}", st.selected + 1);
+    let total_str = format!("/ {}", MenuRow::COUNT);
+    draw_crisp_text(
+        d,
+        left_x,
+        counter_y,
+        view_of(&cur_str),
+        22.0 * s,
+        VISE_FONT_BOLD,
+        0.98,
+        0.97,
+        1.0,
+        alpha,
         VISE_TEXT_ALIGN_LEFT,
+    );
+    draw_crisp_text(
+        d,
+        left_x + 20.0 * s,
+        counter_y,
+        view_of(&total_str),
+        22.0 * s,
+        VISE_FONT_REGULAR,
+        0.82,
+        0.76,
+        0.88,
+        0.75 * alpha,
+        VISE_TEXT_ALIGN_LEFT,
+    );
+
+    // 4. Right column: dynamic native description pane for the highlighted setting
+    let (desc_title, desc_line1, desc_line2) = match MenuRow::from_index(st.selected) {
+        MenuRow::OnFootFov => (
+            "ON-FOOT FOV",
+            "Horizontal first-person field of view while walking or running.",
+            "Range 70-120 or Default (game camera). Applies live and saves to NativeFirstPerson.ini.",
+        ),
+        MenuRow::InVehicleFov => (
+            "IN-VEHICLE FOV",
+            "Independent first-person field of view while driving or riding.",
+            "Range 70-120 or Default (game camera). Applies live and saves to NativeFirstPerson.ini.",
+        ),
+        MenuRow::UpdateAlerts => (
+            "STARTUP UPDATE ALERTS",
+            "Shows a brief notification on startup when a newer release is available.",
+            "Toggle Off to silence update checks on launch. Saves to NativeFirstPerson.ini.",
+        ),
+        MenuRow::ResetDefaults => (
+            "RESET FOV TO DEFAULT",
+            "Restores both On-Foot and In-Vehicle FOV back to the game's default.",
+            "Press A, Enter, or click to reset immediately.",
+        ),
+    };
+
+    draw_crisp_text(
+        d,
+        right_x,
+        section_y + y_offset,
+        view_of(desc_title),
+        24.0 * s,
+        VISE_FONT_BOLD,
+        0.98,
+        0.97,
+        1.0,
+        alpha,
+        VISE_TEXT_ALIGN_LEFT,
+    );
+    draw_fading_rule(
+        d,
+        right_x,
+        section_y + 38.0 * s + y_offset,
+        right_w.min(460.0 * s),
+        2.0 * s,
+        0.94,
+        0.43,
+        0.63,
+        0.85 * alpha,
+    );
+    draw_crisp_text(
+        d,
+        right_x,
+        section_y + 62.0 * s + y_offset,
+        view_of(desc_line1),
+        19.0 * s,
+        VISE_FONT_REGULAR,
+        0.93,
+        0.90,
+        0.96,
+        0.94 * alpha,
+        VISE_TEXT_ALIGN_LEFT,
+    );
+    draw_crisp_text(
+        d,
+        right_x,
+        section_y + 102.0 * s + y_offset,
+        view_of(desc_line2),
+        17.5 * s,
+        VISE_FONT_REGULAR,
+        0.82,
+        0.77,
+        0.88,
+        0.88 * alpha,
+        VISE_TEXT_ALIGN_LEFT,
+    );
+
+    // 5. Bottom-right native prompt bar (dynamically adapts to Gamepad vs Keyboard/Mouse)
+    let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
+    let (back_key, back_w, fast_key, fast_w, adj_key, adj_w) = if is_pad {
+        ("B", 34.0 * s, "LB / RB", 72.0 * s, "D-Pad", 64.0 * s)
+    } else {
+        ("Esc", 46.0 * s, "Shift", 54.0 * s, "Arrows", 68.0 * s)
+    };
+    let (back_left, _) = draw_footer_prompt(
+        d,
+        back_right_x,
+        footer_y,
+        footer_h,
+        "BACK",
+        back_key,
+        back_w,
+        back_hovered,
+        s,
+        alpha,
+    );
+    let (fast_left, _) = draw_footer_prompt(
+        d,
+        back_left - 24.0 * s,
+        footer_y,
+        footer_h,
+        "STEP +/-5",
+        fast_key,
+        fast_w,
+        false,
+        s,
+        alpha,
+    );
+    let _ = draw_footer_prompt(
+        d,
+        fast_left - 24.0 * s,
+        footer_y,
+        footer_h,
+        "ADJUST",
+        adj_key,
+        adj_w,
+        false,
+        s,
+        alpha,
     );
 }
 
@@ -1017,7 +1435,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
         return;
     }
     let d = unsafe { &*draw };
-    if (d.size as usize) < std::mem::size_of::<ViseDrawApi>()
+    if (d.size as usize) < std::mem::offset_of!(ViseDrawApi, draw_text_px)
         || d.viewport_width <= 0.0
         || d.viewport_height <= 0.0
     {
@@ -1128,12 +1546,13 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
 
         let tx = x + accent_w + pad_x;
         let mut ty = y + pad_y;
-        (d.draw_text)(
-            d.ctx,
+        draw_crisp_text(
+            d,
             tx,
             ty,
             view_of(title),
-            title_scale,
+            19.5 * s,
+            VISE_FONT_BOLD,
             0.98,
             0.98,
             1.0,
@@ -1141,12 +1560,13 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             VISE_TEXT_ALIGN_LEFT,
         );
         ty += th + gap;
-        (d.draw_text)(
-            d.ctx,
+        draw_crisp_text(
+            d,
             tx,
             ty,
             view_of(&line1),
-            body_scale,
+            17.0 * s,
+            VISE_FONT_REGULAR,
             0.86,
             0.89,
             0.94,
@@ -1154,12 +1574,13 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             VISE_TEXT_ALIGN_LEFT,
         );
         ty += l1h + gap * 0.7;
-        (d.draw_text)(
-            d.ctx,
+        draw_crisp_text(
+            d,
             tx,
             ty,
             view_of(line2),
-            sub_scale,
+            15.0 * s,
+            VISE_FONT_REGULAR,
             0.66,
             0.73,
             0.84,
@@ -1317,9 +1738,7 @@ fn update_vehicle_state() {
 
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     LAST_TICK_MS.store(monotonic_ms(), Ordering::Relaxed);
-    if PAUSE_PAGE_OPEN.load(Ordering::Acquire) {
-        *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
-        PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
+    if PAUSE_PAGE_VISIBLE.load(Ordering::Acquire) {
         close_pause_page_now();
     }
     if crate::INSTALLED.load(Ordering::Acquire) {

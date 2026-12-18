@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Install and usage guide
+    url: https://github.com/0xAuro/NativeFirstPerson#readme
+    about: Setup steps, FOV options, and troubleshooting
+  - name: Problem with VISE itself
+    url: https://github.com/letilav0/VISE/issues
+    about: Loader issues, Pause Menu host behavior, or DX12 HUD crashes
+  - name: Security issue
+    url: https://github.com/0xAuro/NativeFirstPerson/security/advisories/new
+    about: Please report security issues privately
