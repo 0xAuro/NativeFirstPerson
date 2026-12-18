@@ -9,7 +9,7 @@ on:
       tag:
         description: "Tag to build and publish (e.g. v0.1.0); created on this commit if missing"
         required: true
-        default: "v0.1.1"
+        default: "v0.1.2"
       force:
         description: "Rebuild even if the GitHub release already exists (replaces assets)"
         type: boolean

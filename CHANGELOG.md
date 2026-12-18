@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-17
+
 ### Added
 
-- Startup update check (`check_updates = true` in `NativeFirstPerson.ini`) that shows an in-game `VISE::_SHOW_HINT` notice when a newer GitHub release is available.
+- Startup update check (`check_updates = true` in `NativeFirstPerson.ini`) that shows a left-aligned DX12 overlay toast via VISE `register_hud` (with `VISE::_SHOW_HINT` fallback) when a newer GitHub release is available.
 - Unit tests for hook helpers, view-state toggle logic, FOV math, INI sync, update checks, and release scripts, plus a GitHub Actions CI workflow (`fmt`, `clippy`, `test`).
 
 ### Changed
