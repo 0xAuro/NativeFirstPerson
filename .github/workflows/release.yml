@@ -159,7 +159,7 @@ jobs:
             echo
             echo "> Prefer not to trust a binary? [Clone the source](https://github.com/${GITHUB_REPOSITORY}), run \`cargo fetch --locked\`, \`./.github/scripts/patch-vodka-larp-loader-cpuid.ps1\`, and \`cargo build --release --locked\`, rename \`NativeFirstPerson.dll\` → \`NativeFirstPerson.asi\`, and copy \`NativeFirstPerson.ini.example\` beside it."
             echo
-            echo "### Install"
+            echo "## Install"
             echo
             echo "1. Download \`NativeFirstPerson-v${VER}.zip\` from the assets below and extract \`NativeFirstPerson.asi\` and \`NativeFirstPerson.ini\` into the host **\`plugins/\`** folder (alongside other VISE modules)."
             echo
