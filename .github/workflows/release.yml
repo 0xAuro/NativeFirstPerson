@@ -153,8 +153,6 @@ jobs:
           {
             echo "## NativeFirstPerson ${VER}"
             echo
-            echo "Windows **VISE** plugin build from tag \`${TAG}\`."
-            echo
             echo "This release is a **convenient packaged build** of what is in the repo, not the only way to use NativeFirstPerson."
             echo
             echo "> Prefer not to trust a binary? [Clone the source](https://github.com/${GITHUB_REPOSITORY}), run \`cargo fetch --locked\`, \`./.github/scripts/patch-vodka-larp-loader-cpuid.ps1\`, and \`cargo build --release --locked\`, rename \`NativeFirstPerson.dll\` → \`NativeFirstPerson.asi\`, and copy \`NativeFirstPerson.ini.example\` beside it."
