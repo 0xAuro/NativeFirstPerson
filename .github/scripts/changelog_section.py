@@ -8,6 +8,8 @@ from pathlib import Path
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     if len(sys.argv) != 3:
         print("usage: changelog_section.py CHANGELOG.md VERSION", file=sys.stderr)
         return 2
