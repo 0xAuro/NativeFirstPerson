@@ -38,8 +38,8 @@ pub struct NativeFirstPersonHooks {
     pub view_state_layout: ViewStateLayout,
 }
 
-pub const CLASS_ON_FOOT: u32 = 0x1f13_c983;
-pub const CLASS_IN_VEHICLE: u32 = 0xa2e9_2989;
+pub const CLASS_ON_FOOT: u32 = 0xa2e9_2989;
+pub const CLASS_IN_VEHICLE: u32 = 0x1f13_c983;
 
 pub const HOOKS: NativeFirstPersonHooks = NativeFirstPersonHooks {
     view_state_pre_toggle_call: 0x422_42BA,
