@@ -1,0 +1,20 @@
+name: Feature request
+description: Suggest an improvement or new option for NativeFirstPerson
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Good candidates are offline quality-of-life improvements for first-person camera, FOV behavior, or the Pause Menu settings page.
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to see added or improved?
+      description: Describe what happens now, what you would like instead, and where in the game it shows up.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Should this be configurable?
+      description: Let us know if this needs an option in `NativeFirstPerson.ini` or the in-game Pause Menu settings page, and why it helps.

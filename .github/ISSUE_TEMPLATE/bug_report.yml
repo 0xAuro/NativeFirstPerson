@@ -1,0 +1,83 @@
+name: Bug report
+description: Something in NativeFirstPerson is not working as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the [README](https://github.com/0xAuro/NativeFirstPerson#readme) first to make sure VISE and `NativeFirstPerson.asi` are installed in your host's `plugins/` folder.
+  - type: input
+    id: version
+    attributes:
+      label: NativeFirstPerson version
+      placeholder: e.g. v0.2.1
+    validations:
+      required: true
+  - type: input
+    id: port_and_vise
+    attributes:
+      label: Port / host and VISE version
+      description: Which GTA VI port you are using and which VISE version is installed.
+      placeholder: e.g. Vodka (latest), VISE v0.8.0
+    validations:
+      required: true
+  - type: dropdown
+    id: feature
+    attributes:
+      label: Which feature
+      options:
+        - First-person camera toggle
+        - On-Foot / In-Vehicle FOV
+        - Pause Menu settings page
+        - INI configuration / hot reload
+        - Startup update alert
+        - Gamepad / keyboard / mouse input
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows, GPU, and input device
+      placeholder: e.g. Windows 11, RTX 4070, Xbox Series / DualSense controller
+    validations:
+      required: true
+  - type: textarea
+    id: other_mods
+    attributes:
+      label: Other plugins or mods installed
+      description: List other VISE plugins or mods you run alongside NativeFirstPerson. Write "none" if it is the only one.
+      placeholder: e.g. NativeQuit, Menyoo
+    validations:
+      required: true
+  - type: dropdown
+    id: alone
+    attributes:
+      label: Does it still happen with only NativeFirstPerson?
+      description: Temporarily remove other plugins from `plugins/`, leave only `NativeFirstPerson.asi` and `NativeFirstPerson.ini`, and test once.
+      options:
+        - Yes, it still happens with only NativeFirstPerson
+        - No, it works alone (likely a conflict with another plugin)
+        - I have not tried yet
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe what you did, what you expected to happen, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log (optional)
+      description: Contents of `NativeFirstPerson.log` (or relevant VISE log lines) from the run where it happened.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: "`NativeFirstPerson.asi` is in the `plugins/` folder and I restarted the game after installing or updating it."
+        - label: "This issue is for offline single-player use (not online play or game files)."
