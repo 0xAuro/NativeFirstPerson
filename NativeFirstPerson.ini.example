@@ -1,8 +1,10 @@
-; First-person horizontal FOV at 16:9. Range 70–120; invalid values reset to 90.
-; default = mod default (90°).
+; First-person horizontal FOV at 16:9. Range 70-120; invalid values reset to 90.
+; default = mod default (90 deg).
 fov_on_foot = 90
 fov_in_vehicle = 90
-; Check GitHub Releases once on startup and show an in-game VISE hint if a newer version is available.
+
+; Check GitHub Releases once on startup and show an in-game alert if a newer version is available.
 check_updates = true
-; Register the "Native First Person" settings page inside the in-game Pause Menu (true/false).
+
+; Show the "Native First Person" settings page inside the in-game Pause Menu (true/false).
 pause_menu = true

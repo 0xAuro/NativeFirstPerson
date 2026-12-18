@@ -176,7 +176,11 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8) {
         "false"
     };
     let body = format!(
-        "{}fov_on_foot = {f}\nfov_in_vehicle = {v}\ncheck_updates = {check}\npause_menu = {pause_menu}\n",
+        "{}fov_on_foot = {f}\nfov_in_vehicle = {v}\n\n\
+         ; Check GitHub Releases once on startup and show an in-game alert if a newer version is available.\n\
+         check_updates = {check}\n\n\
+         ; Show the \"Native First Person\" settings page inside the in-game Pause Menu (true/false).\n\
+         pause_menu = {pause_menu}\n",
         ini_header()
     );
     let _ = std::fs::write(path, body);
