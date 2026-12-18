@@ -29,11 +29,16 @@ static ON_FOOT: AtomicU8 = AtomicU8::new(0);
 static IN_VEHICLE: AtomicU8 = AtomicU8::new(0);
 static SETTINGS_FOV: AtomicU8 = AtomicU8::new(0);
 static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
+static PAUSE_MENU: AtomicBool = AtomicBool::new(true);
 static POLL_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn check_updates_enabled() -> bool {
     CHECK_UPDATES.load(Ordering::Relaxed)
+}
+
+pub fn pause_menu_enabled() -> bool {
+    PAUSE_MENU.load(Ordering::Relaxed)
 }
 
 /// Raw stored on-foot FOV (`0` = default 90°, otherwise `70..=120`).
@@ -84,8 +89,8 @@ pub fn native_ini_path_for_dir(module_dir: &Path) -> PathBuf {
 }
 
 fn ini_header() -> &'static str {
-    "; First-person horizontal FOV at 16:9. Range 70–120; invalid values reset to 90.\n\
-     ; default = mod default (90°).\n"
+    "; First-person horizontal FOV at 16:9. Range 70-120; invalid values reset to 90.\n\
+     ; default = mod default (90 deg).\n"
 }
 
 fn entry(line: &str) -> Option<(&str, &str)> {
@@ -165,8 +170,17 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8) {
     } else {
         "false"
     };
+    let pause_menu = if PAUSE_MENU.load(Ordering::Relaxed) {
+        "true"
+    } else {
+        "false"
+    };
     let body = format!(
-        "{}fov_on_foot = {f}\nfov_in_vehicle = {v}\ncheck_updates = {check}\n",
+        "{}fov_on_foot = {f}\nfov_in_vehicle = {v}\n\n\
+         ; Check GitHub Releases once on startup and show an in-game alert if a newer version is available.\n\
+         check_updates = {check}\n\n\
+         ; Show the \"Native First Person\" settings page inside the in-game Pause Menu (true/false).\n\
+         pause_menu = {pause_menu}\n",
         ini_header()
     );
     let _ = std::fs::write(path, body);
@@ -200,6 +214,11 @@ fn load_native_ini(path: &Path) {
             "check_updates" => {
                 if let Some(enabled) = parse_bool(value) {
                     CHECK_UPDATES.store(enabled, Ordering::Relaxed);
+                }
+            }
+            "pause_menu" => {
+                if let Some(enabled) = parse_bool(value) {
+                    PAUSE_MENU.store(enabled, Ordering::Relaxed);
                 }
             }
             _ => {}
@@ -420,11 +439,16 @@ fn should_poll_now() -> bool {
 }
 
 /// Called from the camera hook while in first-person (view mode 2).
-pub fn horizontal_fov(in_vehicle: bool) -> f32 {
+/// Throttled (250 ms) hot-reload of `NativeFirstPerson.ini` and `settings.ini`.
+pub fn poll_if_due() {
     if should_poll_now() {
         reload_native_if_changed(false);
         reload_settings_if_changed(false, true);
     }
+}
+
+pub fn horizontal_fov(in_vehicle: bool) -> f32 {
+    poll_if_due();
 
     let stored = if in_vehicle {
         IN_VEHICLE.load(Ordering::Relaxed)

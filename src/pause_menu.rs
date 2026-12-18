@@ -267,26 +267,240 @@ struct XInputState {
 
 type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
-fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
-    static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
-    *FN.get_or_init(|| {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-        const CANDIDATES: &[&str] = &["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"];
-        for dll in CANDIDATES {
-            let wide: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
-            let h = unsafe { GetModuleHandleW(wide.as_ptr()) };
+/// Fallback Win32 keyboard poller so pause-page navigation still works on hosts where VISE
+/// `register_key` events are suppressed or intercepted, deduplicated against `on_key` so keys
+/// never double-fire.
+pub struct KeyboardPoller {
+    prev_mask: u16,
+    ignore_until: Option<Instant>,
+    last_polled: [Option<Instant>; 12],
+}
+
+const POLLED_VKS: &[u32; 12] = &[
+    0x26, 0x57, // Up, W
+    0x28, 0x53, // Down, S
+    0x25, 0x41, // Left, A
+    0x27, 0x44, // Right, D
+    0x0D, 0x20, // Enter, Space
+    0x1B, 0x08, // Esc, Backspace
+];
+
+impl KeyboardPoller {
+    pub const fn new() -> Self {
+        Self {
+            prev_mask: 0,
+            ignore_until: None,
+            last_polled: [None; 12],
+        }
+    }
+
+    fn vk_index(vk: u32) -> Option<usize> {
+        POLLED_VKS.iter().position(|&k| k == vk)
+    }
+
+    fn sample_mask() -> (u16, u32) {
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        let mut win_pid = 0u32;
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() {
+            unsafe { GetWindowThreadProcessId(fg, &mut win_pid) };
+            if win_pid != unsafe { GetCurrentProcessId() } {
+                return (0, 0);
+            }
+        }
+        let mut mask = 0u16;
+        for (i, &vk) in POLLED_VKS.iter().enumerate() {
+            if unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 } {
+                mask |= 1u16 << i;
+            }
+        }
+        let shift = if unsafe { (GetAsyncKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000) != 0 } {
+            1
+        } else {
+            0
+        };
+        (mask, shift)
+    }
+
+    pub fn reset_on_open(&mut self) {
+        let (mask, _) = Self::sample_mask();
+        self.prev_mask = mask;
+        self.ignore_until = Some(Instant::now() + std::time::Duration::from_millis(160));
+        self.last_polled = [None; 12];
+    }
+
+    /// Called by VISE's `on_key` callback. Returns `false` if the poller already emitted this
+    /// press within the last 80 ms; otherwise marks the key bit as already seen so `poll()` will
+    /// not emit a duplicate.
+    pub fn accept_from_vise_key(&mut self, vk: u32) -> bool {
+        let Some(idx) = Self::vk_index(vk) else {
+            return true;
+        };
+        self.prev_mask |= 1u16 << idx;
+        if let Some(t) = self.last_polled[idx] {
+            if t.elapsed() < std::time::Duration::from_millis(80) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn poll(&mut self) -> Vec<MenuAction> {
+        let (mask, mods) = Self::sample_mask();
+        let now = Instant::now();
+        if self.ignore_until.is_some_and(|t| now < t) {
+            self.prev_mask = mask;
+            return Vec::new();
+        }
+        self.ignore_until = None;
+        let pressed = mask & !self.prev_mask;
+        self.prev_mask = mask;
+
+        let mut actions = Vec::new();
+        for (i, &vk) in POLLED_VKS.iter().enumerate() {
+            if (pressed & (1u16 << i)) != 0 {
+                if let Some(act) = action_from_vk(vk, mods) {
+                    self.last_polled[i] = Some(now);
+                    actions.push(act);
+                }
+            }
+        }
+        actions
+    }
+}
+
+fn resolve_xinput_get_states() -> &'static [XInputGetStateFn] {
+    static FNS: OnceLock<Vec<XInputGetStateFn>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+        };
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        for dll in [
+            b"xinput1_4.dll\0".as_slice(),
+            b"C:\\Windows\\System32\\xinput1_4.dll\0".as_slice(),
+            b"xinput1_3.dll\0".as_slice(),
+            b"xinput9_1_0.dll\0".as_slice(),
+        ] {
+            let mut h = unsafe { GetModuleHandleA(dll.as_ptr()) };
+            if h.is_null() {
+                h = unsafe { LoadLibraryA(dll.as_ptr()) };
+            }
             if h.is_null() {
                 continue;
             }
-            let proc = unsafe { GetProcAddress(h, c"XInputGetState".as_ptr().cast()) };
-            if let Some(f) = proc {
-                return Some(unsafe {
-                    std::mem::transmute::<unsafe extern "system" fn() -> isize, XInputGetStateFn>(f)
-                });
+            if let Some(f) = unsafe { GetProcAddress(h, c"XInputGetState".as_ptr().cast()) } {
+                let addr = f as usize;
+                if !seen.contains(&addr) {
+                    seen.push(addr);
+                    out.push(unsafe {
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, XInputGetStateFn>(
+                            f,
+                        )
+                    });
+                }
             }
         }
-        None
+        out
     })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct JoyInfoEx {
+    dw_size: u32,
+    dw_flags: u32,
+    dw_xpos: u32,
+    dw_ypos: u32,
+    dw_zpos: u32,
+    dw_rpos: u32,
+    dw_upos: u32,
+    dw_vpos: u32,
+    dw_buttons: u32,
+    dw_button_number: u32,
+    dw_pov: u32,
+    dw_reserved1: u32,
+    dw_reserved2: u32,
+}
+
+type JoyGetPosExFn = unsafe extern "system" fn(u32, *mut JoyInfoEx) -> u32;
+
+fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
+    static FN: OnceLock<Option<JoyGetPosExFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+        };
+        let mut h = GetModuleHandleA(c"winmm.dll".as_ptr().cast());
+        if h.is_null() {
+            h = LoadLibraryA(c"winmm.dll".as_ptr().cast());
+        }
+        if h.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(h, c"joyGetPosEx".as_ptr().cast())?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            JoyGetPosExFn,
+        >(p))
+    })
+}
+
+fn poll_winmm_mask() -> u16 {
+    let Some(joy_get_pos_ex) = resolve_joy_get_pos_ex() else {
+        return 0;
+    };
+    let mut mask = 0u16;
+    for idx in 0..4u32 {
+        let mut info = JoyInfoEx {
+            dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
+            dw_flags: 0x00FF,
+            ..Default::default()
+        };
+        if unsafe { joy_get_pos_ex(idx, &mut info) } != 0 {
+            continue;
+        }
+        if info.dw_ypos < 18_000 {
+            mask |= PAD_UP;
+        } else if info.dw_ypos > 47_500 {
+            mask |= PAD_DOWN;
+        }
+        if info.dw_xpos < 18_000 {
+            mask |= PAD_LEFT;
+        } else if info.dw_xpos > 47_500 {
+            mask |= PAD_RIGHT;
+        }
+        if info.dw_pov < 36_000 {
+            if info.dw_pov <= 4_500 || info.dw_pov >= 31_500 {
+                mask |= PAD_UP;
+            } else if (13_500..=22_500).contains(&info.dw_pov) {
+                mask |= PAD_DOWN;
+            }
+            if (22_500..=31_500).contains(&info.dw_pov) {
+                mask |= PAD_LEFT;
+            } else if (4_500..=13_500).contains(&info.dw_pov) {
+                mask |= PAD_RIGHT;
+            }
+        }
+        if (info.dw_buttons & 0x0002) != 0 {
+            mask |= PAD_A;
+        }
+        if (info.dw_buttons & 0x0004) != 0 {
+            mask |= PAD_B;
+        }
+        if (info.dw_buttons & 0x0010) != 0 {
+            mask |= PAD_LB;
+        }
+        if (info.dw_buttons & 0x0020) != 0 {
+            mask |= PAD_RB;
+        }
+    }
+    mask
 }
 
 const PAD_UP: u16 = 0x0001;
@@ -439,31 +653,32 @@ fn poll_sdl3_mask() -> u16 {
     mask
 }
 
-fn poll_xinput_mask() -> u16 {
-    let Some(get_state) = resolve_xinput_get_state() else {
-        return 0;
-    };
+fn poll_xinput_mask() -> (u16, bool) {
     let mut mask = 0u16;
-    for user in 0..4u32 {
-        let mut st = XInputState::default();
-        if unsafe { get_state(user, &mut st) } != 0 {
-            continue;
-        }
-        let g = st.gamepad;
-        mask |= g.buttons
-            & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_LB | PAD_RB | PAD_A | PAD_B);
-        if g.thumb_ly > STICK_DEADZONE {
-            mask |= PAD_UP;
-        } else if g.thumb_ly < -STICK_DEADZONE {
-            mask |= PAD_DOWN;
-        }
-        if g.thumb_lx < -STICK_DEADZONE {
-            mask |= PAD_LEFT;
-        } else if g.thumb_lx > STICK_DEADZONE {
-            mask |= PAD_RIGHT;
+    let mut any_connected = false;
+    for &get_state in resolve_xinput_get_states() {
+        for user in 0..4u32 {
+            let mut st = XInputState::default();
+            if unsafe { get_state(user, &mut st) } != 0 {
+                continue;
+            }
+            any_connected = true;
+            let g = st.gamepad;
+            mask |= g.buttons
+                & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_LB | PAD_RB | PAD_A | PAD_B);
+            if g.thumb_ly > STICK_DEADZONE {
+                mask |= PAD_UP;
+            } else if g.thumb_ly < -STICK_DEADZONE {
+                mask |= PAD_DOWN;
+            }
+            if g.thumb_lx < -STICK_DEADZONE {
+                mask |= PAD_LEFT;
+            } else if g.thumb_lx > STICK_DEADZONE {
+                mask |= PAD_RIGHT;
+            }
         }
     }
-    mask
+    (mask, any_connected)
 }
 
 /// Edge-triggered + auto-repeat SDL3/XInput poller used while the pause settings page is open.
@@ -490,7 +705,12 @@ impl GamepadPoller {
     }
 
     pub fn poll(&mut self) -> Option<MenuAction> {
-        let mask = poll_sdl3_mask() | poll_xinput_mask();
+        let sdl_mask = poll_sdl3_mask();
+        let (xi_mask, xi_connected) = poll_xinput_mask();
+        let mut mask = sdl_mask | xi_mask;
+        if resolve_sdl3_pad_api().is_none() && !xi_connected {
+            mask |= poll_winmm_mask();
+        }
 
         let pressed = mask & !self.prev_mask;
         self.prev_mask = mask;

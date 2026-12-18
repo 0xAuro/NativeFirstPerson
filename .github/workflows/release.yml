@@ -9,7 +9,7 @@ on:
       tag:
         description: "Tag to build and publish (e.g. v0.1.0); created on this commit if missing"
         required: true
-        default: "v0.2.0"
+        default: "v0.2.1"
       force:
         description: "Rebuild even if the GitHub release already exists (replaces assets)"
         type: boolean
@@ -126,6 +126,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
           VER: ${{ steps.ver.outputs.version }}
+          PYTHONUTF8: "1"
         shell: bash
         run: |
           set -euo pipefail

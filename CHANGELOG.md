@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-18
+
+### Added
+
+- Added a `pause_menu` setting in `NativeFirstPerson.ini` (defaults to `true`) so you can hide the **Native First Person** entry from the Pause Menu at any time without restarting the game.
+
+### Fixed
+
+- Expanded controller and keyboard support on the Pause Menu settings page across all ports (including PlayStation/DualSense, Xbox, generic controllers, and arrow/WASD keys).
+- Update alert popups now stack neatly instead of overlapping if multiple mods show an update notice at the same time.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
