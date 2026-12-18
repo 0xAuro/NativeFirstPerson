@@ -161,8 +161,7 @@ jobs:
             echo
             echo "### Install"
             echo
-            echo "1. Download \`NativeFirstPerson-v${VER}.zip\` from the assets below, extract \`NativeFirstPerson.asi\` and \`NativeFirstPerson.ini\` into the host **\`plugins/\`** folder (alongside other VISE modules)."
-            echo "2. Edit \`NativeFirstPerson.ini\` if you want non-default horizontal FOV values."
+            echo "1. Download \`NativeFirstPerson-v${VER}.zip\` from the assets below and extract \`NativeFirstPerson.asi\` and \`NativeFirstPerson.ini\` into the host **\`plugins/\`** folder (alongside other VISE modules)."
             echo
             if [[ -n "${CHANGELOG_SECTION}" ]]; then
               echo "## Changelog"
