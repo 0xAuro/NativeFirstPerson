@@ -1,6 +1,6 @@
 //! First-person FOV at the title's final camera handoff (from `apps/larp/first_person_fov.rs`).
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::fov_sync;
 use crate::hooks::{ptr_ok, rel32_call_target, CLASS_IN_VEHICLE, CLASS_ON_FOOT, HOOKS};
@@ -22,6 +22,20 @@ const CAMERAS: usize = 0x098c_15b4;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static LAST_APPLY_LOG: AtomicU64 = AtomicU64::new(0);
 static LAST_SKIP_LOG: AtomicUsize = AtomicUsize::new(0);
+/// Cached player vehicle state from VISE script natives: `0` = unknown, `1` = on foot, `2` = in vehicle.
+static NATIVE_IN_VEHICLE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_player_in_vehicle(in_vehicle: bool) {
+    NATIVE_IN_VEHICLE.store(if in_vehicle { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+fn resolve_in_vehicle(native_state: u8, fallback: bool) -> bool {
+    match native_state {
+        1 => false,
+        2 => true,
+        _ => fallback,
+    }
+}
 
 fn apply_label(in_vehicle: bool) -> &'static str {
     if in_vehicle {
@@ -93,7 +107,7 @@ impl Selection {
     }
 }
 
-unsafe fn gameplay_lens(base: usize) -> Option<(f32, bool)> {
+unsafe fn gameplay_lens(base: usize) -> Option<(f32, bool, u32)> {
     let selected = unsafe {
         Selection {
             gameplay: ((base + HOOKS.gameplay_director) as *const usize).read(),
@@ -109,10 +123,14 @@ unsafe fn gameplay_lens(base: usize) -> Option<(f32, bool)> {
     }
     let view_state =
         unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(base + VIEW_STATE) };
-    unsafe { selected.lens(base, view_state()) }.map(|native| (native, selected.in_vehicle()))
+    let in_vehicle = resolve_in_vehicle(
+        NATIVE_IN_VEHICLE.load(Ordering::Relaxed),
+        selected.in_vehicle(),
+    );
+    unsafe { selected.lens(base, view_state()) }.map(|native| (native, in_vehicle, selected.class))
 }
 
-fn apply(lens: &mut f32, native: f32, horizontal: f32, in_vehicle: bool) {
+fn apply(lens: &mut f32, native: f32, horizontal: f32, in_vehicle: bool, class: u32) {
     let Some(value) = adjusted(native, horizontal) else {
         return;
     };
@@ -133,7 +151,7 @@ fn apply(lens: &mut f32, native: f32, horizontal: f32, in_vehicle: bool) {
     let key = (if in_vehicle { 1u64 << 32 } else { 0 }) | u64::from(horizontal.to_bits());
     if LAST_APPLY_LOG.swap(key, Ordering::Relaxed) != key {
         log::line(&format!(
-            "NativeFirstPerson: fov apply {}={}",
+            "NativeFirstPerson: fov apply {}={} (class={class:#x})",
             apply_label(in_vehicle),
             horizontal as u8
         ));
@@ -150,12 +168,12 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
     {
         return;
     }
-    let Some((native, in_vehicle)) = (unsafe { gameplay_lens(base) }) else {
+    let Some((native, in_vehicle, class)) = (unsafe { gameplay_lens(base) }) else {
         return;
     };
     let horizontal = fov_sync::horizontal_fov(in_vehicle);
     let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
-    apply(lens, native, horizontal, in_vehicle);
+    apply(lens, native, horizontal, in_vehicle, class);
 }
 
 /// Validates FOV hook byte expectations and resolves the publish call target.
@@ -214,7 +232,7 @@ pub fn publish_call_rva() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{adjusted, apply};
+    use super::{adjusted, apply, resolve_in_vehicle};
 
     #[test]
     fn adjusted_rejects_out_of_range_inputs() {
@@ -237,12 +255,20 @@ mod tests {
     #[test]
     fn apply_only_rewrites_when_lens_matches_director_native() {
         let mut lens = 54.0f32;
-        apply(&mut lens, 54.0, 90.0, false);
+        apply(&mut lens, 54.0, 90.0, false, 0xa2e9_2989);
         assert!((lens - adjusted(54.0, 90.0).unwrap()).abs() < 1e-5);
 
         // If stack lens differs from director native (e.g. blend/override), leave untouched.
         let mut blended = 40.0f32;
-        apply(&mut blended, 54.0, 90.0, true);
+        apply(&mut blended, 54.0, 90.0, true, 0x1f13_c983);
         assert_eq!(blended, 40.0);
+    }
+
+    #[test]
+    fn resolve_in_vehicle_prefers_native_state() {
+        assert!(!resolve_in_vehicle(1, true));
+        assert!(resolve_in_vehicle(2, false));
+        assert!(!resolve_in_vehicle(0, false));
+        assert!(resolve_in_vehicle(0, true));
     }
 }

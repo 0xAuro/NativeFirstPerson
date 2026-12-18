@@ -36,6 +36,49 @@ pub fn check_updates_enabled() -> bool {
     CHECK_UPDATES.load(Ordering::Relaxed)
 }
 
+/// Raw stored on-foot FOV (`0` = default 90°, otherwise `70..=120`).
+pub fn on_foot_slot() -> u8 {
+    ON_FOOT.load(Ordering::Relaxed)
+}
+
+/// Raw stored in-vehicle FOV (`0` = default 90°, otherwise `70..=120`).
+pub fn in_vehicle_slot() -> u8 {
+    IN_VEHICLE.load(Ordering::Relaxed)
+}
+
+fn sanitize_slot(slot: u8) -> u8 {
+    if slot == 0 {
+        0
+    } else {
+        slot.clamp(FOV_MIN, FOV_MAX)
+    }
+}
+
+/// Updates both FOV slots in memory and persists them to `NativeFirstPerson.ini`.
+pub fn set_fov_slots(foot: u8, vehicle: u8) {
+    let f = sanitize_slot(foot);
+    let v = sanitize_slot(vehicle);
+    ON_FOOT.store(f, Ordering::Relaxed);
+    IN_VEHICLE.store(v, Ordering::Relaxed);
+    let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(watch) = guard.as_mut() {
+        write_ini(&watch.path, f, v);
+        watch.mtime = file_mtime(&watch.path);
+    }
+}
+
+/// Updates `check_updates` in memory and persists it to `NativeFirstPerson.ini`.
+pub fn set_check_updates(enabled: bool) {
+    CHECK_UPDATES.store(enabled, Ordering::Relaxed);
+    let f = ON_FOOT.load(Ordering::Relaxed);
+    let v = IN_VEHICLE.load(Ordering::Relaxed);
+    let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(watch) = guard.as_mut() {
+        write_ini(&watch.path, f, v);
+        watch.mtime = file_mtime(&watch.path);
+    }
+}
+
 pub fn native_ini_path_for_dir(module_dir: &Path) -> PathBuf {
     module_dir.join("NativeFirstPerson.ini")
 }

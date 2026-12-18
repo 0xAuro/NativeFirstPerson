@@ -1,0 +1,715 @@
+//! Native Pause Menu settings page state and gamepad/keyboard navigation.
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use crate::fov_sync::{self, DEFAULT_IN_VEHICLE, DEFAULT_ON_FOOT, FOV_MAX, FOV_MIN};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuRow {
+    OnFootFov = 0,
+    InVehicleFov = 1,
+    UpdateAlerts = 2,
+    ResetDefaults = 3,
+}
+
+impl MenuRow {
+    pub const COUNT: usize = 4;
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx % Self::COUNT {
+            0 => Self::OnFootFov,
+            1 => Self::InVehicleFov,
+            2 => Self::UpdateAlerts,
+            _ => Self::ResetDefaults,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    Up,
+    Down,
+    Left(u8),
+    Right(u8),
+    Accept,
+    Back,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PausePageState {
+    pub open: bool,
+    pub selected: usize,
+    pub foot_slot: u8,
+    pub vehicle_slot: u8,
+    pub check_updates: bool,
+    pub dirty_fov: bool,
+    pub dirty_updates: bool,
+    pub close_requested: bool,
+}
+
+impl PausePageState {
+    pub const fn new() -> Self {
+        Self {
+            open: false,
+            selected: 0,
+            foot_slot: 0,
+            vehicle_slot: 0,
+            check_updates: true,
+            dirty_fov: false,
+            dirty_updates: false,
+            close_requested: false,
+        }
+    }
+
+    pub fn open_with(&mut self, foot_slot: u8, vehicle_slot: u8, check_updates: bool) {
+        self.open = true;
+        self.selected = 0;
+        self.foot_slot = foot_slot;
+        self.vehicle_slot = vehicle_slot;
+        self.check_updates = check_updates;
+        self.dirty_fov = false;
+        self.dirty_updates = false;
+        self.close_requested = false;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.close_requested = false;
+    }
+
+    pub fn selected_row(&self) -> MenuRow {
+        MenuRow::from_index(self.selected)
+    }
+
+    pub fn apply(&mut self, action: MenuAction) {
+        if !self.open {
+            return;
+        }
+        match action {
+            MenuAction::Up => {
+                self.selected = (self.selected + MenuRow::COUNT - 1) % MenuRow::COUNT;
+            }
+            MenuAction::Down => {
+                self.selected = (self.selected + 1) % MenuRow::COUNT;
+            }
+            MenuAction::Left(step) => match self.selected_row() {
+                MenuRow::OnFootFov => {
+                    let next = step_slot_down(self.foot_slot, step);
+                    if next != self.foot_slot {
+                        self.foot_slot = next;
+                        self.dirty_fov = true;
+                    }
+                }
+                MenuRow::InVehicleFov => {
+                    let next = step_slot_down(self.vehicle_slot, step);
+                    if next != self.vehicle_slot {
+                        self.vehicle_slot = next;
+                        self.dirty_fov = true;
+                    }
+                }
+                MenuRow::UpdateAlerts => {
+                    self.check_updates = !self.check_updates;
+                    self.dirty_updates = true;
+                }
+                MenuRow::ResetDefaults => {}
+            },
+            MenuAction::Right(step) => match self.selected_row() {
+                MenuRow::OnFootFov => {
+                    let next = step_slot_up(self.foot_slot, step);
+                    if next != self.foot_slot {
+                        self.foot_slot = next;
+                        self.dirty_fov = true;
+                    }
+                }
+                MenuRow::InVehicleFov => {
+                    let next = step_slot_up(self.vehicle_slot, step);
+                    if next != self.vehicle_slot {
+                        self.vehicle_slot = next;
+                        self.dirty_fov = true;
+                    }
+                }
+                MenuRow::UpdateAlerts => {
+                    self.check_updates = !self.check_updates;
+                    self.dirty_updates = true;
+                }
+                MenuRow::ResetDefaults => {}
+            },
+            MenuAction::Accept => match self.selected_row() {
+                MenuRow::UpdateAlerts => {
+                    self.check_updates = !self.check_updates;
+                    self.dirty_updates = true;
+                }
+                MenuRow::ResetDefaults => {
+                    if self.foot_slot != 0 || self.vehicle_slot != 0 {
+                        self.foot_slot = 0;
+                        self.vehicle_slot = 0;
+                        self.dirty_fov = true;
+                    }
+                }
+                MenuRow::OnFootFov | MenuRow::InVehicleFov => {}
+            },
+            MenuAction::Back => {
+                self.close_requested = true;
+            }
+        }
+    }
+
+    pub fn flush_to_config(&mut self) {
+        if self.dirty_fov {
+            fov_sync::set_fov_slots(self.foot_slot, self.vehicle_slot);
+            self.dirty_fov = false;
+        }
+        if self.dirty_updates {
+            fov_sync::set_check_updates(self.check_updates);
+            self.dirty_updates = false;
+        }
+    }
+}
+
+/// Steps a slider slot down: `70 -> 0 (Default)`, `71..=120 -> max(70, slot - step)`, `0 -> 0`.
+pub fn step_slot_down(slot: u8, step: u8) -> u8 {
+    let step = step.max(1);
+    if slot == 0 {
+        return 0;
+    }
+    if slot <= FOV_MIN {
+        return 0;
+    }
+    let next = slot.saturating_sub(step);
+    if next < FOV_MIN {
+        FOV_MIN
+    } else {
+        next
+    }
+}
+
+/// Steps a slider slot up: `0 (Default) -> 70`, `70..=120 -> min(120, slot + step)`.
+pub fn step_slot_up(slot: u8, step: u8) -> u8 {
+    let step = step.max(1);
+    if slot == 0 {
+        return FOV_MIN;
+    }
+    slot.saturating_add(step).min(FOV_MAX)
+}
+
+/// Normalized slider fill `0.0..=1.0` (`0.0` at Default, `0.0..=1.0` across `70..=120`).
+pub fn slot_fraction(slot: u8) -> f32 {
+    if slot == 0 {
+        return 0.0;
+    }
+    let clamped = slot.clamp(FOV_MIN, FOV_MAX);
+    f32::from(clamped - FOV_MIN + 1) / f32::from(FOV_MAX - FOV_MIN + 1)
+}
+
+/// Inverse of [`slot_fraction`]: maps `0.0..=1.0` back to `0 (Default)` or `70..=120`.
+pub fn slot_from_fraction(frac: f32) -> u8 {
+    let f = frac.clamp(0.0, 1.0);
+    let steps = u32::from(FOV_MAX - FOV_MIN + 1); // 51 steps: 0=Default, 1=70 .. 51=120
+    let idx = (f * steps as f32).round() as u32;
+    if idx == 0 {
+        0
+    } else {
+        (u32::from(FOV_MIN) + idx - 1).min(u32::from(FOV_MAX)) as u8
+    }
+}
+
+pub fn slot_label(slot: u8, default_deg: u8) -> String {
+    if slot == 0 {
+        format!("Default ({default_deg})")
+    } else {
+        format!("{slot}")
+    }
+}
+
+pub fn foot_label(slot: u8) -> String {
+    slot_label(slot, DEFAULT_ON_FOOT)
+}
+
+pub fn vehicle_label(slot: u8) -> String {
+    slot_label(slot, DEFAULT_IN_VEHICLE)
+}
+
+/// Maps Win32 virtual key codes from VISE `register_key` to pause-page actions.
+pub fn action_from_vk(vk_code: u32, modifiers: u32) -> Option<MenuAction> {
+    const MOD_SHIFT: u32 = 1 << 0;
+    let step = if modifiers & MOD_SHIFT != 0 { 5 } else { 1 };
+    match vk_code {
+        0x26 | 0x57 => Some(MenuAction::Up),          // Up / W
+        0x28 | 0x53 => Some(MenuAction::Down),        // Down / S
+        0x25 | 0x41 => Some(MenuAction::Left(step)),  // Left / A
+        0x27 | 0x44 => Some(MenuAction::Right(step)), // Right / D
+        0x0D | 0x20 => Some(MenuAction::Accept),      // Enter / Space
+        0x1B | 0x08 => Some(MenuAction::Back),        // Escape / Backspace
+        _ => None,
+    }
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct XInputGamepad {
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    thumb_lx: i16,
+    thumb_ly: i16,
+    thumb_rx: i16,
+    thumb_ry: i16,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct XInputState {
+    packet_number: u32,
+    gamepad: XInputGamepad,
+}
+
+type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
+    static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        const CANDIDATES: &[&str] = &["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"];
+        for dll in CANDIDATES {
+            let wide: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
+            let h = unsafe { GetModuleHandleW(wide.as_ptr()) };
+            if h.is_null() {
+                continue;
+            }
+            let proc = unsafe { GetProcAddress(h, c"XInputGetState".as_ptr().cast()) };
+            if let Some(f) = proc {
+                return Some(unsafe {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, XInputGetStateFn>(f)
+                });
+            }
+        }
+        None
+    })
+}
+
+const PAD_UP: u16 = 0x0001;
+const PAD_DOWN: u16 = 0x0002;
+const PAD_LEFT: u16 = 0x0004;
+const PAD_RIGHT: u16 = 0x0008;
+const PAD_LB: u16 = 0x0100;
+const PAD_RB: u16 = 0x0200;
+const PAD_A: u16 = 0x1000;
+const PAD_B: u16 = 0x2000;
+const STICK_DEADZONE: i16 = 16000;
+
+#[derive(Clone, Copy)]
+struct Sdl3PadApi {
+    get_gamepads: unsafe extern "C" fn(*mut i32) -> *mut u32,
+    get_gamepad_from_id: unsafe extern "C" fn(u32) -> *mut c_void,
+    open_gamepad: unsafe extern "C" fn(u32) -> *mut c_void,
+    close_gamepad: unsafe extern "C" fn(*mut c_void),
+    get_button: unsafe extern "C" fn(*mut c_void, i32) -> bool,
+    get_axis: unsafe extern "C" fn(*mut c_void, i32) -> i16,
+    sdl_free: unsafe extern "C" fn(*mut c_void),
+}
+
+fn resolve_sdl3_pad_api() -> Option<Sdl3PadApi> {
+    static API: OnceLock<Option<Sdl3PadApi>> = OnceLock::new();
+    *API.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let wide: Vec<u16> = "SDL3.dll"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let h = unsafe { GetModuleHandleW(wide.as_ptr()) };
+        if h.is_null() {
+            return None;
+        }
+        unsafe {
+            let p_get_gamepads = GetProcAddress(h, c"SDL_GetGamepads".as_ptr().cast())?;
+            let p_from_id = GetProcAddress(h, c"SDL_GetGamepadFromID".as_ptr().cast())?;
+            let p_open = GetProcAddress(h, c"SDL_OpenGamepad".as_ptr().cast())?;
+            let p_close = GetProcAddress(h, c"SDL_CloseGamepad".as_ptr().cast())?;
+            let p_btn = GetProcAddress(h, c"SDL_GetGamepadButton".as_ptr().cast())?;
+            let p_axis = GetProcAddress(h, c"SDL_GetGamepadAxis".as_ptr().cast())?;
+            let p_free = GetProcAddress(h, c"SDL_free".as_ptr().cast())?;
+            Some(Sdl3PadApi {
+                get_gamepads: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "C" fn(*mut i32) -> *mut u32,
+                >(p_get_gamepads),
+                get_gamepad_from_id: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "C" fn(u32) -> *mut c_void,
+                >(p_from_id),
+                open_gamepad: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "C" fn(u32) -> *mut c_void,
+                >(p_open),
+                close_gamepad: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "C" fn(*mut c_void),
+                >(p_close),
+                get_button: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "C" fn(*mut c_void, i32) -> bool,
+                >(p_btn),
+                get_axis: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "C" fn(*mut c_void, i32) -> i16,
+                >(p_axis),
+                sdl_free: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "C" fn(*mut c_void),
+                >(p_free),
+            })
+        }
+    })
+}
+
+fn poll_sdl3_mask() -> u16 {
+    let Some(api) = resolve_sdl3_pad_api() else {
+        return 0;
+    };
+    let mut count = 0i32;
+    let ids = unsafe { (api.get_gamepads)(&mut count) };
+    if ids.is_null() || count <= 0 {
+        if !ids.is_null() {
+            unsafe { (api.sdl_free)(ids.cast::<c_void>()) };
+        }
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ids, count as usize) };
+    let mut mask = 0u16;
+    for &id in slice {
+        let existing = unsafe { (api.get_gamepad_from_id)(id) };
+        let (pad, owned) = if !existing.is_null() {
+            (existing, false)
+        } else {
+            let opened = unsafe { (api.open_gamepad)(id) };
+            if opened.is_null() {
+                continue;
+            }
+            (opened, true)
+        };
+        unsafe {
+            // SDL3 SDL_GamepadButton values:
+            // 0=SOUTH(A), 1=EAST(B), 9=LEFT_SHOULDER(LB), 10=RIGHT_SHOULDER(RB),
+            // 11=DPAD_UP, 12=DPAD_DOWN, 13=DPAD_LEFT, 14=DPAD_RIGHT.
+            if (api.get_button)(pad, 0) {
+                mask |= PAD_A;
+            }
+            if (api.get_button)(pad, 1) {
+                mask |= PAD_B;
+            }
+            if (api.get_button)(pad, 9) {
+                mask |= PAD_LB;
+            }
+            if (api.get_button)(pad, 10) {
+                mask |= PAD_RB;
+            }
+            if (api.get_button)(pad, 11) {
+                mask |= PAD_UP;
+            }
+            if (api.get_button)(pad, 12) {
+                mask |= PAD_DOWN;
+            }
+            if (api.get_button)(pad, 13) {
+                mask |= PAD_LEFT;
+            }
+            if (api.get_button)(pad, 14) {
+                mask |= PAD_RIGHT;
+            }
+            // SDL3 axes: 0=LEFTX, 1=LEFTY (negative is UP, positive is DOWN).
+            let lx = (api.get_axis)(pad, 0);
+            let ly = (api.get_axis)(pad, 1);
+            if ly < -STICK_DEADZONE {
+                mask |= PAD_UP;
+            } else if ly > STICK_DEADZONE {
+                mask |= PAD_DOWN;
+            }
+            if lx < -STICK_DEADZONE {
+                mask |= PAD_LEFT;
+            } else if lx > STICK_DEADZONE {
+                mask |= PAD_RIGHT;
+            }
+            if owned {
+                (api.close_gamepad)(pad);
+            }
+        }
+    }
+    unsafe { (api.sdl_free)(ids.cast::<c_void>()) };
+    mask
+}
+
+fn poll_xinput_mask() -> u16 {
+    let Some(get_state) = resolve_xinput_get_state() else {
+        return 0;
+    };
+    let mut mask = 0u16;
+    for user in 0..4u32 {
+        let mut st = XInputState::default();
+        if unsafe { get_state(user, &mut st) } != 0 {
+            continue;
+        }
+        let g = st.gamepad;
+        mask |= g.buttons
+            & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_LB | PAD_RB | PAD_A | PAD_B);
+        if g.thumb_ly > STICK_DEADZONE {
+            mask |= PAD_UP;
+        } else if g.thumb_ly < -STICK_DEADZONE {
+            mask |= PAD_DOWN;
+        }
+        if g.thumb_lx < -STICK_DEADZONE {
+            mask |= PAD_LEFT;
+        } else if g.thumb_lx > STICK_DEADZONE {
+            mask |= PAD_RIGHT;
+        }
+    }
+    mask
+}
+
+/// Edge-triggered + auto-repeat SDL3/XInput poller used while the pause settings page is open.
+pub struct GamepadPoller {
+    prev_mask: u16,
+    repeat_dir: u16,
+    next_repeat: Option<Instant>,
+}
+
+impl GamepadPoller {
+    pub const fn new() -> Self {
+        Self {
+            prev_mask: 0,
+            repeat_dir: 0,
+            next_repeat: None,
+        }
+    }
+
+    pub fn reset_on_open(&mut self) {
+        // Mask A/B on the opening frame so the A press that selected the entry doesn't re-trigger.
+        self.prev_mask = PAD_A | PAD_B;
+        self.repeat_dir = 0;
+        self.next_repeat = None;
+    }
+
+    pub fn poll(&mut self) -> Option<MenuAction> {
+        let mask = poll_sdl3_mask() | poll_xinput_mask();
+
+        let pressed = mask & !self.prev_mask;
+        self.prev_mask = mask;
+
+        if pressed & PAD_B != 0 {
+            self.repeat_dir = 0;
+            self.next_repeat = None;
+            return Some(MenuAction::Back);
+        }
+        if pressed & PAD_A != 0 {
+            return Some(MenuAction::Accept);
+        }
+        if pressed & PAD_LB != 0 {
+            return Some(MenuAction::Left(5));
+        }
+        if pressed & PAD_RB != 0 {
+            return Some(MenuAction::Right(5));
+        }
+
+        let now = Instant::now();
+        let dir_bits = mask & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT);
+        let dir_pressed = pressed & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT);
+        if dir_pressed != 0 {
+            self.repeat_dir = dir_pressed;
+            self.next_repeat = Some(now + std::time::Duration::from_millis(320));
+            return action_from_dir(dir_pressed);
+        }
+        if self.repeat_dir != 0 && (dir_bits & self.repeat_dir) != 0 {
+            if self.next_repeat.is_some_and(|t| now >= t) {
+                self.next_repeat = Some(now + std::time::Duration::from_millis(65));
+                return action_from_dir(self.repeat_dir);
+            }
+        } else {
+            self.repeat_dir = 0;
+            self.next_repeat = None;
+        }
+        None
+    }
+}
+
+fn action_from_dir(dir: u16) -> Option<MenuAction> {
+    if dir & PAD_UP != 0 {
+        Some(MenuAction::Up)
+    } else if dir & PAD_DOWN != 0 {
+        Some(MenuAction::Down)
+    } else if dir & PAD_LEFT != 0 {
+        Some(MenuAction::Left(1))
+    } else if dir & PAD_RIGHT != 0 {
+        Some(MenuAction::Right(1))
+    } else {
+        None
+    }
+}
+
+/// Queries foreground game client mouse position in overlay viewport coordinates and LMB state.
+pub fn query_mouse(viewport_w: f32, viewport_h: f32) -> Option<(f32, f32, bool)> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    let mut pid = 0u32;
+    let mut pt = POINT { x: 0, y: 0 };
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null()
+            || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+            || pid != GetCurrentProcessId()
+            || GetClientRect(hwnd, &mut rect) == 0
+            || rect.right <= 0
+            || rect.bottom <= 0
+            || GetCursorPos(&mut pt) == 0
+            || ScreenToClient(hwnd, &mut pt) == 0
+        {
+            return None;
+        }
+        let down = (GetAsyncKeyState(i32::from(VK_LBUTTON)) as u16 & 0x8000) != 0;
+        let x = (pt.x as f32 / rect.right as f32) * viewport_w;
+        let y = (pt.y as f32 / rect.bottom as f32) * viewport_h;
+        Some((x, y, down))
+    }
+}
+
+pub struct MouseTracker {
+    prev_down: bool,
+    dragging_row: Option<usize>,
+    last_pos: Option<(f32, f32)>,
+}
+
+impl MouseTracker {
+    pub const fn new() -> Self {
+        Self {
+            prev_down: false,
+            dragging_row: None,
+            last_pos: None,
+        }
+    }
+
+    pub fn reset_on_open(&mut self) {
+        self.prev_down = true; // Ignore LMB if held while opening.
+        self.dragging_row = None;
+        self.last_pos = None;
+    }
+
+    /// Returns `(just_pressed, down, moved)` so stationary cursor never fights D-Pad/keyboard focus.
+    pub fn update(&mut self, x: f32, y: f32, down: bool) -> (bool, bool, bool) {
+        let just_pressed = down && !self.prev_down;
+        if !down {
+            self.dragging_row = None;
+        }
+        self.prev_down = down;
+        let moved = match self.last_pos {
+            Some((lx, ly)) => (x - lx).abs() > 1.5 || (y - ly).abs() > 1.5,
+            None => false,
+        };
+        if moved || self.last_pos.is_none() {
+            self.last_pos = Some((x, y));
+        }
+        (just_pressed, down, moved)
+    }
+
+    pub fn dragging_row(&self) -> Option<usize> {
+        self.dragging_row
+    }
+
+    pub fn set_dragging_row(&mut self, row: Option<usize>) {
+        self.dragging_row = row;
+    }
+}
+
+/// Ensures `c_void` import stays in use if needed for future FFI extensions.
+const _: usize = std::mem::size_of::<*mut c_void>();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_steps_and_fraction_roundtrip() {
+        assert_eq!(slot_from_fraction(0.0), 0);
+        assert_eq!(slot_from_fraction(1.0), 120);
+        assert_eq!(slot_from_fraction(slot_fraction(70)), 70);
+        assert_eq!(slot_from_fraction(slot_fraction(90)), 90);
+        assert_eq!(slot_from_fraction(slot_fraction(120)), 120);
+
+        assert_eq!(step_slot_up(0, 1), 70);
+        assert_eq!(step_slot_up(70, 5), 75);
+        assert_eq!(step_slot_up(118, 5), 120);
+        assert_eq!(step_slot_up(120, 1), 120);
+
+        assert_eq!(step_slot_down(120, 5), 115);
+        assert_eq!(step_slot_down(72, 5), 70);
+        assert_eq!(step_slot_down(70, 1), 0);
+        assert_eq!(step_slot_down(0, 1), 0);
+    }
+
+    #[test]
+    fn pause_page_navigation_adjust_and_reset() {
+        let mut st = PausePageState::new();
+        st.open_with(90, 100, true);
+        assert_eq!(st.selected_row(), MenuRow::OnFootFov);
+
+        st.apply(MenuAction::Right(5));
+        assert_eq!(st.foot_slot, 95);
+        assert!(st.dirty_fov);
+
+        st.apply(MenuAction::Down);
+        assert_eq!(st.selected_row(), MenuRow::InVehicleFov);
+        st.apply(MenuAction::Left(10));
+        assert_eq!(st.vehicle_slot, 90);
+
+        st.apply(MenuAction::Down);
+        assert_eq!(st.selected_row(), MenuRow::UpdateAlerts);
+        st.apply(MenuAction::Accept);
+        assert!(!st.check_updates);
+        assert!(st.dirty_updates);
+
+        st.apply(MenuAction::Down);
+        assert_eq!(st.selected_row(), MenuRow::ResetDefaults);
+        st.apply(MenuAction::Accept);
+        assert_eq!(st.foot_slot, 0);
+        assert_eq!(st.vehicle_slot, 0);
+
+        st.apply(MenuAction::Back);
+        assert!(st.close_requested);
+    }
+
+    #[test]
+    fn vk_mapping_handles_shift_step_and_navigation() {
+        assert_eq!(action_from_vk(0x26, 0), Some(MenuAction::Up));
+        assert_eq!(action_from_vk(0x28, 0), Some(MenuAction::Down));
+        assert_eq!(action_from_vk(0x25, 0), Some(MenuAction::Left(1)));
+        assert_eq!(action_from_vk(0x27, 1), Some(MenuAction::Right(5)));
+        assert_eq!(action_from_vk(0x0D, 0), Some(MenuAction::Accept));
+        assert_eq!(action_from_vk(0x1B, 0), Some(MenuAction::Back));
+        assert_eq!(action_from_vk(0x70, 0), None);
+    }
+
+    #[test]
+    fn stationary_mouse_does_not_steal_focus() {
+        let mut mt = MouseTracker::new();
+        mt.reset_on_open();
+        // First sample establishes baseline without claiming movement.
+        let (_, _, moved0) = mt.update(100.0, 200.0, false);
+        assert!(!moved0);
+        // Stationary cursor reports moved=false so D-Pad/keyboard keeps priority.
+        let (_, _, moved1) = mt.update(100.5, 200.5, false);
+        assert!(!moved1);
+        // Deliberate movement reports moved=true.
+        let (_, _, moved2) = mt.update(120.0, 200.0, false);
+        assert!(moved2);
+    }
+}

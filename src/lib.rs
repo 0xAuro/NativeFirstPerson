@@ -9,6 +9,7 @@ mod fov;
 mod fov_sync;
 mod hooks;
 mod log;
+mod pause_menu;
 mod thread_pause;
 mod update_check;
 mod vise;

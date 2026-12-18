@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
+### Added
+
+- Native Pause Menu entry (**Native First Person**, VISE ABI 1.5 `register_pause_entry`) opening an in-game settings page with live **On-Foot FOV (`70–120`)** and **In-Vehicle FOV (`70–120`)** sliders, **Startup Update Alerts** toggle, and **Reset FOV to Default**, with full gamepad (SDL3 + XInput: D-Pad/stick, LB/RB ±5°, A/B), mouse (hover, click & slider drag), and keyboard support on all ports.
+
+### Fixed
+
+- On-foot vs. in-vehicle FOV separation now checks `PED::IS_PED_IN_ANY_VEHICLE` via VISE natives (with corrected fallback camera class hashes) so `fov_on_foot` and `fov_in_vehicle` remain strictly independent.
+
 ## [0.1.2] - 2026-12-17
 
 ### Added
