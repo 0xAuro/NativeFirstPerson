@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-18
+
+### Changed
+
+- Redesigned the in-game **Native First Person** Pause Menu settings page to be a full-screen layout with a smooth purple gradient backdrop, sharper text, clean sliders, and a side panel that explains each highlighted option.
+- Button hints at the bottom of the settings page now automatically switch between controller and keyboard/mouse as you play.
+- Startup update alert popups now use sharper, easier-to-read text.
+
+### Fixed
+
+- Pressing Back (`B` or `Esc`) to leave the **Native First Person** settings page now reliably returns you to the Pause Menu instead of closing the whole Pause Menu.
+- If you unpause while the settings page is fading out, it now closes cleanly right away.
+
 ## [0.2.1] - 2026-12-18
 
 ### Added
