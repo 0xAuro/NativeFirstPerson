@@ -29,11 +29,16 @@ static ON_FOOT: AtomicU8 = AtomicU8::new(0);
 static IN_VEHICLE: AtomicU8 = AtomicU8::new(0);
 static SETTINGS_FOV: AtomicU8 = AtomicU8::new(0);
 static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
+static PAUSE_MENU: AtomicBool = AtomicBool::new(true);
 static POLL_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn check_updates_enabled() -> bool {
     CHECK_UPDATES.load(Ordering::Relaxed)
+}
+
+pub fn pause_menu_enabled() -> bool {
+    PAUSE_MENU.load(Ordering::Relaxed)
 }
 
 /// Raw stored on-foot FOV (`0` = default 90°, otherwise `70..=120`).
@@ -165,8 +170,13 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8) {
     } else {
         "false"
     };
+    let pause_menu = if PAUSE_MENU.load(Ordering::Relaxed) {
+        "true"
+    } else {
+        "false"
+    };
     let body = format!(
-        "{}fov_on_foot = {f}\nfov_in_vehicle = {v}\ncheck_updates = {check}\n",
+        "{}fov_on_foot = {f}\nfov_in_vehicle = {v}\ncheck_updates = {check}\npause_menu = {pause_menu}\n",
         ini_header()
     );
     let _ = std::fs::write(path, body);
@@ -200,6 +210,11 @@ fn load_native_ini(path: &Path) {
             "check_updates" => {
                 if let Some(enabled) = parse_bool(value) {
                     CHECK_UPDATES.store(enabled, Ordering::Relaxed);
+                }
+            }
+            "pause_menu" => {
+                if let Some(enabled) = parse_bool(value) {
+                    PAUSE_MENU.store(enabled, Ordering::Relaxed);
                 }
             }
             _ => {}

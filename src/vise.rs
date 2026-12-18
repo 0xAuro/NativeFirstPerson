@@ -5,10 +5,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *const c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> HANDLE;
+}
+
 use crate::fov_sync;
 use crate::hooks;
 use crate::log;
-use crate::pause_menu::{self, GamepadPoller, MenuAction, MenuRow, MouseTracker, PausePageState};
+use crate::pause_menu::{
+    self, GamepadPoller, KeyboardPoller, MenuAction, MenuRow, MouseTracker, PausePageState,
+};
 use crate::thread_pause;
 use crate::update_check;
 
@@ -205,8 +219,54 @@ fn is_gameplay_paused() -> bool {
 static PAUSE_ANIM: Mutex<PauseAnim> = Mutex::new(PauseAnim::Hidden);
 static PAUSE_PAGE: Mutex<PausePageState> = Mutex::new(PausePageState::new());
 static PAD_POLLER: Mutex<GamepadPoller> = Mutex::new(GamepadPoller::new());
+static KEY_POLLER: Mutex<KeyboardPoller> = Mutex::new(KeyboardPoller::new());
 static MOUSE_TRACKER: Mutex<MouseTracker> = Mutex::new(MouseTracker::new());
-static TOAST_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+struct ToastActiveState {
+    started: Instant,
+    slot: u32,
+    mutex: usize,
+}
+
+impl ToastActiveState {
+    fn acquire() -> Self {
+        let pid = unsafe { GetCurrentProcessId() };
+        for slot in 0..4u32 {
+            let name: Vec<u16> = format!("Local\\AuroViseToastSlot_{pid}_{slot}\0")
+                .encode_utf16()
+                .collect();
+            let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if h.is_null() {
+                continue;
+            }
+            if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                return Self {
+                    started: Instant::now(),
+                    slot,
+                    mutex: h as usize,
+                };
+            }
+            unsafe { CloseHandle(h) };
+        }
+        Self {
+            started: Instant::now(),
+            slot: 0,
+            mutex: 0,
+        }
+    }
+}
+
+impl Drop for ToastActiveState {
+    fn drop(&mut self) {
+        if self.mutex != 0 {
+            unsafe {
+                CloseHandle(self.mutex as HANDLE);
+            }
+        }
+    }
+}
+
+static TOAST_STATE: Mutex<Option<ToastActiveState>> = Mutex::new(None);
 static HINT_STATE: Mutex<UpdateHintState> = Mutex::new(UpdateHintState {
     elapsed_s: 0.0,
     next_try_s: UPDATE_HINT_INITIAL_DELAY_S,
@@ -380,6 +440,10 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset_on_open();
+    KEY_POLLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset_on_open();
     MOUSE_TRACKER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -430,6 +494,7 @@ unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifie
 
 fn close_pause_page_now() {
     PAUSE_PAGE_OPEN.store(false, Ordering::Release);
+    *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
     *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
     let close_fns = {
@@ -456,7 +521,8 @@ fn close_pause_page_now() {
     }
 }
 
-fn ensure_pause_entry_registered() {
+fn sync_pause_entry_registration() {
+    let want_entry = fov_sync::pause_menu_enabled();
     let Some(lock) = SESSION.get() else {
         return;
     };
@@ -464,6 +530,15 @@ fn ensure_pause_entry_registered() {
     let Some(session) = guard.as_mut() else {
         return;
     };
+    if !want_entry {
+        if let Some(entry) = session.pause_entry.take() {
+            let host = session.host as *const ViseHostHeader;
+            if let Some(unreg) = host_ptr::<ViseUnregisterPauseEntryFn>(host, 192) {
+                let _ = unsafe { unreg((*host).ctx, entry) };
+            }
+        }
+        return;
+    }
     if session.pause_entry.is_some() || session.hud.is_none() {
         return;
     }
@@ -521,8 +596,9 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
 
     let mut back_hovered = false;
     let (st, alpha, y_offset) = if PAUSE_PAGE_OPEN.load(Ordering::Acquire) {
-        // Poll gamepad (SDL3 + XInput) on the render thread because script ticks pause in Pause Menu.
+        // Poll gamepad + keyboard fallback on the render thread because script ticks pause in Pause Menu.
         let pad_action = PAD_POLLER.lock().unwrap_or_else(|e| e.into_inner()).poll();
+        let key_actions = KEY_POLLER.lock().unwrap_or_else(|e| e.into_inner()).poll();
         let rows_top = base_y + pad_y + header_h;
         let back_y = base_y + pad_y;
         let mouse = pause_menu::query_mouse(d.viewport_width, d.viewport_height);
@@ -531,6 +607,9 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
             let mut st = PAUSE_PAGE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(action) = pad_action {
                 st.apply(action);
+            }
+            for act in key_actions {
+                st.apply(act);
             }
 
             if let Some((mx, my, raw_down)) = mouse {
@@ -947,14 +1026,14 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
         return;
     };
 
-    let elapsed_s = {
-        let mut started = TOAST_STARTED.lock().unwrap_or_else(|e| e.into_inner());
-        let t0 = *started.get_or_insert_with(Instant::now);
-        t0.elapsed().as_secs_f32()
+    let (elapsed_s, slot) = {
+        let mut guard = TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.get_or_insert_with(ToastActiveState::acquire);
+        (st.started.elapsed().as_secs_f32(), st.slot)
     };
     if elapsed_s >= TOAST_TOTAL_S {
         update_check::clear_pending();
-        *TOAST_STARTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return;
     }
     let alpha = toast_alpha(elapsed_s);
@@ -992,9 +1071,10 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     let card_w = (accent_w + pad_x * 2.0 + text_w).min(d.viewport_width * 0.45);
     let card_h = pad_y * 2.0 + th + gap + l1h + gap * 0.7 + l2h;
 
-    // Left-aligned, slightly above vertical center so it stays clear of the bottom-left radar.
+    // Left-aligned, stacked cleanly by shared toast slot so multiple plugins never overlap.
     let x = 28.0 * s;
-    let y = (d.viewport_height * 0.42 - card_h * 0.5).max(24.0 * s);
+    let y = (d.viewport_height * 0.42 - card_h * 0.5 + (slot as f32) * (card_h + 12.0 * s))
+        .max(24.0 * s);
     let rounding = 8.0 * s;
 
     unsafe {
@@ -1236,7 +1316,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
         close_pause_page_now();
     }
     if crate::INSTALLED.load(Ordering::Acquire) {
-        ensure_pause_entry_registered();
+        sync_pause_entry_registration();
         update_vehicle_state();
         maybe_show_update_hint(dt);
         return;
@@ -1398,6 +1478,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
         return;
     }
     PAUSE_PAGE_OPEN.store(false, Ordering::Release);
+    *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
     *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
     if let Some(pause_handle) = session.pause_entry {

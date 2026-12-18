@@ -4,3 +4,5 @@ fov_on_foot = 90
 fov_in_vehicle = 90
 ; Check GitHub Releases once on startup and show an in-game VISE hint if a newer version is available.
 check_updates = true
+; Register the "Native First Person" settings page inside the in-game Pause Menu (true/false).
+pause_menu = true
