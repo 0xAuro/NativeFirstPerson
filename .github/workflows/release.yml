@@ -236,7 +236,7 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@v2
         with:
-          client-id: ${{ vars.NFP_APP_ID }}
+          app-id: ${{ vars.NFP_APP_ID }}
           private-key: ${{ secrets.NFP_APP_PRIVATE_KEY }}
 
       - name: Resolve GitHub App committer identity
