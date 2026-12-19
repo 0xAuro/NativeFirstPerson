@@ -40,6 +40,11 @@ const VISE_TEXT_ALIGN_CENTER: i32 = 1;
 const VISE_TEXT_ALIGN_RIGHT: i32 = 2;
 const VISE_FONT_REGULAR: i32 = 0;
 const VISE_FONT_BOLD: i32 = 1;
+const VISE_GRADIENT_HORIZONTAL: i32 = 0;
+const VISE_GRADIENT_VERTICAL: i32 = 1;
+const VISE_PAUSE_ICON_STOCK: u32 = 2;
+/// Stock Pause Menu Photo Studio / Camera icon index (ABI 1.9).
+const VISE_PAUSE_ICON_PHOTO_STUDIO: u32 = 4;
 
 /// `VISE::_SHOW_HINT` built-in native hash (`"VISEHNT1"`), fallback if DX12 HUD is unavailable.
 const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
@@ -95,6 +100,23 @@ struct ViseNativeCtx {
     returns: [u64; 4],
 }
 
+type ViseDrawRectGradientFn = unsafe extern "C" fn(
+    *mut c_void,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    i32,
+);
+
 #[repr(C)]
 struct ViseDrawApi {
     size: u32,
@@ -114,6 +136,41 @@ struct ViseDrawApi {
     >,
     measure_text_px:
         Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32)>,
+    // ABI 1.10: present when size >= offset_of!(ViseDrawApi, draw_rect_gradient) + 8.
+    draw_rect_gradient: Option<ViseDrawRectGradientFn>,
+}
+
+/// Draws a hardware linear gradient when the VISE host exposes ABI 1.10 `draw_rect_gradient`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_draw_gradient(
+    draw: &ViseDrawApi,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    a0: f32,
+    r1: f32,
+    g1: f32,
+    b1: f32,
+    a1: f32,
+    direction: i32,
+) -> bool {
+    let min_size =
+        std::mem::offset_of!(ViseDrawApi, draw_rect_gradient) + std::mem::size_of::<usize>();
+    if (draw.size as usize) >= min_size {
+        if let Some(f) = draw.draw_rect_gradient {
+            unsafe {
+                f(
+                    draw.ctx, x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, direction,
+                )
+            };
+            return true;
+        }
+    }
+    false
 }
 
 /// Draws pixel-snapped crisp text using `draw_text_px` when the VISE host provides it,
@@ -134,8 +191,9 @@ unsafe fn draw_crisp_text(
 ) {
     let sx = x.round();
     let sy = y.round();
-    let has_px = (draw.size as usize) >= std::mem::size_of::<ViseDrawApi>();
-    if has_px {
+    let min_size =
+        std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+    if (draw.size as usize) >= min_size {
         if let Some(f) = draw.draw_text_px {
             unsafe {
                 f(
@@ -181,6 +239,10 @@ struct VisePauseEntryDesc {
     on_select: VisePauseSelectFn,
     on_command: Option<VisePauseCommandFn>,
     user: *mut c_void,
+    // ABI 1.9 icon tail (ignored safely by ABI 1.5-1.8 hosts).
+    icon_kind: u32,
+    icon_index: u32,
+    icon_key: u64,
 }
 
 type ViseHudFn = unsafe extern "C" fn(*mut c_void, *const ViseDrawApi);
@@ -623,6 +685,9 @@ fn sync_pause_entry_registration() {
         on_select: on_pause_select,
         on_command: Some(on_pause_command),
         user: std::ptr::null_mut(),
+        icon_kind: VISE_PAUSE_ICON_STOCK,
+        icon_index: VISE_PAUSE_ICON_PHOTO_STUDIO,
+        icon_key: 0,
     };
     let mut pause_handle = ViseHandle {
         id: 0,
@@ -640,15 +705,33 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Draws a silky-smooth 128-band vertical Vice City purple-plum gradient backdrop
-/// with exact non-overlapping edges so there are zero seams or blocky artifacts.
+/// Draws a smooth vertical Vice City purple-plum gradient backdrop using VISE ABI 1.10
+/// `draw_rect_gradient` when available (1 GPU draw call), with a 128-slice fallback on older hosts.
 unsafe fn draw_vice_backdrop(d: &ViseDrawApi, alpha: f32) {
-    const BANDS: usize = 128;
     let vw = d.viewport_width;
     let vh = d.viewport_height;
     // Top (#4D2456) -> bottom (#231331), fully opaque when alpha == 1.0
     let (r0, g0, b0) = (0.302f32, 0.141f32, 0.337f32);
     let (r1, g1, b1) = (0.137f32, 0.075f32, 0.192f32);
+    if try_draw_gradient(
+        d,
+        0.0,
+        0.0,
+        vw,
+        vh,
+        r0,
+        g0,
+        b0,
+        alpha,
+        r1,
+        g1,
+        b1,
+        alpha,
+        VISE_GRADIENT_VERTICAL,
+    ) {
+        return;
+    }
+    const BANDS: usize = 128;
     for i in 0..BANDS {
         let y0 = ((i as f32) * vh / (BANDS as f32)).round();
         let y1 = (((i + 1) as f32) * vh / (BANDS as f32)).round();
@@ -665,11 +748,46 @@ unsafe fn draw_vice_backdrop(d: &ViseDrawApi, alpha: f32) {
 }
 
 /// Draws GTA VI's signature bright-white-to-translucent-lavender selected row gradient bar
-/// using exact non-overlapping pixel slices (no double-alpha vertical seam stripes).
+/// using VISE ABI 1.10 `draw_rect_gradient` when available, with a seamless slice fallback.
 unsafe fn draw_selected_row_bar(d: &ViseDrawApi, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
-    const SEGMENTS: usize = 128;
     let sy = y.round();
     let sh = h.round();
+    let solid_w = (w * 0.38).round();
+    let fade_x = x.round() + solid_w;
+    let fade_w = (w - solid_w).max(0.0);
+    if fade_w > 0.0
+        && try_draw_gradient(
+            d,
+            fade_x,
+            sy,
+            fade_w,
+            sh,
+            0.98,
+            0.97,
+            0.99,
+            0.96 * alpha,
+            0.74,
+            0.70,
+            0.79,
+            0.42 * alpha,
+            VISE_GRADIENT_HORIZONTAL,
+        )
+    {
+        (d.draw_rect)(
+            d.ctx,
+            x.round(),
+            sy,
+            solid_w,
+            sh,
+            0.98,
+            0.97,
+            0.99,
+            0.96 * alpha,
+            0.0,
+        );
+        return;
+    }
+    const SEGMENTS: usize = 128;
     for i in 0..SEGMENTS {
         let sx = (x + (i as f32) * w / (SEGMENTS as f32)).round();
         let nx = (x + ((i + 1) as f32) * w / (SEGMENTS as f32)).round();
@@ -687,7 +805,7 @@ unsafe fn draw_selected_row_bar(d: &ViseDrawApi, x: f32, y: f32, w: f32, h: f32,
     }
 }
 
-/// Draws a fading Vice City pink horizontal rule (left-aligned, fades out smoothly to the right).
+/// Draws a fading Vice City pink horizontal rule using ABI 1.10 `draw_rect_gradient` when available.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_fading_rule(
     d: &ViseDrawApi,
@@ -700,10 +818,28 @@ unsafe fn draw_fading_rule(
     b: f32,
     max_alpha: f32,
 ) {
-    const SEGMENTS: usize = 24;
-    let seg_w = w / (SEGMENTS as f32);
     let sy = y.round();
     let sh = h.max(1.0).round();
+    if try_draw_gradient(
+        d,
+        x.round(),
+        sy,
+        w.round(),
+        sh,
+        r,
+        g,
+        b,
+        max_alpha,
+        r,
+        g,
+        b,
+        0.0,
+        VISE_GRADIENT_HORIZONTAL,
+    ) {
+        return;
+    }
+    const SEGMENTS: usize = 24;
+    let seg_w = w / (SEGMENTS as f32);
     for i in 0..SEGMENTS {
         let t = (i as f32 + 0.5) / (SEGMENTS as f32);
         let a = max_alpha * (1.0 - t) * (1.0 - t * 0.35);
@@ -1468,11 +1604,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
 
     let s = (d.viewport_height / 1080.0).clamp(0.75, 2.0);
     let title = notice.hint_title();
-    let line1 = format!(
-        "v{} available (installed: v{})",
-        notice.latest, notice.current
-    );
-    let line2 = "Download the latest release on GitHub";
+    let (line1, line2) = notice.toast_lines();
 
     let title_scale = 1.08 * s;
     let body_scale = 0.94 * s;
@@ -1668,10 +1800,7 @@ fn maybe_show_update_hint(dt: f64) {
         emit_log(
             Some(host as usize),
             VISE_LOG_INFO,
-            &format!(
-                "NativeFirstPerson: showed in-game update hint (v{})",
-                notice.latest
-            ),
+            &format!("NativeFirstPerson: showed in-game {}", notice.log_summary()),
         );
         return;
     }

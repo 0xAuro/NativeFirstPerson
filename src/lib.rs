@@ -49,10 +49,13 @@ pub(crate) fn ensure_runtime_init() {
             log::init_beside_module(h);
         }
         log::line("NativeFirstPerson: runtime initialized");
-        let native = module_dir()
-            .map(|dir| fov_sync::native_ini_path_for_dir(&dir))
+        let dir = module_dir();
+        let native = dir
+            .as_deref()
+            .map(fov_sync::native_ini_path_for_dir)
             .unwrap_or_else(|| std::path::PathBuf::from("plugins/NativeFirstPerson.ini"));
         fov_sync::init(native);
+        update_check::check_vise_version(dir.as_deref());
         update_check::start_async_if_enabled();
     });
 }

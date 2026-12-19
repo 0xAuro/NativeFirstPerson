@@ -29,12 +29,18 @@ static ON_FOOT: AtomicU8 = AtomicU8::new(0);
 static IN_VEHICLE: AtomicU8 = AtomicU8::new(0);
 static SETTINGS_FOV: AtomicU8 = AtomicU8::new(0);
 static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
+static WARN_OUTDATED_VISE: AtomicBool = AtomicBool::new(true);
 static PAUSE_MENU: AtomicBool = AtomicBool::new(true);
 static POLL_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn check_updates_enabled() -> bool {
     CHECK_UPDATES.load(Ordering::Relaxed)
+}
+
+/// Returns whether startup warnings for an outdated installed VISE version are enabled.
+pub fn warn_outdated_vise_enabled() -> bool {
+    WARN_OUTDATED_VISE.load(Ordering::Relaxed)
 }
 
 pub fn pause_menu_enabled() -> bool {
@@ -170,6 +176,11 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8) {
     } else {
         "false"
     };
+    let warn_vise = if WARN_OUTDATED_VISE.load(Ordering::Relaxed) {
+        "true"
+    } else {
+        "false"
+    };
     let pause_menu = if PAUSE_MENU.load(Ordering::Relaxed) {
         "true"
     } else {
@@ -179,6 +190,8 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8) {
         "{}fov_on_foot = {f}\nfov_in_vehicle = {v}\n\n\
          ; Check GitHub Releases once on startup and show an in-game alert if a newer version is available.\n\
          check_updates = {check}\n\n\
+         ; Show an in-game warning on startup if the installed VISE version is below this release's minimum.\n\
+         warn_outdated_vise = {warn_vise}\n\n\
          ; Show the \"Native First Person\" settings page inside the in-game Pause Menu (true/false).\n\
          pause_menu = {pause_menu}\n",
         ini_header()
@@ -214,6 +227,11 @@ fn load_native_ini(path: &Path) {
             "check_updates" => {
                 if let Some(enabled) = parse_bool(value) {
                     CHECK_UPDATES.store(enabled, Ordering::Relaxed);
+                }
+            }
+            "warn_outdated_vise" => {
+                if let Some(enabled) = parse_bool(value) {
+                    WARN_OUTDATED_VISE.store(enabled, Ordering::Relaxed);
                 }
             }
             "pause_menu" => {
