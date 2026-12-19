@@ -1604,11 +1604,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
 
     let s = (d.viewport_height / 1080.0).clamp(0.75, 2.0);
     let title = notice.hint_title();
-    let line1 = format!(
-        "v{} available (installed: v{})",
-        notice.latest, notice.current
-    );
-    let line2 = "Download the latest release on GitHub";
+    let (line1, line2) = notice.toast_lines();
 
     let title_scale = 1.08 * s;
     let body_scale = 0.94 * s;
@@ -1804,10 +1800,7 @@ fn maybe_show_update_hint(dt: f64) {
         emit_log(
             Some(host as usize),
             VISE_LOG_INFO,
-            &format!(
-                "NativeFirstPerson: showed in-game update hint (v{})",
-                notice.latest
-            ),
+            &format!("NativeFirstPerson: showed in-game {}", notice.log_summary()),
         );
         return;
     }
