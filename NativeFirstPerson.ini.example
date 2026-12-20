@@ -6,5 +6,8 @@ fov_in_vehicle = 90
 ; Check GitHub Releases once on startup and show an in-game alert if a newer version is available.
 check_updates = true
 
+; Show an in-game warning on startup if the installed VISE version is below this release's minimum.
+warn_outdated_vise = true
+
 ; Show the "Native First Person" settings page inside the in-game Pause Menu (true/false).
 pause_menu = true

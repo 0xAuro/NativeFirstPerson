@@ -1,6 +1,5 @@
 //! Lightweight background update check via GitHub Releases redirect (`HEAD /releases/latest`).
 
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,46 +63,140 @@ impl UpdateNotice {
     }
 }
 
-static PENDING: Mutex<VecDeque<UpdateNotice>> = Mutex::new(VecDeque::new());
-static HAS_PENDING: AtomicBool = AtomicBool::new(false);
+static PENDING_MOD: Mutex<Option<UpdateNotice>> = Mutex::new(None);
+static HAS_PENDING_MOD: AtomicBool = AtomicBool::new(false);
+static PENDING_VISE: Mutex<Option<UpdateNotice>> = Mutex::new(None);
+static HAS_PENDING_VISE: AtomicBool = AtomicBool::new(false);
+
+pub fn has_pending_mod() -> bool {
+    HAS_PENDING_MOD.load(Ordering::Acquire)
+}
+
+pub fn peek_pending_mod() -> Option<UpdateNotice> {
+    if !has_pending_mod() {
+        return None;
+    }
+    PENDING_MOD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn clear_pending_mod() {
+    *PENDING_MOD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    HAS_PENDING_MOD.store(false, Ordering::Release);
+}
+
+fn set_pending_mod(notice: UpdateNotice) {
+    *PENDING_MOD.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice);
+    HAS_PENDING_MOD.store(true, Ordering::Release);
+}
+
+pub fn has_pending_vise() -> bool {
+    HAS_PENDING_VISE.load(Ordering::Acquire)
+}
+
+pub fn peek_pending_vise() -> Option<UpdateNotice> {
+    if !has_pending_vise() {
+        return None;
+    }
+    PENDING_VISE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn clear_pending_vise() {
+    *PENDING_VISE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    HAS_PENDING_VISE.store(false, Ordering::Release);
+}
+
+fn set_pending_vise(notice: UpdateNotice) {
+    *PENDING_VISE.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice);
+    HAS_PENDING_VISE.store(true, Ordering::Release);
+}
 
 pub fn has_pending() -> bool {
-    HAS_PENDING.load(Ordering::Acquire)
+    has_pending_vise() || has_pending_mod()
 }
 
 pub fn peek_pending() -> Option<UpdateNotice> {
-    if !has_pending() {
-        return None;
-    }
-    PENDING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .front()
-        .cloned()
+    peek_pending_vise().or_else(peek_pending_mod)
 }
 
 pub fn clear_pending() {
-    let mut queue = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    queue.pop_front();
-    HAS_PENDING.store(!queue.is_empty(), Ordering::Release);
+    if has_pending_vise() {
+        clear_pending_vise();
+    } else {
+        clear_pending_mod();
+    }
 }
 
-fn set_pending(notice: UpdateNotice) {
-    PENDING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(notice);
-    HAS_PENDING.store(true, Ordering::Release);
-}
-
+/// Extracts a top-level (brace depth 1) string field from a JSON object without external dependencies.
 pub(crate) fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let key_pos = json.find(&needle)?;
-    let rest = &json[key_pos + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
-    let after_quote = after_colon.strip_prefix('"')?;
-    let end = after_quote.find('"')?;
-    Some(after_quote[..end].to_string())
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+    let read_str = |idx: &mut usize| -> Option<String> {
+        if *idx >= bytes.len() || bytes[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        let mut out = String::new();
+        while *idx < bytes.len() {
+            let b = bytes[*idx];
+            *idx += 1;
+            if b == b'\\' {
+                if *idx < bytes.len() {
+                    out.push(bytes[*idx] as char);
+                    *idx += 1;
+                }
+            } else if b == b'"' {
+                return Some(out);
+            } else {
+                out.push(b as char);
+            }
+        }
+        None
+    };
+
+    while i < bytes.len() {
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' => {
+                let s = read_str(&mut i)?;
+                skip_ws(&mut i);
+                if depth == 1 && i < bytes.len() && bytes[i] == b':' {
+                    i += 1;
+                    skip_ws(&mut i);
+                    if s == key && i < bytes.len() && bytes[i] == b'"' {
+                        return read_str(&mut i);
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 fn vise_manifest_candidates(plugin_dir: Option<&Path>) -> Vec<std::path::PathBuf> {
@@ -135,18 +228,25 @@ fn claim_vise_warning_once() -> bool {
             initial_state: i32,
             name: *const u16,
         ) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetCurrentProcessId() -> u32;
         fn GetLastError() -> u32;
     }
 
-    let name = wide_nul("Local\\0xAuro_VISE_Outdated_Warned");
-    // SAFETY: valid null-terminated UTF-16 name; handle is intentionally kept alive for process lifetime.
+    let pid = unsafe { GetCurrentProcessId() };
+    let name = wide_nul(&format!("Local\\0xAuro_VISE_Outdated_Warned_{pid}"));
+    // SAFETY: valid null-terminated UTF-16 name; winning handle stays open for process lifetime.
     let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
     if handle.is_null() {
         return true;
     }
     let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if already {
+        unsafe { CloseHandle(handle) };
+        return false;
+    }
     CLAIM_HANDLE.store(handle as usize, Ordering::Relaxed);
-    !already
+    true
 }
 
 /// Checks the installed `vise-bundle.json` version against `MIN_VISE_VERSION` and queues a warning if older.
@@ -174,7 +274,7 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
             log::line(&format!(
                 "NativeFirstPerson: installed VISE v{installed} is older than minimum v{MIN_VISE_VERSION}"
             ));
-            set_pending(UpdateNotice::OutdatedVise {
+            set_pending_vise(UpdateNotice::OutdatedVise {
                 installed,
                 minimum: MIN_VISE_VERSION.to_string(),
             });
@@ -368,7 +468,7 @@ pub fn start_async_if_enabled() {
                     log::line(&format!(
                         "NativeFirstPerson: update available: v{latest} (installed: v{current})"
                     ));
-                    set_pending(UpdateNotice::ModUpdate {
+                    set_pending_mod(UpdateNotice::ModUpdate {
                         current: current.to_string(),
                         latest,
                     });
@@ -435,7 +535,7 @@ mod tests {
 
     #[test]
     fn extracts_version_from_vise_bundle_json() {
-        let json = r#"{ "schema": "vise.bundle_manifest.v1", "version": "0.8.0", "abi": "1.1" }"#;
+        let json = r#"{ "bundled_kerosene": { "version": "v0.12.1-alpha" }, "schema": "vise.bundle_manifest.v1", "version": "0.8.0", "abi": "1.1" }"#;
         assert_eq!(
             extract_json_string(json, "version").as_deref(),
             Some("0.8.0")
