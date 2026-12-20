@@ -645,9 +645,9 @@ fn resolve_sdl3_pad_api() -> Option<Sdl3PadApi> {
     })
 }
 
-fn poll_sdl3_mask() -> u16 {
+fn poll_sdl3_mask() -> (u16, bool) {
     let Some(api) = resolve_sdl3_pad_api() else {
-        return 0;
+        return (0, false);
     };
     let mut count = 0i32;
     let ids = unsafe { (api.get_gamepads)(&mut count) };
@@ -655,7 +655,7 @@ fn poll_sdl3_mask() -> u16 {
         if !ids.is_null() {
             unsafe { (api.sdl_free)(ids.cast::<c_void>()) };
         }
-        return 0;
+        return (0, false);
     }
     let slice = unsafe { std::slice::from_raw_parts(ids, count as usize) };
     let mut mask = 0u16;
@@ -725,7 +725,7 @@ fn poll_sdl3_mask() -> u16 {
         }
     }
     unsafe { (api.sdl_free)(ids.cast::<c_void>()) };
-    mask
+    (mask, true)
 }
 
 fn poll_xinput_mask() -> (u16, bool) {
@@ -757,21 +757,32 @@ fn poll_xinput_mask() -> (u16, bool) {
 }
 
 pub fn any_gamepad_connected() -> bool {
-    if let Some(api) = resolve_sdl3_pad_api() {
-        let mut count: i32 = 0;
-        let ids = unsafe { (api.get_gamepads)(&mut count) };
-        if !ids.is_null() {
-            unsafe { (api.sdl_free)(ids.cast::<c_void>()) };
-        }
-        if count > 0 {
-            return true;
-        }
+    if poll_sdl3_mask().1 {
+        return true;
     }
-    poll_xinput_mask().1
+    let (_, sony_connected) = crate::sony_hid::buttons();
+    if sony_connected {
+        LAST_GAMEPAD_KIND.store(
+            GamepadKind::PlayStation as u8,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        return true;
+    }
+    if poll_xinput_mask().1 {
+        LAST_GAMEPAD_KIND.store(
+            GamepadKind::Xbox as u8,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        return true;
+    }
+    false
 }
 
 pub fn is_back_input_held() -> bool {
-    if (poll_sdl3_mask() & PAD_B) != 0 {
+    if (poll_sdl3_mask().0 & PAD_B) != 0 {
+        return true;
+    }
+    if (crate::sony_hid::buttons().0 & PAD_B) != 0 {
         return true;
     }
     if (poll_xinput_mask().0 & PAD_B) != 0 {
@@ -812,10 +823,22 @@ impl GamepadPoller {
     }
 
     pub fn poll(&mut self) -> Option<MenuAction> {
-        let sdl_mask = poll_sdl3_mask();
+        let (sdl_mask, sdl_connected) = poll_sdl3_mask();
         let (xi_mask, xi_connected) = poll_xinput_mask();
-        let mut mask = sdl_mask | xi_mask;
-        if resolve_sdl3_pad_api().is_none() && !xi_connected {
+        let (sony_mask, sony_connected) = crate::sony_hid::buttons();
+        if sony_mask != 0 || (sony_connected && !sdl_connected && !xi_connected) {
+            LAST_GAMEPAD_KIND.store(
+                GamepadKind::PlayStation as u8,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        } else if xi_mask != 0 && sdl_mask == 0 {
+            LAST_GAMEPAD_KIND.store(
+                GamepadKind::Xbox as u8,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let mut mask = sdl_mask | xi_mask | sony_mask;
+        if !sdl_connected && !xi_connected && !sony_connected {
             mask |= poll_winmm_mask();
         }
 

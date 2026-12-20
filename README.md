@@ -103,6 +103,8 @@ Original first-person view and camera-prompt behavior: larpcity larp PR **#2767*
 
 Standalone VISE port and FOV INI glue: [@0xAuro](https://github.com/0xAuro).
 
+Button prompt icons: [Kenney Input Prompts](https://kenney.nl/assets/input-prompts) (CC0 1.0 Public Domain), adapted via [@thyaguster](https://github.com/thyaguster) (MIT).
+
 ## License
 
 Copyright © 0xAuro. **GPL-3.0-or-later** (links `larp-loader` from vodka). See [LICENSE](LICENSE).

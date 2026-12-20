@@ -17,6 +17,7 @@ extern "system" {
     ) -> HANDLE;
 }
 
+use crate::button_icons::{self, IconId};
 use crate::fov_sync;
 use crate::hooks;
 use crate::log;
@@ -138,8 +139,94 @@ struct ViseDrawApi {
     >,
     measure_text_px:
         Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32)>,
-    // ABI 1.10: present when size >= offset_of!(ViseDrawApi, draw_rect_gradient) + 8.
+    // ABI 1.10: present when size >= offset_of!(ViseDrawApi, destroy_canvas) + 8.
     draw_rect_gradient: Option<ViseDrawRectGradientFn>,
+    #[allow(dead_code)]
+    push_clip_rect: Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32)>,
+    #[allow(dead_code)]
+    pop_clip_rect: Option<unsafe extern "C" fn(*mut c_void)>,
+    create_canvas: Option<button_icons::CreateCanvasFn>,
+    update_canvas: Option<button_icons::UpdateCanvasFn>,
+    draw_canvas: Option<button_icons::DrawCanvasFn>,
+    destroy_canvas: Option<button_icons::DestroyCanvasFn>,
+}
+
+fn has_abi_110_canvas(draw: &ViseDrawApi) -> bool {
+    let min_size = std::mem::offset_of!(ViseDrawApi, destroy_canvas) + std::mem::size_of::<usize>();
+    (draw.size as usize) >= min_size
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_draw_icon(
+    d: &ViseDrawApi,
+    id: IconId,
+    x: f32,
+    y: f32,
+    size: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> bool {
+    if !has_abi_110_canvas(d) {
+        return false;
+    }
+    unsafe {
+        button_icons::draw_icon(
+            d.ctx,
+            d.create_canvas,
+            d.update_canvas,
+            d.draw_canvas,
+            d.destroy_canvas,
+            id,
+            x,
+            y,
+            size,
+            r,
+            g,
+            b,
+            a,
+        )
+    }
+}
+
+fn icon_for_single(keycap: &str, is_pad: bool, kind: pause_menu::GamepadKind) -> Option<IconId> {
+    if !is_pad {
+        return match keycap {
+            "Esc" => Some(IconId::KeyEsc),
+            "Enter" => Some(IconId::KeyEnter),
+            "Shift" => Some(IconId::KeyShift),
+            "Arrows" => Some(IconId::KeyArrows),
+            "DPAD_LR" => Some(IconId::KeyArrowsLr),
+            _ => None,
+        };
+    }
+    match kind {
+        pause_menu::GamepadKind::PlayStation => match keycap {
+            "X" => Some(IconId::PsCross),
+            "O" => Some(IconId::PsCircle),
+            "L1" => Some(IconId::PsL1),
+            "R1" => Some(IconId::PsR1),
+            "DPAD_LR" => Some(IconId::PsDpadLr),
+            _ => None,
+        },
+        pause_menu::GamepadKind::Nintendo => match keycap {
+            "A" => Some(IconId::SwitchA),
+            "B" => Some(IconId::SwitchB),
+            "L" => Some(IconId::SwitchL),
+            "R" => Some(IconId::SwitchR),
+            "DPAD_LR" => Some(IconId::SwitchDpadLr),
+            _ => None,
+        },
+        pause_menu::GamepadKind::Xbox => match keycap {
+            "A" => Some(IconId::XboxA),
+            "B" => Some(IconId::XboxB),
+            "LB" => Some(IconId::XboxLb),
+            "RB" => Some(IconId::XboxRb),
+            "DPAD_LR" => Some(IconId::XboxDpadLr),
+            _ => None,
+        },
+    }
 }
 
 /// Draws a hardware linear gradient when the VISE host exposes ABI 1.10 `draw_rect_gradient`.
@@ -1018,12 +1105,13 @@ unsafe fn draw_badge_glyph(
             return;
         }
     }
+    let display = if keycap == "DPAD_LR" { "L/R" } else { keycap };
     let cap_text_size = (if is_circle_badge { 13.5 } else { 12.5 }) * s;
     draw_crisp_text(
         d,
         cx,
         cy - cap_text_size * 0.5 - 0.5 * s,
-        view_of(keycap),
+        view_of(display),
         cap_text_size,
         VISE_FONT_BOLD,
         kr,
@@ -1067,9 +1155,43 @@ unsafe fn draw_inline_badge(
     keycap: &str,
     is_circle_badge: bool,
     ps_symbols: bool,
+    is_pad: bool,
+    kind: pause_menu::GamepadKind,
     s: f32,
     alpha: f32,
 ) -> f32 {
+    if is_pad && matches!(keycap, "LB / RB" | "L1 / R1" | "L / R") {
+        let (left_ic, right_ic) = match kind {
+            pause_menu::GamepadKind::PlayStation => (IconId::PsL1, IconId::PsR1),
+            pause_menu::GamepadKind::Nintendo => (IconId::SwitchL, IconId::SwitchR),
+            pause_menu::GamepadKind::Xbox => (IconId::XboxLb, IconId::XboxRb),
+        };
+        let icon_sz = (24.0 * s).round();
+        let gap = (3.0 * s).round();
+        let icon_y = (line_y + (text_size - icon_sz) * 0.5 + 0.5 * s).round();
+        if try_draw_icon(d, left_ic, x, icon_y, icon_sz, 0.98, 0.97, 1.0, 0.96 * alpha)
+            && try_draw_icon(
+                d,
+                right_ic,
+                x + icon_sz + gap,
+                icon_y,
+                icon_sz,
+                0.98,
+                0.97,
+                1.0,
+                0.96 * alpha,
+            )
+        {
+            return icon_sz * 2.0 + gap;
+        }
+    }
+    if let Some(icon) = icon_for_single(keycap, is_pad, kind) {
+        let icon_sz = (24.0 * s).round();
+        let icon_y = (line_y + (text_size - icon_sz) * 0.5 + 0.5 * s).round();
+        if try_draw_icon(d, icon, x, icon_y, icon_sz, 0.98, 0.97, 1.0, 0.96 * alpha) {
+            return icon_sz;
+        }
+    }
     let cap_h = (21.0 * s).round();
     let pad_x = if is_circle_badge {
         0.0
@@ -1189,11 +1311,23 @@ unsafe fn draw_rich_desc_line(
                     pause_menu::GamepadKind::Xbox => ("A", true, false),
                 }
             }
+        } else if tok == "dpad_lr" {
+            ("DPAD_LR", false, false)
+        } else if tok == "fast_step" {
+            if !is_pad {
+                ("Shift", false, false)
+            } else {
+                match kind {
+                    pause_menu::GamepadKind::PlayStation => ("L1 / R1", false, false),
+                    pause_menu::GamepadKind::Nintendo => ("L / R", false, false),
+                    pause_menu::GamepadKind::Xbox => ("LB / RB", false, false),
+                }
+            }
         } else {
             (tok, false, false)
         };
         cx += 2.0 * s;
-        cx += draw_inline_badge(d, cx, y, size_px, keycap, circle, ps, s, a);
+        cx += draw_inline_badge(d, cx, y, size_px, keycap, circle, ps, is_pad, kind, s, a);
         cx += 2.0 * s;
         rest = &after_open[close + 1..];
     }
@@ -1214,7 +1348,8 @@ unsafe fn draw_rich_desc_line(
     }
 }
 
-/// Draws a native bottom-right prompt (`LABEL [KEYCAP]` or circular gamepad badge) with optional hover highlight.
+/// Draws a native bottom-right prompt (`LABEL [ICON]`) with real embedded button sprites
+/// (falling back to crisp drawn badges on VISE < ABI 1.10).
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_footer_prompt(
     d: &ViseDrawApi,
@@ -1226,10 +1361,84 @@ unsafe fn draw_footer_prompt(
     keycap_w: f32,
     is_circle_badge: bool,
     ps_symbols: bool,
+    is_pad: bool,
+    kind: pause_menu::GamepadKind,
     hovered: bool,
     s: f32,
     alpha: f32,
 ) -> (f32, f32) {
+    let label_size = 15.0 * s;
+    let label_y = y + (h - label_size) * 0.5 - 0.5 * s;
+
+    if is_pad && matches!(keycap, "LB / RB" | "L1 / R1" | "L / R") {
+        let (left_ic, right_ic) = match kind {
+            pause_menu::GamepadKind::PlayStation => (IconId::PsL1, IconId::PsR1),
+            pause_menu::GamepadKind::Nintendo => (IconId::SwitchL, IconId::SwitchR),
+            pause_menu::GamepadKind::Xbox => (IconId::XboxLb, IconId::XboxRb),
+        };
+        let icon_sz = (28.0 * s).round();
+        let gap = (4.0 * s).round();
+        let icon_y = (y + (h - icon_sz) * 0.5).round();
+        let rx = (right_x - icon_sz).round();
+        let lx = (rx - gap - icon_sz).round();
+        if try_draw_icon(d, right_ic, rx, icon_y, icon_sz, 0.98, 0.97, 1.0, alpha)
+            && try_draw_icon(d, left_ic, lx, icon_y, icon_sz, 0.98, 0.97, 1.0, alpha)
+        {
+            let label_x = lx - 8.0 * s;
+            draw_crisp_text(
+                d,
+                label_x,
+                label_y,
+                view_of(label),
+                label_size,
+                VISE_FONT_BOLD,
+                0.98,
+                0.97,
+                1.0,
+                (if hovered { 1.0 } else { 0.92 }) * alpha,
+                VISE_TEXT_ALIGN_RIGHT,
+            );
+            let lw = measure_crisp_text_w(d, label, label_size, VISE_FONT_BOLD);
+            let left_x = label_x - lw;
+            return (left_x, right_x - left_x);
+        }
+    }
+
+    if let Some(icon) = icon_for_single(keycap, is_pad, kind) {
+        let icon_sz = (28.0 * s).round();
+        let icon_x = (right_x - icon_sz).round();
+        let icon_y = (y + (h - icon_sz) * 0.5).round();
+        if try_draw_icon(
+            d,
+            icon,
+            icon_x,
+            icon_y,
+            icon_sz,
+            0.98,
+            0.97,
+            1.0,
+            (if hovered { 1.0 } else { 0.96 }) * alpha,
+        ) {
+            let label_x = icon_x - 8.0 * s;
+            draw_crisp_text(
+                d,
+                label_x,
+                label_y,
+                view_of(label),
+                label_size,
+                VISE_FONT_BOLD,
+                0.98,
+                0.97,
+                1.0,
+                (if hovered { 1.0 } else { 0.92 }) * alpha,
+                VISE_TEXT_ALIGN_RIGHT,
+            );
+            let lw = measure_crisp_text_w(d, label, label_size, VISE_FONT_BOLD);
+            let left_x = label_x - lw;
+            return (left_x, right_x - left_x);
+        }
+    }
+
     let cap_h = (24.0 * s).round();
     let cap_w = if is_circle_badge {
         cap_h
@@ -1813,6 +2022,38 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                         pause_menu::GamepadKind::Xbox => "A",
                     }
                 };
+                let text_size = 16.0 * s;
+                let icon_sz = (25.0 * s).round();
+                let icon_x = (row_right_x - icon_sz).round();
+                let icon_y = (ry + (row_h - icon_sz) * 0.5).round();
+                if let Some(icon) = icon_for_single(keycap, is_pad, kind) {
+                    if try_draw_icon(
+                        d,
+                        icon,
+                        icon_x,
+                        icon_y,
+                        icon_sz,
+                        lr,
+                        lg,
+                        lb,
+                        (if selected { 0.92 } else { 0.88 }) * alpha,
+                    ) {
+                        draw_crisp_text(
+                            d,
+                            icon_x - 8.0 * s,
+                            ry + (row_h - text_size) * 0.5 - 1.0 * s,
+                            view_of(if is_pad { "Press" } else { "Click /" }),
+                            text_size,
+                            VISE_FONT_REGULAR,
+                            lr,
+                            lg,
+                            lb,
+                            (if selected { 0.85 } else { 0.70 }) * alpha,
+                            VISE_TEXT_ALIGN_RIGHT,
+                        );
+                        continue;
+                    }
+                }
                 let cap_h = (22.0 * s).round();
                 let cap_w = if is_pad { cap_h } else { (48.0 * s).round() };
                 let cap_x = (row_right_x - cap_w).round();
@@ -1928,18 +2169,18 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     let (desc_title, desc_line1, desc_line2) = match MenuRow::from_index(st.selected) {
         MenuRow::OnFootFov => (
             "ON-FOOT FOV",
-            "Horizontal first-person field of view while walking or running.",
-            "Range 70-120 or Default (game camera). Applies live and saves to NativeFirstPerson.ini.",
+            "Horizontal first-person field of view while walking or running (70-120 or Default).",
+            "Use {dpad_lr} to adjust ({fast_step} for +/-5). Saves to NativeFirstPerson.ini.",
         ),
         MenuRow::InVehicleFov => (
             "IN-VEHICLE FOV",
-            "Independent first-person field of view while driving or riding.",
-            "Range 70-120 or Default (game camera). Applies live and saves to NativeFirstPerson.ini.",
+            "Independent first-person field of view while driving or riding (70-120 or Default).",
+            "Use {dpad_lr} to adjust ({fast_step} for +/-5). Saves to NativeFirstPerson.ini.",
         ),
         MenuRow::ThirdPersonFov => (
             "THIRD-PERSON FOV",
-            "Optional horizontal field of view while playing in third-person.",
-            "Range 70-120 or Default (untouched game camera). Applies live and saves to NativeFirstPerson.ini.",
+            "Optional horizontal third-person field of view (70-120 or Default untouched).",
+            "Use {dpad_lr} to adjust ({fast_step} for +/-5). Saves to NativeFirstPerson.ini.",
         ),
         MenuRow::UpdateAlerts => (
             "STARTUP UPDATE ALERTS",
@@ -2012,22 +2253,56 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     );
 
     // 5. Bottom-right native prompt bar (auto-detects Xbox / PlayStation / Nintendo / Keyboard)
-    let (back_key, back_w, fast_key, fast_w, adj_label, adj_key, adj_w) = if is_pad {
-        match pause_menu::last_gamepad_kind() {
-            pause_menu::GamepadKind::PlayStation => {
-                ("O", 24.0 * s, "L1 / R1", 68.0 * s, "SELECT", "X", 24.0 * s)
-            }
-            pause_menu::GamepadKind::Nintendo => {
-                ("A", 24.0 * s, "L / R", 56.0 * s, "SELECT", "B", 24.0 * s)
-            }
-            pause_menu::GamepadKind::Xbox => {
-                ("B", 24.0 * s, "LB / RB", 68.0 * s, "SELECT", "A", 24.0 * s)
-            }
+    let on_slider = matches!(
+        MenuRow::from_index(st.selected),
+        MenuRow::OnFootFov | MenuRow::InVehicleFov | MenuRow::ThirdPersonFov
+    );
+    let (back_key, back_w, fast_key, fast_w, adj_label, adj_key, adj_w, adj_circle) = if is_pad {
+        match pad_kind {
+            pause_menu::GamepadKind::PlayStation => (
+                "O",
+                24.0 * s,
+                "L1 / R1",
+                68.0 * s,
+                if on_slider { "ADJUST" } else { "SELECT" },
+                if on_slider { "DPAD_LR" } else { "X" },
+                if on_slider { 46.0 * s } else { 24.0 * s },
+                !on_slider,
+            ),
+            pause_menu::GamepadKind::Nintendo => (
+                "A",
+                24.0 * s,
+                "L / R",
+                56.0 * s,
+                if on_slider { "ADJUST" } else { "SELECT" },
+                if on_slider { "DPAD_LR" } else { "B" },
+                if on_slider { 46.0 * s } else { 24.0 * s },
+                !on_slider,
+            ),
+            pause_menu::GamepadKind::Xbox => (
+                "B",
+                24.0 * s,
+                "LB / RB",
+                68.0 * s,
+                if on_slider { "ADJUST" } else { "SELECT" },
+                if on_slider { "DPAD_LR" } else { "A" },
+                if on_slider { 46.0 * s } else { 24.0 * s },
+                !on_slider,
+            ),
         }
     } else {
-        ("Esc", 44.0 * s, "Shift", 52.0 * s, "ADJUST", "Arrows", 64.0 * s)
+        (
+            "Esc",
+            44.0 * s,
+            "Shift",
+            52.0 * s,
+            if on_slider { "ADJUST" } else { "SELECT" },
+            if on_slider { "DPAD_LR" } else { "Enter" },
+            if on_slider { 56.0 * s } else { 50.0 * s },
+            false,
+        )
     };
-    let is_ps = is_pad && pause_menu::last_gamepad_kind() == pause_menu::GamepadKind::PlayStation;
+    let is_ps = is_pad && pad_kind == pause_menu::GamepadKind::PlayStation;
     let (back_left, _) = draw_footer_prompt(
         d,
         back_right_x,
@@ -2038,6 +2313,8 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         back_w,
         is_pad,
         is_ps,
+        is_pad,
+        pad_kind,
         back_hovered,
         s,
         alpha,
@@ -2050,8 +2327,10 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         adj_label,
         adj_key,
         adj_w,
+        adj_circle,
+        adj_circle && is_ps,
         is_pad,
-        is_ps,
+        pad_kind,
         false,
         s,
         alpha,
@@ -2066,6 +2345,8 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         fast_w,
         false,
         false,
+        is_pad,
+        pad_kind,
         false,
         s,
         alpha,
@@ -2639,6 +2920,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
         return;
     }
     PAUSE_PAGE_OPEN.store(false, Ordering::Release);
+    crate::sony_hid::stop();
     *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *VISE_TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
