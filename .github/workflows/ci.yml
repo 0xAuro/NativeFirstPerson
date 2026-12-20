@@ -15,6 +15,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  hygiene:
+    name: Hygiene (no PII or game-title refs)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Check for PII and game-title / trademark references
+        shell: bash
+        run: |
+          set -euo pipefail
+          P1="g""ta[[:space:]_-]*(vi|6|v)|grand[[:space:]]+theft|rock""star|take-two|vice[[:space:]_-]+city|leo""nida|cyber""leek"
+          P2="[A-Za-z]:\\\\Users\\\\|/Users/[A-Za-z0-9._-]+/"
+          if git grep -inE "(${P1}|${P2})" -- ':!LICENSE' ':!assets/*' ':!docs/portwatch/*' ':!.github/workflows/ci.yml'; then
+            echo "::error::Found disallowed game-title/trademark reference or local user path (PII) above."
+            exit 1
+          fi
+          echo "Hygiene check passed: no disallowed references or PII found."
+
   ci:
     name: CI
     runs-on: windows-latest

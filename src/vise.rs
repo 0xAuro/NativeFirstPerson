@@ -707,7 +707,7 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Draws a smooth vertical Vice City purple-plum gradient backdrop using VISE ABI 1.10
+/// Draws a smooth vertical plum-purple gradient backdrop using VISE ABI 1.10
 /// `draw_rect_gradient` when available (1 GPU draw call), with a 128-slice fallback on older hosts.
 unsafe fn draw_vice_backdrop(d: &ViseDrawApi, alpha: f32) {
     let vw = d.viewport_width;
@@ -749,7 +749,7 @@ unsafe fn draw_vice_backdrop(d: &ViseDrawApi, alpha: f32) {
     }
 }
 
-/// Draws GTA VI's signature bright-white-to-translucent-lavender selected row gradient bar
+/// Draws the signature bright-white-to-translucent-lavender selected row gradient bar
 /// using VISE ABI 1.10 `draw_rect_gradient` when available, with a seamless slice fallback.
 unsafe fn draw_selected_row_bar(d: &ViseDrawApi, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     let sy = y.round();
@@ -807,7 +807,7 @@ unsafe fn draw_selected_row_bar(d: &ViseDrawApi, x: f32, y: f32, w: f32, h: f32,
     }
 }
 
-/// Draws a fading Vice City pink horizontal rule using ABI 1.10 `draw_rect_gradient` when available.
+/// Draws a fading pink horizontal rule using ABI 1.10 `draw_rect_gradient` when available.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_fading_rule(
     d: &ViseDrawApi,
@@ -854,7 +854,7 @@ unsafe fn draw_fading_rule(
     }
 }
 
-/// Draws a GTA VI bottom-right prompt (`LABEL [KEYCAP]`) with optional hover highlight.
+/// Draws a native bottom-right prompt (`LABEL [KEYCAP]`) with optional hover highlight.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_footer_prompt(
     d: &ViseDrawApi,
@@ -949,7 +949,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     let vh = d.viewport_height;
     let s = (vh / 1080.0).clamp(0.75, 2.0);
 
-    // Native GTA VI full-screen two-column Settings geometry
+    // Native full-screen two-column Settings geometry
     let margin_x = 48.0 * s;
     let left_x = margin_x;
     let left_w = (vw * 0.485).clamp(520.0 * s, 920.0 * s);
@@ -1074,7 +1074,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
 
         if should_close {
             // Keep PAUSE_PAGE_VISIBLE true and hold pause-page ownership until fade-out finishes
-            // so the B/Esc press is swallowed by `on_pause_command` and never exits GTA VI's Pause Menu.
+            // so the B/Esc press is swallowed by `on_pause_command` and never exits the Pause Menu.
             PAUSE_PAGE_OPEN.store(false, Ordering::Release);
             *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::FadingOut {
                 started: Instant::now(),
@@ -1116,7 +1116,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         return;
     }
 
-    // 1. Full-screen Vice City native Settings backdrop
+    // 1. Full-screen native Settings backdrop
     draw_vice_backdrop(d, alpha);
 
     // 2. Top-left page header & active pill tab
@@ -1208,7 +1208,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
             draw_selected_row_bar(d, left_x, ry, left_w, row_h, alpha);
         }
 
-        // Subtle horizontal divider under each row (matches GTA VI Settings list)
+        // Subtle horizontal divider under each row (matches native Settings list)
         (d.draw_rect)(
             d.ctx,
             left_x.round(),
@@ -1269,7 +1269,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                 let tw = track_w.round();
 
                 if selected {
-                    // Light bar with dark border & crisp vertical thumb (matches GTA VI selected slider)
+                    // Light bar with dark border & crisp vertical thumb (matches native selected slider)
                     (d.draw_rect)(
                         d.ctx,
                         tx,
@@ -1310,7 +1310,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                         1.0,
                     );
                 } else {
-                    // Dark subtle trough + Vice City pink fill (#F06EA0)
+                    // Dark subtle trough + accent pink fill (#F06EA0)
                     (d.draw_rect)(
                         d.ctx,
                         tx,

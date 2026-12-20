@@ -17,7 +17,7 @@ body:
     id: port_and_vise
     attributes:
       label: Port / host and VISE version
-      description: Which GTA VI port you are using and which VISE version is installed.
+      description: Which host port/runtime you are using and which VISE version is installed.
       placeholder: e.g. Vodka (latest), VISE v0.8.0
     validations:
       required: true
