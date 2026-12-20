@@ -551,8 +551,8 @@ pub enum GamepadKind {
 impl GamepadKind {
     pub fn from_sdl_type(sdl_type: i32) -> Self {
         match sdl_type {
-            4 | 5 | 6 => Self::PlayStation,
-            7 | 8 | 9 | 10 => Self::Nintendo,
+            4..=6 => Self::PlayStation,
+            7..=10 => Self::Nintendo,
             _ => Self::Xbox,
         }
     }

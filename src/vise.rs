@@ -1100,8 +1100,30 @@ unsafe fn draw_badge_glyph(
         if keycap == "X" {
             let arm = (cap_h * 0.24).round();
             let lw = (2.0 * s).max(1.5);
-            (d.draw_line)(d.ctx, cx - arm, cy - arm, cx + arm, cy + arm, kr, kg, kb, alpha, lw);
-            (d.draw_line)(d.ctx, cx + arm, cy - arm, cx - arm, cy + arm, kr, kg, kb, alpha, lw);
+            (d.draw_line)(
+                d.ctx,
+                cx - arm,
+                cy - arm,
+                cx + arm,
+                cy + arm,
+                kr,
+                kg,
+                kb,
+                alpha,
+                lw,
+            );
+            (d.draw_line)(
+                d.ctx,
+                cx + arm,
+                cy - arm,
+                cx - arm,
+                cy + arm,
+                kr,
+                kg,
+                kb,
+                alpha,
+                lw,
+            );
             return;
         }
     }
@@ -1122,12 +1144,7 @@ unsafe fn draw_badge_glyph(
     );
 }
 
-unsafe fn measure_crisp_text_w(
-    draw: &ViseDrawApi,
-    text: &str,
-    size_px: f32,
-    weight: i32,
-) -> f32 {
+unsafe fn measure_crisp_text_w(draw: &ViseDrawApi, text: &str, size_px: f32, weight: i32) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
@@ -1137,7 +1154,16 @@ unsafe fn measure_crisp_text_w(
         if let Some(f) = draw.measure_text_px {
             let mut w = 0.0f32;
             let mut h = 0.0f32;
-            unsafe { f(draw.ctx, view_of(text), size_px.round(), weight, &mut w, &mut h) };
+            unsafe {
+                f(
+                    draw.ctx,
+                    view_of(text),
+                    size_px.round(),
+                    weight,
+                    &mut w,
+                    &mut h,
+                )
+            };
             if w > 0.0 {
                 return w;
             }
@@ -1169,19 +1195,27 @@ unsafe fn draw_inline_badge(
         let icon_sz = (24.0 * s).round();
         let gap = (3.0 * s).round();
         let icon_y = (line_y + (text_size - icon_sz) * 0.5 + 0.5 * s).round();
-        if try_draw_icon(d, left_ic, x, icon_y, icon_sz, 0.98, 0.97, 1.0, 0.96 * alpha)
-            && try_draw_icon(
-                d,
-                right_ic,
-                x + icon_sz + gap,
-                icon_y,
-                icon_sz,
-                0.98,
-                0.97,
-                1.0,
-                0.96 * alpha,
-            )
-        {
+        if try_draw_icon(
+            d,
+            left_ic,
+            x,
+            icon_y,
+            icon_sz,
+            0.98,
+            0.97,
+            1.0,
+            0.96 * alpha,
+        ) && try_draw_icon(
+            d,
+            right_ic,
+            x + icon_sz + gap,
+            icon_y,
+            icon_sz,
+            0.98,
+            0.97,
+            1.0,
+            0.96 * alpha,
+        ) {
             return icon_sz * 2.0 + gap;
         }
     }
@@ -1993,7 +2027,16 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
             }
             MenuRow::UpdateAlerts => {
                 let text = if st.check_updates { "On" } else { "Off" };
-                draw_toggle_pill(d, row_right_x, ry, row_h, st.check_updates, selected, s, alpha);
+                draw_toggle_pill(
+                    d,
+                    row_right_x,
+                    ry,
+                    row_h,
+                    st.check_updates,
+                    selected,
+                    s,
+                    alpha,
+                );
                 let val_size = 17.5 * s;
                 draw_crisp_text(
                     d,
@@ -2079,7 +2122,18 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                     } else {
                         (0.98, 0.97, 1.0)
                     };
-                    (d.draw_rect)(d.ctx, cap_x, cap_y, cap_w, cap_h, br, bg, bb, 0.95 * alpha, radius);
+                    (d.draw_rect)(
+                        d.ctx,
+                        cap_x,
+                        cap_y,
+                        cap_w,
+                        cap_h,
+                        br,
+                        bg,
+                        bb,
+                        0.95 * alpha,
+                        radius,
+                    );
                     let (gr, gg, gb) = if selected {
                         (0.98, 0.97, 1.0)
                     } else {
