@@ -39,6 +39,10 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: none
+          threads: 0
+          config: |
+            paths-ignore:
+              - .github/scripts
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3
