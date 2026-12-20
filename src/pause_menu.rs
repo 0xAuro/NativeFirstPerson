@@ -722,6 +722,24 @@ pub fn any_gamepad_connected() -> bool {
     poll_xinput_mask().1
 }
 
+pub fn is_back_input_held() -> bool {
+    if (poll_sdl3_mask() & PAD_B) != 0 {
+        return true;
+    }
+    if (poll_xinput_mask().0 & PAD_B) != 0 {
+        return true;
+    }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    unsafe {
+        if (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(0x08) as u16 & 0x8000) != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Edge-triggered + auto-repeat SDL3/XInput poller used while the pause settings page is open.
 pub struct GamepadPoller {
     prev_mask: u16,
