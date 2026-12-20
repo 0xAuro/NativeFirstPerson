@@ -1034,6 +1034,186 @@ unsafe fn draw_badge_glyph(
     );
 }
 
+unsafe fn measure_crisp_text_w(
+    draw: &ViseDrawApi,
+    text: &str,
+    size_px: f32,
+    weight: i32,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let min_size =
+        std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+    if (draw.size as usize) >= min_size {
+        if let Some(f) = draw.measure_text_px {
+            let mut w = 0.0f32;
+            let mut h = 0.0f32;
+            unsafe { f(draw.ctx, view_of(text), size_px.round(), weight, &mut w, &mut h) };
+            if w > 0.0 {
+                return w;
+            }
+        }
+    }
+    (text.len() as f32) * size_px * 0.52
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_inline_badge(
+    d: &ViseDrawApi,
+    x: f32,
+    line_y: f32,
+    text_size: f32,
+    keycap: &str,
+    is_circle_badge: bool,
+    ps_symbols: bool,
+    s: f32,
+    alpha: f32,
+) -> f32 {
+    let cap_h = (21.0 * s).round();
+    let pad_x = if is_circle_badge {
+        0.0
+    } else {
+        (7.0 * s).round()
+    };
+    let text_w = measure_crisp_text_w(d, keycap, 12.5 * s, VISE_FONT_BOLD);
+    let cap_w = if is_circle_badge {
+        cap_h
+    } else {
+        (text_w + pad_x * 2.0).round().max(cap_h)
+    };
+    let cap_y = (line_y + (text_size - cap_h) * 0.5 + 0.5 * s).round();
+    let radius = if is_circle_badge {
+        cap_h * 0.5
+    } else {
+        4.0 * s
+    };
+    if is_circle_badge {
+        (d.draw_rect)(
+            d.ctx,
+            x.round(),
+            cap_y,
+            cap_w,
+            cap_h,
+            0.98,
+            0.97,
+            1.0,
+            0.96 * alpha,
+            radius,
+        );
+    } else {
+        (d.draw_rect_outline)(
+            d.ctx,
+            x.round(),
+            cap_y,
+            cap_w,
+            cap_h,
+            0.96,
+            0.95,
+            0.99,
+            0.80 * alpha,
+            radius,
+            (1.2 * s).max(1.0),
+        );
+    }
+    let (kr, kg, kb) = if is_circle_badge {
+        (0.10, 0.08, 0.14)
+    } else {
+        (0.96, 0.96, 0.99)
+    };
+    draw_badge_glyph(
+        d,
+        x + cap_w * 0.5,
+        cap_y + cap_h * 0.5,
+        cap_h,
+        keycap,
+        is_circle_badge,
+        ps_symbols,
+        kr,
+        kg,
+        kb,
+        s,
+        alpha,
+    );
+    cap_w
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_rich_desc_line(
+    d: &ViseDrawApi,
+    start_x: f32,
+    y: f32,
+    text: &str,
+    size_px: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    is_pad: bool,
+    kind: pause_menu::GamepadKind,
+    s: f32,
+) {
+    let mut cx = start_x;
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        if open > 0 {
+            let chunk = &rest[..open];
+            draw_crisp_text(
+                d,
+                cx,
+                y,
+                view_of(chunk),
+                size_px,
+                VISE_FONT_REGULAR,
+                r,
+                g,
+                b,
+                a,
+                VISE_TEXT_ALIGN_LEFT,
+            );
+            cx += measure_crisp_text_w(d, chunk, size_px, VISE_FONT_REGULAR);
+        }
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            rest = &rest[open..];
+            break;
+        };
+        let tok = &after_open[..close];
+        let (keycap, circle, ps) = if tok == "accept" {
+            if !is_pad {
+                ("Enter", false, false)
+            } else {
+                match kind {
+                    pause_menu::GamepadKind::PlayStation => ("X", true, true),
+                    pause_menu::GamepadKind::Nintendo => ("B", true, false),
+                    pause_menu::GamepadKind::Xbox => ("A", true, false),
+                }
+            }
+        } else {
+            (tok, false, false)
+        };
+        cx += 2.0 * s;
+        cx += draw_inline_badge(d, cx, y, size_px, keycap, circle, ps, s, a);
+        cx += 2.0 * s;
+        rest = &after_open[close + 1..];
+    }
+    if !rest.is_empty() {
+        draw_crisp_text(
+            d,
+            cx,
+            y,
+            view_of(rest),
+            size_px,
+            VISE_FONT_REGULAR,
+            r,
+            g,
+            b,
+            a,
+            VISE_TEXT_ALIGN_LEFT,
+        );
+    }
+}
+
 /// Draws a native bottom-right prompt (`LABEL [KEYCAP]` or circular gamepad badge) with optional hover highlight.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_footer_prompt(
@@ -1743,6 +1923,8 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     );
 
     // 4. Right column: dynamic native description pane for the highlighted setting
+    let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
+    let pad_kind = pause_menu::last_gamepad_kind();
     let (desc_title, desc_line1, desc_line2) = match MenuRow::from_index(st.selected) {
         MenuRow::OnFootFov => (
             "ON-FOOT FOV",
@@ -1767,7 +1949,11 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         MenuRow::ResetDefaults => (
             "RESET FOV TO DEFAULT",
             "Restores On-Foot, In-Vehicle, and Third-Person FOV back to default.",
-            "Press A, Enter, or click to reset immediately.",
+            if is_pad {
+                "Press {accept} to reset immediately."
+            } else {
+                "Press {accept} or click to reset immediately."
+            },
         ),
     };
 
@@ -1796,35 +1982,36 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         0.66,
         0.85 * alpha,
     );
-    draw_crisp_text(
+    draw_rich_desc_line(
         d,
         right_x,
         desc_top + 56.0 * s,
-        view_of(desc_line1),
+        desc_line1,
         17.5 * s,
-        VISE_FONT_REGULAR,
         0.96,
         0.94,
         0.98,
         0.94 * alpha,
-        VISE_TEXT_ALIGN_LEFT,
+        is_pad,
+        pad_kind,
+        s,
     );
-    draw_crisp_text(
+    draw_rich_desc_line(
         d,
         right_x,
-        desc_top + 96.0 * s,
-        view_of(desc_line2),
+        desc_top + 98.0 * s,
+        desc_line2,
         16.5 * s,
-        VISE_FONT_REGULAR,
         0.90,
         0.86,
         0.94,
-        0.85 * alpha,
-        VISE_TEXT_ALIGN_LEFT,
+        0.88 * alpha,
+        is_pad,
+        pad_kind,
+        s,
     );
 
     // 5. Bottom-right native prompt bar (auto-detects Xbox / PlayStation / Nintendo / Keyboard)
-    let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
     let (back_key, back_w, fast_key, fast_w, adj_label, adj_key, adj_w) = if is_pad {
         match pause_menu::last_gamepad_kind() {
             pause_menu::GamepadKind::PlayStation => {
