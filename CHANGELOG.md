@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- Optional **Third-Person FOV** slider (`70-120` or `Default` to leave the game camera untouched) in the Pause Menu and `fov_third_person` in `NativeFirstPerson.ini` (closes #33).
+- Startup VISE version check (`MIN_VISE_VERSION = 0.9.1`) that warns when the installed VISE bundle is outdated, deduplicated across `0xAuro` plugins so only one warning is shown per game session, with `warn_outdated_vise = true` in `NativeFirstPerson.ini` to opt out.
+- Live 30-second countdown (`(hiding alert in Ns)`) on startup alerts, with the VISE warning stacked cleanly above mod update cards.
+
+### Changed
+
+- Uses VISE ABI 1.9 stock Photo Studio icon on the Pause Menu entry and VISE ABI 1.10 GPU gradients (`draw_rect_gradient`) when available, with automatic fallback on older hosts.
+
 ## [0.2.2] - 2026-12-18
 
 ### Changed

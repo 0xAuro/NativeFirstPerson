@@ -40,6 +40,11 @@ const VISE_TEXT_ALIGN_CENTER: i32 = 1;
 const VISE_TEXT_ALIGN_RIGHT: i32 = 2;
 const VISE_FONT_REGULAR: i32 = 0;
 const VISE_FONT_BOLD: i32 = 1;
+const VISE_GRADIENT_HORIZONTAL: i32 = 0;
+const VISE_GRADIENT_VERTICAL: i32 = 1;
+const VISE_PAUSE_ICON_STOCK: u32 = 2;
+/// Stock Pause Menu Photo Studio / Camera icon index (ABI 1.9).
+const VISE_PAUSE_ICON_PHOTO_STUDIO: u32 = 4;
 
 /// `VISE::_SHOW_HINT` built-in native hash (`"VISEHNT1"`), fallback if DX12 HUD is unavailable.
 const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
@@ -47,12 +52,12 @@ const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
 const NATIVE_PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
 /// `PED::IS_PED_IN_ANY_VEHICLE(Ped, bool, bool, bool) -> bool`
 const NATIVE_IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
-const UPDATE_HINT_SECONDS: f32 = 16.0;
+const UPDATE_HINT_SECONDS: f32 = 30.0;
 const UPDATE_HINT_INITIAL_DELAY_S: f64 = 4.0;
 const UPDATE_HINT_RETRY_INTERVAL_S: f64 = 2.0;
 const UPDATE_HINT_MAX_ATTEMPTS: u32 = 10;
 
-const TOAST_TOTAL_S: f32 = 14.0;
+const TOAST_TOTAL_S: f32 = 30.0;
 const TOAST_FADE_IN_S: f32 = 0.35;
 const TOAST_FADE_OUT_S: f32 = 0.60;
 const PAUSE_FADE_IN_S: f32 = 0.18;
@@ -95,6 +100,23 @@ struct ViseNativeCtx {
     returns: [u64; 4],
 }
 
+type ViseDrawRectGradientFn = unsafe extern "C" fn(
+    *mut c_void,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    i32,
+);
+
 #[repr(C)]
 struct ViseDrawApi {
     size: u32,
@@ -114,6 +136,41 @@ struct ViseDrawApi {
     >,
     measure_text_px:
         Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32)>,
+    // ABI 1.10: present when size >= offset_of!(ViseDrawApi, draw_rect_gradient) + 8.
+    draw_rect_gradient: Option<ViseDrawRectGradientFn>,
+}
+
+/// Draws a hardware linear gradient when the VISE host exposes ABI 1.10 `draw_rect_gradient`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_draw_gradient(
+    draw: &ViseDrawApi,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    a0: f32,
+    r1: f32,
+    g1: f32,
+    b1: f32,
+    a1: f32,
+    direction: i32,
+) -> bool {
+    let min_size =
+        std::mem::offset_of!(ViseDrawApi, draw_rect_gradient) + std::mem::size_of::<usize>();
+    if (draw.size as usize) >= min_size {
+        if let Some(f) = draw.draw_rect_gradient {
+            unsafe {
+                f(
+                    draw.ctx, x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, direction,
+                )
+            };
+            return true;
+        }
+    }
+    false
 }
 
 /// Draws pixel-snapped crisp text using `draw_text_px` when the VISE host provides it,
@@ -134,8 +191,9 @@ unsafe fn draw_crisp_text(
 ) {
     let sx = x.round();
     let sy = y.round();
-    let has_px = (draw.size as usize) >= std::mem::size_of::<ViseDrawApi>();
-    if has_px {
+    let min_size =
+        std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+    if (draw.size as usize) >= min_size {
         if let Some(f) = draw.draw_text_px {
             unsafe {
                 f(
@@ -181,6 +239,10 @@ struct VisePauseEntryDesc {
     on_select: VisePauseSelectFn,
     on_command: Option<VisePauseCommandFn>,
     user: *mut c_void,
+    // ABI 1.9 icon tail (ignored safely by ABI 1.5-1.8 hosts).
+    icon_kind: u32,
+    icon_index: u32,
+    icon_key: u64,
 }
 
 type ViseHudFn = unsafe extern "C" fn(*mut c_void, *const ViseDrawApi);
@@ -284,9 +346,9 @@ struct ToastActiveState {
 }
 
 impl ToastActiveState {
-    fn acquire() -> Self {
+    fn acquire_in(start_slot: u32, end_slot: u32) -> Self {
         let pid = unsafe { GetCurrentProcessId() };
-        for slot in 0..4u32 {
+        for slot in start_slot..end_slot {
             let name: Vec<u16> = format!("Local\\AuroViseToastSlot_{pid}_{slot}\0")
                 .encode_utf16()
                 .collect();
@@ -305,7 +367,7 @@ impl ToastActiveState {
         }
         Self {
             started: Instant::now(),
-            slot: 0,
+            slot: start_slot,
             mutex: 0,
         }
     }
@@ -322,6 +384,7 @@ impl Drop for ToastActiveState {
 }
 
 static TOAST_STATE: Mutex<Option<ToastActiveState>> = Mutex::new(None);
+static VISE_TOAST_STATE: Mutex<Option<ToastActiveState>> = Mutex::new(None);
 static HINT_STATE: Mutex<UpdateHintState> = Mutex::new(UpdateHintState {
     elapsed_s: 0.0,
     next_try_s: UPDATE_HINT_INITIAL_DELAY_S,
@@ -488,6 +551,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         st.open_with(
             fov_sync::on_foot_slot(),
             fov_sync::in_vehicle_slot(),
+            fov_sync::third_person_slot(),
             fov_sync::check_updates_enabled(),
         );
     }
@@ -623,6 +687,9 @@ fn sync_pause_entry_registration() {
         on_select: on_pause_select,
         on_command: Some(on_pause_command),
         user: std::ptr::null_mut(),
+        icon_kind: VISE_PAUSE_ICON_STOCK,
+        icon_index: VISE_PAUSE_ICON_PHOTO_STUDIO,
+        icon_key: 0,
     };
     let mut pause_handle = ViseHandle {
         id: 0,
@@ -640,15 +707,33 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Draws a silky-smooth 128-band vertical Vice City purple-plum gradient backdrop
-/// with exact non-overlapping edges so there are zero seams or blocky artifacts.
+/// Draws a smooth vertical Vice City purple-plum gradient backdrop using VISE ABI 1.10
+/// `draw_rect_gradient` when available (1 GPU draw call), with a 128-slice fallback on older hosts.
 unsafe fn draw_vice_backdrop(d: &ViseDrawApi, alpha: f32) {
-    const BANDS: usize = 128;
     let vw = d.viewport_width;
     let vh = d.viewport_height;
     // Top (#4D2456) -> bottom (#231331), fully opaque when alpha == 1.0
     let (r0, g0, b0) = (0.302f32, 0.141f32, 0.337f32);
     let (r1, g1, b1) = (0.137f32, 0.075f32, 0.192f32);
+    if try_draw_gradient(
+        d,
+        0.0,
+        0.0,
+        vw,
+        vh,
+        r0,
+        g0,
+        b0,
+        alpha,
+        r1,
+        g1,
+        b1,
+        alpha,
+        VISE_GRADIENT_VERTICAL,
+    ) {
+        return;
+    }
+    const BANDS: usize = 128;
     for i in 0..BANDS {
         let y0 = ((i as f32) * vh / (BANDS as f32)).round();
         let y1 = (((i + 1) as f32) * vh / (BANDS as f32)).round();
@@ -665,11 +750,46 @@ unsafe fn draw_vice_backdrop(d: &ViseDrawApi, alpha: f32) {
 }
 
 /// Draws GTA VI's signature bright-white-to-translucent-lavender selected row gradient bar
-/// using exact non-overlapping pixel slices (no double-alpha vertical seam stripes).
+/// using VISE ABI 1.10 `draw_rect_gradient` when available, with a seamless slice fallback.
 unsafe fn draw_selected_row_bar(d: &ViseDrawApi, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
-    const SEGMENTS: usize = 128;
     let sy = y.round();
     let sh = h.round();
+    let solid_w = (w * 0.38).round();
+    let fade_x = x.round() + solid_w;
+    let fade_w = (w - solid_w).max(0.0);
+    if fade_w > 0.0
+        && try_draw_gradient(
+            d,
+            fade_x,
+            sy,
+            fade_w,
+            sh,
+            0.98,
+            0.97,
+            0.99,
+            0.96 * alpha,
+            0.74,
+            0.70,
+            0.79,
+            0.42 * alpha,
+            VISE_GRADIENT_HORIZONTAL,
+        )
+    {
+        (d.draw_rect)(
+            d.ctx,
+            x.round(),
+            sy,
+            solid_w,
+            sh,
+            0.98,
+            0.97,
+            0.99,
+            0.96 * alpha,
+            0.0,
+        );
+        return;
+    }
+    const SEGMENTS: usize = 128;
     for i in 0..SEGMENTS {
         let sx = (x + (i as f32) * w / (SEGMENTS as f32)).round();
         let nx = (x + ((i + 1) as f32) * w / (SEGMENTS as f32)).round();
@@ -687,7 +807,7 @@ unsafe fn draw_selected_row_bar(d: &ViseDrawApi, x: f32, y: f32, w: f32, h: f32,
     }
 }
 
-/// Draws a fading Vice City pink horizontal rule (left-aligned, fades out smoothly to the right).
+/// Draws a fading Vice City pink horizontal rule using ABI 1.10 `draw_rect_gradient` when available.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_fading_rule(
     d: &ViseDrawApi,
@@ -700,10 +820,28 @@ unsafe fn draw_fading_rule(
     b: f32,
     max_alpha: f32,
 ) {
-    const SEGMENTS: usize = 24;
-    let seg_w = w / (SEGMENTS as f32);
     let sy = y.round();
     let sh = h.max(1.0).round();
+    if try_draw_gradient(
+        d,
+        x.round(),
+        sy,
+        w.round(),
+        sh,
+        r,
+        g,
+        b,
+        max_alpha,
+        r,
+        g,
+        b,
+        0.0,
+        VISE_GRADIENT_HORIZONTAL,
+    ) {
+        return;
+    }
+    const SEGMENTS: usize = 24;
+    let seg_w = w / (SEGMENTS as f32);
     for i in 0..SEGMENTS {
         let t = (i as f32 + 0.5) / (SEGMENTS as f32);
         let a = max_alpha * (1.0 - t) * (1.0 - t * 0.35);
@@ -877,6 +1015,9 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                         } else if drag_row == 1 && st.vehicle_slot != slot {
                             st.vehicle_slot = slot;
                             st.dirty_fov = true;
+                        } else if drag_row == 2 && st.third_person_slot != slot {
+                            st.third_person_slot = slot;
+                            st.dirty_fov = true;
                         }
                     }
                 } else if just_pressed && back_hovered {
@@ -890,7 +1031,9 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                             st.selected = idx;
                             if just_pressed {
                                 match MenuRow::from_index(idx) {
-                                    MenuRow::OnFootFov | MenuRow::InVehicleFov => {
+                                    MenuRow::OnFootFov
+                                    | MenuRow::InVehicleFov
+                                    | MenuRow::ThirdPersonFov => {
                                         if mx >= track_x - 16.0 * s
                                             && mx <= track_x + track_w + 16.0 * s
                                         {
@@ -902,6 +1045,9 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                                                 st.dirty_fov = true;
                                             } else if idx == 1 && st.vehicle_slot != slot {
                                                 st.vehicle_slot = slot;
+                                                st.dirty_fov = true;
+                                            } else if idx == 2 && st.third_person_slot != slot {
+                                                st.third_person_slot = slot;
                                                 st.dirty_fov = true;
                                             }
                                         }
@@ -1049,6 +1195,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     let labels = [
         "On-Foot FOV",
         "In-Vehicle FOV",
+        "Third-Person FOV",
         "Startup Update Alerts",
         "Reset FOV to Default",
     ];
@@ -1100,11 +1247,20 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         );
 
         match MenuRow::from_index(idx) {
-            MenuRow::OnFootFov | MenuRow::InVehicleFov => {
+            MenuRow::OnFootFov | MenuRow::InVehicleFov | MenuRow::ThirdPersonFov => {
                 let (slot, val_text) = if idx == 0 {
                     (st.foot_slot, pause_menu::foot_label(st.foot_slot))
-                } else {
+                } else if idx == 1 {
                     (st.vehicle_slot, pause_menu::vehicle_label(st.vehicle_slot))
+                } else {
+                    (
+                        st.third_person_slot,
+                        if st.third_person_slot == 0 {
+                            "Default".to_string()
+                        } else {
+                            st.third_person_slot.to_string()
+                        },
+                    )
                 };
                 let frac = pause_menu::slot_fraction(slot);
                 let track_h = (10.0 * s).round();
@@ -1322,6 +1478,11 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
             "Independent first-person field of view while driving or riding.",
             "Range 70-120 or Default (game camera). Applies live and saves to NativeFirstPerson.ini.",
         ),
+        MenuRow::ThirdPersonFov => (
+            "THIRD-PERSON FOV",
+            "Optional horizontal field of view while playing in third-person.",
+            "Range 70-120 or Default (untouched game camera). Applies live and saves to NativeFirstPerson.ini.",
+        ),
         MenuRow::UpdateAlerts => (
             "STARTUP UPDATE ALERTS",
             "Shows a brief notification on startup when a newer release is available.",
@@ -1329,7 +1490,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         ),
         MenuRow::ResetDefaults => (
             "RESET FOV TO DEFAULT",
-            "Restores both On-Foot and In-Vehicle FOV back to the game's default.",
+            "Restores On-Foot, In-Vehicle, and Third-Person FOV back to default.",
             "Press A, Enter, or click to reset immediately.",
         ),
     };
@@ -1430,37 +1591,13 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     );
 }
 
-unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
-    if draw.is_null() {
-        return;
-    }
-    let d = unsafe { &*draw };
-    if (d.size as usize) < std::mem::offset_of!(ViseDrawApi, draw_text_px)
-        || d.viewport_width <= 0.0
-        || d.viewport_height <= 0.0
-    {
-        return;
-    }
-    if PAUSE_PAGE_VISIBLE.load(Ordering::Acquire) {
-        unsafe { draw_and_update_pause_page(d) };
-    }
-    if !update_check::has_pending() {
-        return;
-    }
-    let Some(notice) = update_check::peek_pending() else {
-        return;
-    };
-
-    let (elapsed_s, slot) = {
-        let mut guard = TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let st = guard.get_or_insert_with(ToastActiveState::acquire);
-        (st.started.elapsed().as_secs_f32(), st.slot)
-    };
-    if elapsed_s >= TOAST_TOTAL_S {
-        update_check::clear_pending();
-        *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        return;
-    }
+unsafe fn draw_toast_card(
+    d: &ViseDrawApi,
+    notice: &update_check::UpdateNotice,
+    elapsed_s: f32,
+    slot: u32,
+    accent: (f32, f32, f32),
+) {
     let alpha = toast_alpha(elapsed_s);
     if alpha <= 0.001 {
         return;
@@ -1468,38 +1605,64 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
 
     let s = (d.viewport_height / 1080.0).clamp(0.75, 2.0);
     let title = notice.hint_title();
-    let line1 = format!(
-        "v{} available (installed: v{})",
-        notice.latest, notice.current
-    );
-    let line2 = "Download the latest release on GitHub";
+    let (line1, line2) = notice.toast_lines();
+    let line3 = matches!(notice, update_check::UpdateNotice::OutdatedVise { .. })
+        .then(update_check::vise_requesters_line);
+    let remaining_s = (TOAST_TOTAL_S - elapsed_s).ceil().max(1.0) as u32;
+    let timer_text = format!("(hiding alert in {remaining_s}s)");
 
-    let title_scale = 1.08 * s;
-    let body_scale = 0.94 * s;
-    let sub_scale = 0.84 * s;
+    let title_px = 19.5 * s;
+    let timer_px = 14.5 * s;
+    let body_px = 17.0 * s;
+    let sub_px = 15.0 * s;
 
-    let measure = |text: &str, scale: f32| -> (f32, f32) {
+    let measure_px = |text: &str, px: f32, font: i32, fallback_scale: f32| -> (f32, f32) {
         let (mut w, mut h) = (0.0f32, 0.0f32);
-        unsafe { (d.measure_text)(d.ctx, view_of(text), scale, &mut w, &mut h) };
-        (w.max(0.0), h.max(14.0 * scale))
+        let min_size =
+            std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+        if (d.size as usize) >= min_size {
+            if let Some(f) = d.measure_text_px {
+                unsafe { f(d.ctx, view_of(text), px, font, &mut w, &mut h) };
+                return (w.max(0.0), h.max(px));
+            }
+        }
+        unsafe { (d.measure_text)(d.ctx, view_of(text), fallback_scale, &mut w, &mut h) };
+        (w.max(0.0) * 1.18, h.max(14.0 * fallback_scale))
     };
 
-    let (tw, th) = measure(title, title_scale);
-    let (l1w, l1h) = measure(&line1, body_scale);
-    let (l2w, l2h) = measure(line2, sub_scale);
+    let (tw, th) = measure_px(title, title_px, VISE_FONT_BOLD, 1.08 * s);
+    let (tmw, _) = measure_px(
+        "(hiding alert in 30s)",
+        timer_px,
+        VISE_FONT_REGULAR,
+        0.84 * s,
+    );
+    let (l1w, l1h) = measure_px(&line1, body_px, VISE_FONT_REGULAR, 0.94 * s);
+    let (l2w, l2h) = measure_px(line2, sub_px, VISE_FONT_REGULAR, 0.84 * s);
+    let (l3w, l3h) = match line3.as_deref() {
+        Some(text) => measure_px(text, 13.5 * s, VISE_FONT_REGULAR, 0.78 * s),
+        None => (0.0, 0.0),
+    };
 
     let accent_w = 4.0 * s;
-    let pad_x = 16.0 * s;
+    let pad_x = 18.0 * s;
     let pad_y = 12.0 * s;
     let gap = 5.0 * s;
-    let text_w = tw.max(l1w).max(l2w);
-    let card_w = (accent_w + pad_x * 2.0 + text_w).min(d.viewport_width * 0.45);
-    let card_h = pad_y * 2.0 + th + gap + l1h + gap * 0.7 + l2h;
+    let header_w = tw + 24.0 * s + tmw;
+    let text_w = header_w.max(l1w).max(l2w).max(l3w);
+    let card_w = (accent_w + pad_x * 2.0 + text_w).min(d.viewport_width * 0.62);
+    let extra_h = if line3.is_some() {
+        gap * 0.7 + l3h
+    } else {
+        0.0
+    };
+    let card_h = pad_y * 2.0 + th + gap + l1h + gap * 0.7 + l2h + extra_h;
 
-    // Left-aligned, stacked cleanly by shared toast slot so multiple plugins never overlap.
+    // Slot 0 = VISE warning (top, 4 lines), slots 1..4 = mod updates stacked cleanly below.
+    let vise_extra = if slot > 0 { 24.0 * s } else { 0.0 };
     let x = 28.0 * s;
-    let y = (d.viewport_height * 0.42 - card_h * 0.5 + (slot as f32) * (card_h + 12.0 * s))
-        .max(24.0 * s);
+    let y =
+        (d.viewport_height * 0.34 + vise_extra + (slot as f32) * (card_h + 12.0 * s)).max(24.0 * s);
     let rounding = 8.0 * s;
 
     unsafe {
@@ -1530,16 +1693,16 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             rounding,
             1.0 * s,
         );
-        // Left VISE-purple accent bar
+        // Left accent bar
         (d.draw_rect)(
             d.ctx,
             x,
             y,
             accent_w,
             card_h,
-            0.55,
-            0.36,
-            0.96,
+            accent.0,
+            accent.1,
+            accent.2,
             0.95 * alpha,
             2.0 * s,
         );
@@ -1558,6 +1721,19 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             1.0,
             alpha,
             VISE_TEXT_ALIGN_LEFT,
+        );
+        draw_crisp_text(
+            d,
+            x + card_w - pad_x,
+            ty + 2.0 * s,
+            view_of(&timer_text),
+            14.5 * s,
+            VISE_FONT_REGULAR,
+            0.66,
+            0.73,
+            0.84,
+            0.90 * alpha,
+            VISE_TEXT_ALIGN_RIGHT,
         );
         ty += th + gap;
         draw_crisp_text(
@@ -1587,6 +1763,89 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             0.92 * alpha,
             VISE_TEXT_ALIGN_LEFT,
         );
+        if let Some(ref text) = line3 {
+            ty += l2h + gap * 0.7;
+            draw_crisp_text(
+                d,
+                tx,
+                ty,
+                view_of(text),
+                13.5 * s,
+                VISE_FONT_REGULAR,
+                0.88,
+                0.76,
+                0.52,
+                0.88 * alpha,
+                VISE_TEXT_ALIGN_LEFT,
+            );
+        }
+    }
+}
+
+unsafe fn tick_and_draw_toast(
+    d: &ViseDrawApi,
+    notice: Option<update_check::UpdateNotice>,
+    state: &Mutex<Option<ToastActiveState>>,
+    clear: fn(),
+    start_slot: u32,
+    end_slot: u32,
+    accent: (f32, f32, f32),
+) {
+    let Some(notice) = notice else {
+        return;
+    };
+    let (elapsed_s, slot) = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.get_or_insert_with(|| ToastActiveState::acquire_in(start_slot, end_slot));
+        (st.started.elapsed().as_secs_f32(), st.slot)
+    };
+    if elapsed_s >= TOAST_TOTAL_S {
+        clear();
+        *state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    }
+    unsafe { draw_toast_card(d, &notice, elapsed_s, slot, accent) };
+}
+
+unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
+    if draw.is_null() {
+        return;
+    }
+    let d = unsafe { &*draw };
+    if (d.size as usize) < std::mem::offset_of!(ViseDrawApi, draw_text_px)
+        || d.viewport_width <= 0.0
+        || d.viewport_height <= 0.0
+    {
+        return;
+    }
+    if PAUSE_PAGE_VISIBLE.load(Ordering::Acquire) {
+        unsafe { draw_and_update_pause_page(d) };
+    }
+    if update_check::has_pending_vise() {
+        unsafe {
+            tick_and_draw_toast(
+                d,
+                update_check::peek_pending_vise(),
+                &VISE_TOAST_STATE,
+                update_check::clear_pending_vise,
+                0,
+                1,
+                (0.96, 0.68, 0.22),
+            );
+        }
+    }
+    if update_check::has_pending_mod() {
+        unsafe {
+            tick_and_draw_toast(
+                d,
+                update_check::peek_pending_mod(),
+                &TOAST_STATE,
+                update_check::clear_pending_mod,
+                1,
+                5,
+                (0.55, 0.36, 0.96),
+            );
+        }
     }
 }
 
@@ -1668,10 +1927,7 @@ fn maybe_show_update_hint(dt: f64) {
         emit_log(
             Some(host as usize),
             VISE_LOG_INFO,
-            &format!(
-                "NativeFirstPerson: showed in-game update hint (v{})",
-                notice.latest
-            ),
+            &format!("NativeFirstPerson: showed in-game {}", notice.log_summary()),
         );
         return;
     }
@@ -1905,6 +2161,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
     }
     PAUSE_PAGE_OPEN.store(false, Ordering::Release);
     *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *VISE_TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
     *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
     if let Some(pause_handle) = session.pause_entry {

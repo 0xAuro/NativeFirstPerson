@@ -1,6 +1,7 @@
 //! Lightweight background update check via GitHub Releases redirect (`HEAD /releases/latest`).
 
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
 
@@ -10,47 +11,334 @@ const REPO_HOST: &str = "github.com";
 const LATEST_RELEASE_PATH: &str = "/0xAuro/NativeFirstPerson/releases/latest";
 const TIMEOUT_MS: i32 = 3000;
 
+/// Minimum recommended VISE version for this release.
+/// Bump this constant per release (v0.9.1 includes pause row routing fixes and ABI 1.10 #342 polish).
+pub const MIN_VISE_VERSION: &str = "0.9.1";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateNotice {
-    pub current: String,
-    pub latest: String,
+pub enum UpdateNotice {
+    ModUpdate { current: String, latest: String },
+    OutdatedVise { installed: String, minimum: String },
 }
 
 impl UpdateNotice {
     pub fn hint_title(&self) -> &'static str {
-        "NativeFirstPerson Update"
+        match self {
+            UpdateNotice::ModUpdate { .. } => "NativeFirstPerson Update",
+            UpdateNotice::OutdatedVise { .. } => "VISE Update Recommended",
+        }
+    }
+
+    pub fn toast_lines(&self) -> (String, &'static str) {
+        match self {
+            UpdateNotice::ModUpdate { current, latest } => (
+                format!("v{latest} available (installed: v{current})"),
+                "Download the latest release on GitHub",
+            ),
+            UpdateNotice::OutdatedVise { installed, minimum } => (
+                format!("Installed VISE v{installed} is below v{minimum}"),
+                "Update VISE to avoid bugs (warn_outdated_vise = false hides)",
+            ),
+        }
+    }
+
+    pub fn log_summary(&self) -> String {
+        match self {
+            UpdateNotice::ModUpdate { latest, .. } => format!("update hint (v{latest})"),
+            UpdateNotice::OutdatedVise { installed, minimum } => {
+                format!("outdated VISE warning (v{installed} < v{minimum})")
+            }
+        }
     }
 
     pub fn hint_body(&self) -> String {
-        format!(
-            "v{} is available (installed: v{}). Download the latest release on GitHub.",
-            self.latest, self.current
-        )
+        match self {
+            UpdateNotice::ModUpdate { current, latest } => format!(
+                "v{latest} is available (installed: v{current}). Download the latest release on GitHub."
+            ),
+            UpdateNotice::OutdatedVise { installed, minimum } => format!(
+                "Installed VISE v{installed} is below v{minimum}. Update VISE to avoid bugs. Set warn_outdated_vise = false in NativeFirstPerson.ini to hide."
+            ),
+        }
     }
 }
 
-static PENDING: Mutex<Option<UpdateNotice>> = Mutex::new(None);
-static HAS_PENDING: AtomicBool = AtomicBool::new(false);
+static PENDING_MOD: Mutex<Option<UpdateNotice>> = Mutex::new(None);
+static HAS_PENDING_MOD: AtomicBool = AtomicBool::new(false);
+static PENDING_VISE: Mutex<Option<UpdateNotice>> = Mutex::new(None);
+static HAS_PENDING_VISE: AtomicBool = AtomicBool::new(false);
+
+pub fn has_pending_mod() -> bool {
+    HAS_PENDING_MOD.load(Ordering::Acquire)
+}
+
+pub fn peek_pending_mod() -> Option<UpdateNotice> {
+    if !has_pending_mod() {
+        return None;
+    }
+    PENDING_MOD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn clear_pending_mod() {
+    *PENDING_MOD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    HAS_PENDING_MOD.store(false, Ordering::Release);
+}
+
+fn set_pending_mod(notice: UpdateNotice) {
+    *PENDING_MOD.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice);
+    HAS_PENDING_MOD.store(true, Ordering::Release);
+}
+
+pub fn has_pending_vise() -> bool {
+    HAS_PENDING_VISE.load(Ordering::Acquire)
+}
+
+pub fn peek_pending_vise() -> Option<UpdateNotice> {
+    if !has_pending_vise() {
+        return None;
+    }
+    PENDING_VISE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn clear_pending_vise() {
+    *PENDING_VISE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    HAS_PENDING_VISE.store(false, Ordering::Release);
+}
+
+fn set_pending_vise(notice: UpdateNotice) {
+    *PENDING_VISE.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice);
+    HAS_PENDING_VISE.store(true, Ordering::Release);
+}
 
 pub fn has_pending() -> bool {
-    HAS_PENDING.load(Ordering::Acquire)
+    has_pending_vise() || has_pending_mod()
 }
 
 pub fn peek_pending() -> Option<UpdateNotice> {
-    if !has_pending() {
-        return None;
-    }
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    peek_pending_vise().or_else(peek_pending_mod)
 }
 
 pub fn clear_pending() {
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    HAS_PENDING.store(false, Ordering::Release);
+    if has_pending_vise() {
+        clear_pending_vise();
+    } else {
+        clear_pending_mod();
+    }
 }
 
-fn set_pending(notice: UpdateNotice) {
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice);
-    HAS_PENDING.store(true, Ordering::Release);
+/// Extracts a top-level (brace depth 1) string field from a JSON object without external dependencies.
+pub(crate) fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+    let read_str = |idx: &mut usize| -> Option<String> {
+        if *idx >= bytes.len() || bytes[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        let mut out = String::new();
+        while *idx < bytes.len() {
+            let b = bytes[*idx];
+            *idx += 1;
+            if b == b'\\' {
+                if *idx < bytes.len() {
+                    out.push(bytes[*idx] as char);
+                    *idx += 1;
+                }
+            } else if b == b'"' {
+                return Some(out);
+            } else {
+                out.push(b as char);
+            }
+        }
+        None
+    };
+
+    while i < bytes.len() {
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' => {
+                let s = read_str(&mut i)?;
+                skip_ws(&mut i);
+                if depth == 1 && i < bytes.len() && bytes[i] == b':' {
+                    i += 1;
+                    skip_ws(&mut i);
+                    if s == key && i < bytes.len() && bytes[i] == b'"' {
+                        return read_str(&mut i);
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn vise_manifest_candidates(plugin_dir: Option<&Path>) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = plugin_dir {
+        if let Some(parent) = dir.parent() {
+            out.push(parent.join("vise-bundle.json"));
+        }
+        out.push(dir.join("vise-bundle.json"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            out.push(parent.join("vise-bundle.json"));
+        }
+    }
+    out
+}
+
+const VISE_REQ_EVENTS: &[(&str, &str)] = &[("NFP", "NativeFirstPerson"), ("NQ", "NativeQuit")];
+
+fn register_vise_requester(short_id: &str) {
+    use std::sync::atomic::AtomicUsize;
+    static REQ_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            attrs: *const c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    let pid = unsafe { GetCurrentProcessId() };
+    let name = wide_nul(&format!("Local\\0xAuro_VISE_Req_{short_id}_{pid}"));
+    // SAFETY: valid null-terminated UTF-16 name; kept open for process lifetime.
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    if !handle.is_null() {
+        REQ_HANDLE.store(handle as usize, Ordering::Relaxed);
+    }
+}
+
+pub fn vise_requesters_line() -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenEventW(desired_access: u32, inherit_handle: i32, name: *const u16) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetCurrentProcessId() -> u32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut names = Vec::new();
+    for &(short_id, label) in VISE_REQ_EVENTS {
+        let name = wide_nul(&format!("Local\\0xAuro_VISE_Req_{short_id}_{pid}"));
+        let h = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
+        if !h.is_null() {
+            unsafe { CloseHandle(h) };
+            names.push(label);
+        }
+    }
+    if names.is_empty() {
+        names.push("NativeFirstPerson");
+    }
+    format!("Requested by: {}", names.join(", "))
+}
+
+fn claim_vise_warning_once() -> bool {
+    use std::sync::atomic::AtomicUsize;
+    static CLAIM_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            attrs: *const c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetCurrentProcessId() -> u32;
+        fn GetLastError() -> u32;
+    }
+
+    let pid = unsafe { GetCurrentProcessId() };
+    let name = wide_nul(&format!("Local\\0xAuro_VISE_Outdated_Warned_{pid}"));
+    // SAFETY: valid null-terminated UTF-16 name; winning handle stays open for process lifetime.
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return true;
+    }
+    let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if already {
+        unsafe { CloseHandle(handle) };
+        return false;
+    }
+    CLAIM_HANDLE.store(handle as usize, Ordering::Relaxed);
+    true
+}
+
+/// Checks the installed `vise-bundle.json` version against `MIN_VISE_VERSION` and queues a warning if older.
+pub fn check_vise_version(plugin_dir: Option<&Path>) {
+    if !crate::fov_sync::warn_outdated_vise_enabled() {
+        log::line("NativeFirstPerson: VISE version warning disabled (warn_outdated_vise = false)");
+        return;
+    }
+    let Some((path, json)) = vise_manifest_candidates(plugin_dir)
+        .into_iter()
+        .find_map(|p| std::fs::read_to_string(&p).ok().map(|text| (p, text)))
+    else {
+        log::line("NativeFirstPerson: vise-bundle.json not found; skipping VISE version check");
+        return;
+    };
+    let Some(installed) = extract_json_string(&json, "version") else {
+        log::line(&format!(
+            "NativeFirstPerson: could not read version from {}",
+            path.display()
+        ));
+        return;
+    };
+    if is_newer(MIN_VISE_VERSION, &installed) {
+        register_vise_requester("NFP");
+        if claim_vise_warning_once() {
+            log::line(&format!(
+                "NativeFirstPerson: installed VISE v{installed} is older than minimum v{MIN_VISE_VERSION}"
+            ));
+            set_pending_vise(UpdateNotice::OutdatedVise {
+                installed,
+                minimum: MIN_VISE_VERSION.to_string(),
+            });
+        } else {
+            log::line(&format!(
+                "NativeFirstPerson: installed VISE v{installed} < v{MIN_VISE_VERSION} (warning already claimed by another 0xAuro plugin)"
+            ));
+        }
+    } else {
+        log::line(&format!(
+            "NativeFirstPerson: installed VISE v{installed} meets minimum v{MIN_VISE_VERSION}"
+        ));
+    }
 }
 
 /// Parses `vX.Y.Z` or `X.Y.Z` (ignoring optional `-prerelease`/`+build` suffixes).
@@ -231,7 +519,7 @@ pub fn start_async_if_enabled() {
                     log::line(&format!(
                         "NativeFirstPerson: update available: v{latest} (installed: v{current})"
                     ));
-                    set_pending(UpdateNotice {
+                    set_pending_mod(UpdateNotice::ModUpdate {
                         current: current.to_string(),
                         latest,
                     });
@@ -286,7 +574,7 @@ mod tests {
 
     #[test]
     fn notice_hint_text_fits_vise_255_byte_limit() {
-        let notice = UpdateNotice {
+        let notice = UpdateNotice::ModUpdate {
             current: "0.1.1".to_string(),
             latest: "0.2.0".to_string(),
         };
@@ -294,5 +582,23 @@ mod tests {
         assert!(notice.hint_body().len() <= 255);
         assert!(notice.hint_body().contains("v0.2.0"));
         assert!(notice.hint_body().contains("v0.1.1"));
+    }
+
+    #[test]
+    fn extracts_version_from_vise_bundle_json() {
+        let json = r#"{ "bundled_kerosene": { "version": "v0.12.1-alpha" }, "schema": "vise.bundle_manifest.v1", "version": "0.8.0", "abi": "1.1" }"#;
+        assert_eq!(
+            extract_json_string(json, "version").as_deref(),
+            Some("0.8.0")
+        );
+        assert!(is_newer("0.9.1", "0.8.0"));
+        assert!(!is_newer("0.8.0", "0.8.0"));
+        assert!(!is_newer("0.8.0", "0.9.0"));
+        let warn = UpdateNotice::OutdatedVise {
+            installed: "0.7.1".to_string(),
+            minimum: "0.8.0".to_string(),
+        };
+        assert_eq!(warn.hint_title(), "VISE Update Recommended");
+        assert!(warn.hint_body().contains("warn_outdated_vise = false"));
     }
 }

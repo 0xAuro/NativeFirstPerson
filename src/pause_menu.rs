@@ -10,18 +10,20 @@ use crate::fov_sync::{self, DEFAULT_IN_VEHICLE, DEFAULT_ON_FOOT, FOV_MAX, FOV_MI
 pub enum MenuRow {
     OnFootFov = 0,
     InVehicleFov = 1,
-    UpdateAlerts = 2,
-    ResetDefaults = 3,
+    ThirdPersonFov = 2,
+    UpdateAlerts = 3,
+    ResetDefaults = 4,
 }
 
 impl MenuRow {
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 5;
 
     pub fn from_index(idx: usize) -> Self {
         match idx % Self::COUNT {
             0 => Self::OnFootFov,
             1 => Self::InVehicleFov,
-            2 => Self::UpdateAlerts,
+            2 => Self::ThirdPersonFov,
+            3 => Self::UpdateAlerts,
             _ => Self::ResetDefaults,
         }
     }
@@ -43,6 +45,7 @@ pub struct PausePageState {
     pub selected: usize,
     pub foot_slot: u8,
     pub vehicle_slot: u8,
+    pub third_person_slot: u8,
     pub check_updates: bool,
     pub dirty_fov: bool,
     pub dirty_updates: bool,
@@ -56,6 +59,7 @@ impl PausePageState {
             selected: 0,
             foot_slot: 0,
             vehicle_slot: 0,
+            third_person_slot: 0,
             check_updates: true,
             dirty_fov: false,
             dirty_updates: false,
@@ -63,11 +67,18 @@ impl PausePageState {
         }
     }
 
-    pub fn open_with(&mut self, foot_slot: u8, vehicle_slot: u8, check_updates: bool) {
+    pub fn open_with(
+        &mut self,
+        foot_slot: u8,
+        vehicle_slot: u8,
+        third_person_slot: u8,
+        check_updates: bool,
+    ) {
         self.open = true;
         self.selected = 0;
         self.foot_slot = foot_slot;
         self.vehicle_slot = vehicle_slot;
+        self.third_person_slot = third_person_slot;
         self.check_updates = check_updates;
         self.dirty_fov = false;
         self.dirty_updates = false;
@@ -109,6 +120,13 @@ impl PausePageState {
                         self.dirty_fov = true;
                     }
                 }
+                MenuRow::ThirdPersonFov => {
+                    let next = step_slot_down(self.third_person_slot, step);
+                    if next != self.third_person_slot {
+                        self.third_person_slot = next;
+                        self.dirty_fov = true;
+                    }
+                }
                 MenuRow::UpdateAlerts => {
                     self.check_updates = !self.check_updates;
                     self.dirty_updates = true;
@@ -130,6 +148,13 @@ impl PausePageState {
                         self.dirty_fov = true;
                     }
                 }
+                MenuRow::ThirdPersonFov => {
+                    let next = step_slot_up(self.third_person_slot, step);
+                    if next != self.third_person_slot {
+                        self.third_person_slot = next;
+                        self.dirty_fov = true;
+                    }
+                }
                 MenuRow::UpdateAlerts => {
                     self.check_updates = !self.check_updates;
                     self.dirty_updates = true;
@@ -142,13 +167,15 @@ impl PausePageState {
                     self.dirty_updates = true;
                 }
                 MenuRow::ResetDefaults => {
-                    if self.foot_slot != 0 || self.vehicle_slot != 0 {
+                    if self.foot_slot != 0 || self.vehicle_slot != 0 || self.third_person_slot != 0
+                    {
                         self.foot_slot = 0;
                         self.vehicle_slot = 0;
+                        self.third_person_slot = 0;
                         self.dirty_fov = true;
                     }
                 }
-                MenuRow::OnFootFov | MenuRow::InVehicleFov => {}
+                MenuRow::OnFootFov | MenuRow::InVehicleFov | MenuRow::ThirdPersonFov => {}
             },
             MenuAction::Back => {
                 self.close_requested = true;
@@ -158,7 +185,7 @@ impl PausePageState {
 
     pub fn flush_to_config(&mut self) {
         if self.dirty_fov {
-            fov_sync::set_fov_slots(self.foot_slot, self.vehicle_slot);
+            fov_sync::set_fov_slots(self.foot_slot, self.vehicle_slot, self.third_person_slot);
             self.dirty_fov = false;
         }
         if self.dirty_updates {
@@ -893,7 +920,7 @@ mod tests {
     #[test]
     fn pause_page_navigation_adjust_and_reset() {
         let mut st = PausePageState::new();
-        st.open_with(90, 100, true);
+        st.open_with(90, 100, 0, true);
         assert_eq!(st.selected_row(), MenuRow::OnFootFov);
 
         st.apply(MenuAction::Right(5));
@@ -906,6 +933,11 @@ mod tests {
         assert_eq!(st.vehicle_slot, 90);
 
         st.apply(MenuAction::Down);
+        assert_eq!(st.selected_row(), MenuRow::ThirdPersonFov);
+        st.apply(MenuAction::Right(1));
+        assert_eq!(st.third_person_slot, FOV_MIN);
+
+        st.apply(MenuAction::Down);
         assert_eq!(st.selected_row(), MenuRow::UpdateAlerts);
         st.apply(MenuAction::Accept);
         assert!(!st.check_updates);
@@ -916,6 +948,7 @@ mod tests {
         st.apply(MenuAction::Accept);
         assert_eq!(st.foot_slot, 0);
         assert_eq!(st.vehicle_slot, 0);
+        assert_eq!(st.third_person_slot, 0);
 
         st.apply(MenuAction::Back);
         assert!(st.close_requested);
