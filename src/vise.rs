@@ -733,25 +733,9 @@ unsafe fn draw_vice_backdrop(d: &ViseDrawApi, alpha: f32) {
         alpha,
         VISE_GRADIENT_VERTICAL,
     ) {
-        let _ = try_draw_gradient(
-            d,
-            vw * 0.35,
-            0.0,
-            vw * 0.65,
-            vh * 0.72,
-            0.62,
-            0.31,
-            0.56,
-            0.0,
-            0.62,
-            0.31,
-            0.56,
-            0.22 * alpha,
-            VISE_GRADIENT_HORIZONTAL,
-        );
         return;
     }
-    const BANDS: usize = 64;
+    const BANDS: usize = 128;
     for i in 0..BANDS {
         let y0 = ((i as f32) * vh / (BANDS as f32)).round();
         let y1 = (((i + 1) as f32) * vh / (BANDS as f32)).round();
