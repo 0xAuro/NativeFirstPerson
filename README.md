@@ -38,7 +38,7 @@ GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships 
 - Windows 10 or 11 x64
 - A supported title build (hooks target the base image directly, so it works on **any port/runtime** with VISE — such as [vodka](https://github.com/skuza-oss/vodka) and other compatible hosts — that does not already include larp PR `#2767`)
 - Not needed on upstream **larp** (which already ships this feature natively; if loaded there, byte prechecks safely disable the plugin instead of conflicting)
-- [VISE loader](https://github.com/letilav0/VISE) installed with a working `plugins/` folder
+- [VISE loader](https://github.com/letilav0/VISE) (`v0.9.1+` recommended) installed with a working `plugins/` folder
 
 ## Quick start
 
