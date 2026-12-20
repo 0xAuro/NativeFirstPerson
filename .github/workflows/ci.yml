@@ -28,7 +28,7 @@ jobs:
           set -euo pipefail
           P1="g""ta[[:space:]_-]*(vi|6|v)|grand[[:space:]]+theft|rock""star|take-two|vice[[:space:]_-]+city|leo""nida|cyber""leek"
           P2="[A-Za-z]:\\\\Users\\\\|/Users/[A-Za-z0-9._-]+/"
-          if git grep -inE "(${P1}|${P2})" -- ':!LICENSE' ':!assets/*' ':!docs/portwatch/*' ':!.github/workflows/ci.yml'; then
+          if git grep -inE "(${P1}|${P2})" -- ':!LICENSE' ':!assets/*' ':!.github/workflows/ci.yml'; then
             echo "::error::Found disallowed game-title/trademark reference or local user path (PII) above."
             exit 1
           fi

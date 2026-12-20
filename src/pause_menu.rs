@@ -540,6 +540,38 @@ const PAD_A: u16 = 0x1000;
 const PAD_B: u16 = 0x2000;
 const STICK_DEADZONE: i16 = 16000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GamepadKind {
+    Xbox = 0,
+    PlayStation = 1,
+    Nintendo = 2,
+}
+
+impl GamepadKind {
+    pub fn from_sdl_type(sdl_type: i32) -> Self {
+        match sdl_type {
+            4..=6 => Self::PlayStation,
+            7..=10 => Self::Nintendo,
+            _ => Self::Xbox,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PlayStation,
+            2 => Self::Nintendo,
+            _ => Self::Xbox,
+        }
+    }
+}
+
+static LAST_GAMEPAD_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn last_gamepad_kind() -> GamepadKind {
+    GamepadKind::from_u8(LAST_GAMEPAD_KIND.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 #[derive(Clone, Copy)]
 struct Sdl3PadApi {
     get_gamepads: unsafe extern "C" fn(*mut i32) -> *mut u32,
@@ -548,6 +580,7 @@ struct Sdl3PadApi {
     close_gamepad: unsafe extern "C" fn(*mut c_void),
     get_button: unsafe extern "C" fn(*mut c_void, i32) -> bool,
     get_axis: unsafe extern "C" fn(*mut c_void, i32) -> i16,
+    get_type: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     sdl_free: unsafe extern "C" fn(*mut c_void),
 }
 
@@ -570,6 +603,7 @@ fn resolve_sdl3_pad_api() -> Option<Sdl3PadApi> {
             let p_close = GetProcAddress(h, c"SDL_CloseGamepad".as_ptr().cast())?;
             let p_btn = GetProcAddress(h, c"SDL_GetGamepadButton".as_ptr().cast())?;
             let p_axis = GetProcAddress(h, c"SDL_GetGamepadAxis".as_ptr().cast())?;
+            let p_type = GetProcAddress(h, c"SDL_GetGamepadType".as_ptr().cast());
             let p_free = GetProcAddress(h, c"SDL_free".as_ptr().cast())?;
             Some(Sdl3PadApi {
                 get_gamepads: std::mem::transmute::<
@@ -596,6 +630,12 @@ fn resolve_sdl3_pad_api() -> Option<Sdl3PadApi> {
                     unsafe extern "system" fn() -> isize,
                     unsafe extern "C" fn(*mut c_void, i32) -> i16,
                 >(p_axis),
+                get_type: p_type.map(|f| {
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "C" fn(*mut c_void) -> i32,
+                    >(f)
+                }),
                 sdl_free: std::mem::transmute::<
                     unsafe extern "system" fn() -> isize,
                     unsafe extern "C" fn(*mut c_void),
@@ -605,9 +645,9 @@ fn resolve_sdl3_pad_api() -> Option<Sdl3PadApi> {
     })
 }
 
-fn poll_sdl3_mask() -> u16 {
+fn poll_sdl3_mask() -> (u16, bool) {
     let Some(api) = resolve_sdl3_pad_api() else {
-        return 0;
+        return (0, false);
     };
     let mut count = 0i32;
     let ids = unsafe { (api.get_gamepads)(&mut count) };
@@ -615,11 +655,11 @@ fn poll_sdl3_mask() -> u16 {
         if !ids.is_null() {
             unsafe { (api.sdl_free)(ids.cast::<c_void>()) };
         }
-        return 0;
+        return (0, false);
     }
     let slice = unsafe { std::slice::from_raw_parts(ids, count as usize) };
     let mut mask = 0u16;
-    for &id in slice {
+    for (idx, &id) in slice.iter().enumerate() {
         let existing = unsafe { (api.get_gamepad_from_id)(id) };
         let (pad, owned) = if !existing.is_null() {
             (existing, false)
@@ -631,53 +671,61 @@ fn poll_sdl3_mask() -> u16 {
             (opened, true)
         };
         unsafe {
+            let mut pad_mask = 0u16;
             // SDL3 SDL_GamepadButton values:
-            // 0=SOUTH(A), 1=EAST(B), 9=LEFT_SHOULDER(LB), 10=RIGHT_SHOULDER(RB),
+            // 0=SOUTH, 1=EAST, 9=LEFT_SHOULDER, 10=RIGHT_SHOULDER,
             // 11=DPAD_UP, 12=DPAD_DOWN, 13=DPAD_LEFT, 14=DPAD_RIGHT.
             if (api.get_button)(pad, 0) {
-                mask |= PAD_A;
+                pad_mask |= PAD_A;
             }
             if (api.get_button)(pad, 1) {
-                mask |= PAD_B;
+                pad_mask |= PAD_B;
             }
             if (api.get_button)(pad, 9) {
-                mask |= PAD_LB;
+                pad_mask |= PAD_LB;
             }
             if (api.get_button)(pad, 10) {
-                mask |= PAD_RB;
+                pad_mask |= PAD_RB;
             }
             if (api.get_button)(pad, 11) {
-                mask |= PAD_UP;
+                pad_mask |= PAD_UP;
             }
             if (api.get_button)(pad, 12) {
-                mask |= PAD_DOWN;
+                pad_mask |= PAD_DOWN;
             }
             if (api.get_button)(pad, 13) {
-                mask |= PAD_LEFT;
+                pad_mask |= PAD_LEFT;
             }
             if (api.get_button)(pad, 14) {
-                mask |= PAD_RIGHT;
+                pad_mask |= PAD_RIGHT;
             }
             // SDL3 axes: 0=LEFTX, 1=LEFTY (negative is UP, positive is DOWN).
             let lx = (api.get_axis)(pad, 0);
             let ly = (api.get_axis)(pad, 1);
             if ly < -STICK_DEADZONE {
-                mask |= PAD_UP;
+                pad_mask |= PAD_UP;
             } else if ly > STICK_DEADZONE {
-                mask |= PAD_DOWN;
+                pad_mask |= PAD_DOWN;
             }
             if lx < -STICK_DEADZONE {
-                mask |= PAD_LEFT;
+                pad_mask |= PAD_LEFT;
             } else if lx > STICK_DEADZONE {
-                mask |= PAD_RIGHT;
+                pad_mask |= PAD_RIGHT;
             }
+            if let Some(get_type) = api.get_type {
+                if pad_mask != 0 || idx == 0 {
+                    let kind = GamepadKind::from_sdl_type(get_type(pad));
+                    LAST_GAMEPAD_KIND.store(kind as u8, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            mask |= pad_mask;
             if owned {
                 (api.close_gamepad)(pad);
             }
         }
     }
     unsafe { (api.sdl_free)(ids.cast::<c_void>()) };
-    mask
+    (mask, true)
 }
 
 fn poll_xinput_mask() -> (u16, bool) {
@@ -709,17 +757,46 @@ fn poll_xinput_mask() -> (u16, bool) {
 }
 
 pub fn any_gamepad_connected() -> bool {
-    if let Some(api) = resolve_sdl3_pad_api() {
-        let mut count: i32 = 0;
-        let ids = unsafe { (api.get_gamepads)(&mut count) };
-        if !ids.is_null() {
-            unsafe { (api.sdl_free)(ids.cast::<c_void>()) };
-        }
-        if count > 0 {
+    if poll_sdl3_mask().1 {
+        return true;
+    }
+    let (_, sony_connected) = crate::sony_hid::buttons();
+    if sony_connected {
+        LAST_GAMEPAD_KIND.store(
+            GamepadKind::PlayStation as u8,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        return true;
+    }
+    if poll_xinput_mask().1 {
+        LAST_GAMEPAD_KIND.store(
+            GamepadKind::Xbox as u8,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        return true;
+    }
+    false
+}
+
+pub fn is_back_input_held() -> bool {
+    if (poll_sdl3_mask().0 & PAD_B) != 0 {
+        return true;
+    }
+    if (crate::sony_hid::buttons().0 & PAD_B) != 0 {
+        return true;
+    }
+    if (poll_xinput_mask().0 & PAD_B) != 0 {
+        return true;
+    }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    unsafe {
+        if (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(0x08) as u16 & 0x8000) != 0
+        {
             return true;
         }
     }
-    poll_xinput_mask().1
+    false
 }
 
 /// Edge-triggered + auto-repeat SDL3/XInput poller used while the pause settings page is open.
@@ -746,10 +823,22 @@ impl GamepadPoller {
     }
 
     pub fn poll(&mut self) -> Option<MenuAction> {
-        let sdl_mask = poll_sdl3_mask();
+        let (sdl_mask, sdl_connected) = poll_sdl3_mask();
         let (xi_mask, xi_connected) = poll_xinput_mask();
-        let mut mask = sdl_mask | xi_mask;
-        if resolve_sdl3_pad_api().is_none() && !xi_connected {
+        let (sony_mask, sony_connected) = crate::sony_hid::buttons();
+        if sony_mask != 0 || (sony_connected && !sdl_connected && !xi_connected) {
+            LAST_GAMEPAD_KIND.store(
+                GamepadKind::PlayStation as u8,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        } else if xi_mask != 0 && sdl_mask == 0 {
+            LAST_GAMEPAD_KIND.store(
+                GamepadKind::Xbox as u8,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let mut mask = sdl_mask | xi_mask | sony_mask;
+        if !sdl_connected && !xi_connected && !sony_connected {
             mask |= poll_winmm_mask();
         }
 

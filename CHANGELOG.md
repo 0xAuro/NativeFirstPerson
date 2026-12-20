@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-20
+
+### Changed
+- Polished the Pause Menu settings page to match the native Settings UI proportions, warm plum-magenta backdrop gradient, grouped section headers (`FIELD OF VIEW` and `GENERAL`), rounded pill toggle switch, thin native sliders, and circular gamepad footer badges.
+
+### Fixed
+- Held Pause Menu page ownership until Back (`B` / `Esc` / `Backspace`) is released and settled so a slightly held press cannot leak through and close the entire Pause Menu.
+
 ## [0.3.1] - 2026-12-20
 
 ### Added

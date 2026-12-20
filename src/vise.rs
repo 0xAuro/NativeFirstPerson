@@ -17,6 +17,7 @@ extern "system" {
     ) -> HANDLE;
 }
 
+use crate::button_icons::{self, IconId};
 use crate::fov_sync;
 use crate::hooks;
 use crate::log;
@@ -60,8 +61,10 @@ const UPDATE_HINT_MAX_ATTEMPTS: u32 = 10;
 const TOAST_TOTAL_S: f32 = 30.0;
 const TOAST_FADE_IN_S: f32 = 0.35;
 const TOAST_FADE_OUT_S: f32 = 0.60;
-const PAUSE_FADE_IN_S: f32 = 0.18;
+const PAUSE_FADE_IN_S: f32 = 0.16;
 const PAUSE_FADE_OUT_S: f32 = 0.16;
+const BACK_RELEASE_SETTLE_S: f32 = 0.08;
+const BACK_RELEASE_MAX_WAIT_S: f32 = 0.65;
 /// Script `on_tick` pauses while the native Pause Menu is open, but keeps firing every frame
 /// during live gameplay (including when the in-game phone is open). Require at least this much
 /// silence from `on_tick` before accepting a pause-entry selection so non-pause UI lists (like
@@ -136,8 +139,94 @@ struct ViseDrawApi {
     >,
     measure_text_px:
         Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32)>,
-    // ABI 1.10: present when size >= offset_of!(ViseDrawApi, draw_rect_gradient) + 8.
+    // ABI 1.10: present when size >= offset_of!(ViseDrawApi, destroy_canvas) + 8.
     draw_rect_gradient: Option<ViseDrawRectGradientFn>,
+    #[allow(dead_code)]
+    push_clip_rect: Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32)>,
+    #[allow(dead_code)]
+    pop_clip_rect: Option<unsafe extern "C" fn(*mut c_void)>,
+    create_canvas: Option<button_icons::CreateCanvasFn>,
+    update_canvas: Option<button_icons::UpdateCanvasFn>,
+    draw_canvas: Option<button_icons::DrawCanvasFn>,
+    destroy_canvas: Option<button_icons::DestroyCanvasFn>,
+}
+
+fn has_abi_110_canvas(draw: &ViseDrawApi) -> bool {
+    let min_size = std::mem::offset_of!(ViseDrawApi, destroy_canvas) + std::mem::size_of::<usize>();
+    (draw.size as usize) >= min_size
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_draw_icon(
+    d: &ViseDrawApi,
+    id: IconId,
+    x: f32,
+    y: f32,
+    size: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> bool {
+    if !has_abi_110_canvas(d) {
+        return false;
+    }
+    unsafe {
+        button_icons::draw_icon(
+            d.ctx,
+            d.create_canvas,
+            d.update_canvas,
+            d.draw_canvas,
+            d.destroy_canvas,
+            id,
+            x,
+            y,
+            size,
+            r,
+            g,
+            b,
+            a,
+        )
+    }
+}
+
+fn icon_for_single(keycap: &str, is_pad: bool, kind: pause_menu::GamepadKind) -> Option<IconId> {
+    if !is_pad {
+        return match keycap {
+            "Esc" => Some(IconId::KeyEsc),
+            "Enter" => Some(IconId::KeyEnter),
+            "Shift" => Some(IconId::KeyShift),
+            "Arrows" => Some(IconId::KeyArrows),
+            "DPAD_LR" => Some(IconId::KeyArrowsLr),
+            _ => None,
+        };
+    }
+    match kind {
+        pause_menu::GamepadKind::PlayStation => match keycap {
+            "X" => Some(IconId::PsCross),
+            "O" => Some(IconId::PsCircle),
+            "L1" => Some(IconId::PsL1),
+            "R1" => Some(IconId::PsR1),
+            "DPAD_LR" => Some(IconId::PsDpadLr),
+            _ => None,
+        },
+        pause_menu::GamepadKind::Nintendo => match keycap {
+            "A" => Some(IconId::SwitchA),
+            "B" => Some(IconId::SwitchB),
+            "L" => Some(IconId::SwitchL),
+            "R" => Some(IconId::SwitchR),
+            "DPAD_LR" => Some(IconId::SwitchDpadLr),
+            _ => None,
+        },
+        pause_menu::GamepadKind::Xbox => match keycap {
+            "A" => Some(IconId::XboxA),
+            "B" => Some(IconId::XboxB),
+            "LB" => Some(IconId::XboxLb),
+            "RB" => Some(IconId::XboxRb),
+            "DPAD_LR" => Some(IconId::XboxDpadLr),
+            _ => None,
+        },
+    }
 }
 
 /// Draws a hardware linear gradient when the VISE host exposes ABI 1.10 `draw_rect_gradient`.
@@ -309,6 +398,7 @@ enum PauseAnim {
     FadingIn(Instant),
     FadingOut {
         started: Instant,
+        back_released_at: Option<Instant>,
         snapshot: PausePageState,
     },
 }
@@ -707,14 +797,13 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Draws a smooth vertical plum-purple gradient backdrop using VISE ABI 1.10
-/// `draw_rect_gradient` when available (1 GPU draw call), with a 128-slice fallback on older hosts.
+/// Draws a smooth warm plum-magenta backdrop using VISE ABI 1.10 `draw_rect_gradient`
+/// when available, with a banded fallback on older hosts.
 unsafe fn draw_vice_backdrop(d: &ViseDrawApi, alpha: f32) {
     let vw = d.viewport_width;
     let vh = d.viewport_height;
-    // Top (#4D2456) -> bottom (#231331), fully opaque when alpha == 1.0
-    let (r0, g0, b0) = (0.302f32, 0.141f32, 0.337f32);
-    let (r1, g1, b1) = (0.137f32, 0.075f32, 0.192f32);
+    let (r0, g0, b0) = (0.486f32, 0.255f32, 0.467f32); // #7C4177
+    let (r1, g1, b1) = (0.298f32, 0.149f32, 0.341f32); // #4C2657
     if try_draw_gradient(
         d,
         0.0,
@@ -749,12 +838,133 @@ unsafe fn draw_vice_backdrop(d: &ViseDrawApi, alpha: f32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_toggle_pill(
+    d: &ViseDrawApi,
+    right_x: f32,
+    ry: f32,
+    row_h: f32,
+    on: bool,
+    selected: bool,
+    s: f32,
+    alpha: f32,
+) {
+    let pill_w = (48.0 * s).round();
+    let pill_h = (24.0 * s).round();
+    let pill_x = (right_x - pill_w).round();
+    let pill_y = (ry + (row_h - pill_h) * 0.5).round();
+    let pill_r = pill_h * 0.5;
+
+    if on {
+        (d.draw_rect)(
+            d.ctx,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            0.937,
+            0.459,
+            0.663,
+            0.96 * alpha,
+            pill_r,
+        );
+        let (or, og, ob) = if selected {
+            (0.16, 0.11, 0.22)
+        } else {
+            (1.0, 0.94, 0.98)
+        };
+        (d.draw_rect_outline)(
+            d.ctx,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            or,
+            og,
+            ob,
+            0.55 * alpha,
+            pill_r,
+            (1.2 * s).max(1.0),
+        );
+    } else {
+        let (br, bg, bb) = if selected {
+            (0.48, 0.42, 0.52)
+        } else {
+            (0.31, 0.22, 0.36)
+        };
+        (d.draw_rect)(
+            d.ctx,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            br,
+            bg,
+            bb,
+            0.65 * alpha,
+            pill_r,
+        );
+        let (or, og, ob, oa) = if selected {
+            (0.18, 0.14, 0.24, 0.65)
+        } else {
+            (0.92, 0.88, 0.96, 0.52)
+        };
+        (d.draw_rect_outline)(
+            d.ctx,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            or,
+            og,
+            ob,
+            oa * alpha,
+            pill_r,
+            (1.2 * s).max(1.0),
+        );
+    }
+
+    let knob_d = (18.0 * s).round();
+    let knob_pad = ((pill_h - knob_d) * 0.5).round();
+    let knob_x = if on {
+        pill_x + pill_w - knob_d - knob_pad
+    } else {
+        pill_x + knob_pad
+    };
+    let knob_y = pill_y + knob_pad;
+    (d.draw_rect)(
+        d.ctx,
+        knob_x,
+        knob_y,
+        knob_d,
+        knob_d,
+        0.99,
+        0.98,
+        1.0,
+        alpha,
+        knob_d * 0.5,
+    );
+    (d.draw_rect_outline)(
+        d.ctx,
+        knob_x,
+        knob_y,
+        knob_d,
+        knob_d,
+        0.16,
+        0.12,
+        0.20,
+        0.35 * alpha,
+        knob_d * 0.5,
+        1.0,
+    );
+}
+
 /// Draws the signature bright-white-to-translucent-lavender selected row gradient bar
 /// using VISE ABI 1.10 `draw_rect_gradient` when available, with a seamless slice fallback.
 unsafe fn draw_selected_row_bar(d: &ViseDrawApi, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     let sy = y.round();
     let sh = h.round();
-    let solid_w = (w * 0.38).round();
+    let solid_w = (w * 0.32).round();
     let fade_x = x.round() + solid_w;
     let fade_w = (w - solid_w).max(0.0);
     if fade_w > 0.0
@@ -764,14 +974,14 @@ unsafe fn draw_selected_row_bar(d: &ViseDrawApi, x: f32, y: f32, w: f32, h: f32,
             sy,
             fade_w,
             sh,
-            0.98,
-            0.97,
             0.99,
-            0.96 * alpha,
+            0.98,
+            1.0,
+            0.98 * alpha,
+            0.80,
             0.74,
-            0.70,
-            0.79,
-            0.42 * alpha,
+            0.84,
+            0.28 * alpha,
             VISE_GRADIENT_HORIZONTAL,
         )
     {
@@ -781,10 +991,10 @@ unsafe fn draw_selected_row_bar(d: &ViseDrawApi, x: f32, y: f32, w: f32, h: f32,
             sy,
             solid_w,
             sh,
-            0.98,
-            0.97,
             0.99,
-            0.96 * alpha,
+            0.98,
+            1.0,
+            0.98 * alpha,
             0.0,
         );
         return;
@@ -854,7 +1064,326 @@ unsafe fn draw_fading_rule(
     }
 }
 
-/// Draws a native bottom-right prompt (`LABEL [KEYCAP]`) with optional hover highlight.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_badge_glyph(
+    d: &ViseDrawApi,
+    cx: f32,
+    cy: f32,
+    cap_h: f32,
+    keycap: &str,
+    is_circle_badge: bool,
+    ps_symbols: bool,
+    kr: f32,
+    kg: f32,
+    kb: f32,
+    s: f32,
+    alpha: f32,
+) {
+    if is_circle_badge && ps_symbols {
+        if keycap == "O" {
+            let rad = (cap_h * 0.28).round();
+            (d.draw_rect_outline)(
+                d.ctx,
+                (cx - rad).round(),
+                (cy - rad).round(),
+                rad * 2.0,
+                rad * 2.0,
+                kr,
+                kg,
+                kb,
+                alpha,
+                rad,
+                (2.0 * s).max(1.5),
+            );
+            return;
+        }
+        if keycap == "X" {
+            let arm = (cap_h * 0.24).round();
+            let lw = (2.0 * s).max(1.5);
+            (d.draw_line)(
+                d.ctx,
+                cx - arm,
+                cy - arm,
+                cx + arm,
+                cy + arm,
+                kr,
+                kg,
+                kb,
+                alpha,
+                lw,
+            );
+            (d.draw_line)(
+                d.ctx,
+                cx + arm,
+                cy - arm,
+                cx - arm,
+                cy + arm,
+                kr,
+                kg,
+                kb,
+                alpha,
+                lw,
+            );
+            return;
+        }
+    }
+    let display = if keycap == "DPAD_LR" { "L/R" } else { keycap };
+    let cap_text_size = (if is_circle_badge { 13.5 } else { 12.5 }) * s;
+    draw_crisp_text(
+        d,
+        cx,
+        cy - cap_text_size * 0.5 - 0.5 * s,
+        view_of(display),
+        cap_text_size,
+        VISE_FONT_BOLD,
+        kr,
+        kg,
+        kb,
+        alpha,
+        VISE_TEXT_ALIGN_CENTER,
+    );
+}
+
+unsafe fn measure_crisp_text_w(draw: &ViseDrawApi, text: &str, size_px: f32, weight: i32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let min_size =
+        std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+    if (draw.size as usize) >= min_size {
+        if let Some(f) = draw.measure_text_px {
+            let mut w = 0.0f32;
+            let mut h = 0.0f32;
+            unsafe {
+                f(
+                    draw.ctx,
+                    view_of(text),
+                    size_px.round(),
+                    weight,
+                    &mut w,
+                    &mut h,
+                )
+            };
+            if w > 0.0 {
+                return w;
+            }
+        }
+    }
+    (text.len() as f32) * size_px * 0.52
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_inline_badge(
+    d: &ViseDrawApi,
+    x: f32,
+    line_y: f32,
+    text_size: f32,
+    keycap: &str,
+    is_circle_badge: bool,
+    ps_symbols: bool,
+    is_pad: bool,
+    kind: pause_menu::GamepadKind,
+    s: f32,
+    alpha: f32,
+) -> f32 {
+    if is_pad && matches!(keycap, "LB / RB" | "L1 / R1" | "L / R") {
+        let (left_ic, right_ic) = match kind {
+            pause_menu::GamepadKind::PlayStation => (IconId::PsL1, IconId::PsR1),
+            pause_menu::GamepadKind::Nintendo => (IconId::SwitchL, IconId::SwitchR),
+            pause_menu::GamepadKind::Xbox => (IconId::XboxLb, IconId::XboxRb),
+        };
+        let icon_sz = (24.0 * s).round();
+        let gap = (3.0 * s).round();
+        let icon_y = (line_y + (text_size - icon_sz) * 0.5 + 0.5 * s).round();
+        if try_draw_icon(
+            d,
+            left_ic,
+            x,
+            icon_y,
+            icon_sz,
+            0.98,
+            0.97,
+            1.0,
+            0.96 * alpha,
+        ) && try_draw_icon(
+            d,
+            right_ic,
+            x + icon_sz + gap,
+            icon_y,
+            icon_sz,
+            0.98,
+            0.97,
+            1.0,
+            0.96 * alpha,
+        ) {
+            return icon_sz * 2.0 + gap;
+        }
+    }
+    if let Some(icon) = icon_for_single(keycap, is_pad, kind) {
+        let icon_sz = (24.0 * s).round();
+        let icon_y = (line_y + (text_size - icon_sz) * 0.5 + 0.5 * s).round();
+        if try_draw_icon(d, icon, x, icon_y, icon_sz, 0.98, 0.97, 1.0, 0.96 * alpha) {
+            return icon_sz;
+        }
+    }
+    let cap_h = (21.0 * s).round();
+    let pad_x = if is_circle_badge {
+        0.0
+    } else {
+        (7.0 * s).round()
+    };
+    let text_w = measure_crisp_text_w(d, keycap, 12.5 * s, VISE_FONT_BOLD);
+    let cap_w = if is_circle_badge {
+        cap_h
+    } else {
+        (text_w + pad_x * 2.0).round().max(cap_h)
+    };
+    let cap_y = (line_y + (text_size - cap_h) * 0.5 + 0.5 * s).round();
+    let radius = if is_circle_badge {
+        cap_h * 0.5
+    } else {
+        4.0 * s
+    };
+    if is_circle_badge {
+        (d.draw_rect)(
+            d.ctx,
+            x.round(),
+            cap_y,
+            cap_w,
+            cap_h,
+            0.98,
+            0.97,
+            1.0,
+            0.96 * alpha,
+            radius,
+        );
+    } else {
+        (d.draw_rect_outline)(
+            d.ctx,
+            x.round(),
+            cap_y,
+            cap_w,
+            cap_h,
+            0.96,
+            0.95,
+            0.99,
+            0.80 * alpha,
+            radius,
+            (1.2 * s).max(1.0),
+        );
+    }
+    let (kr, kg, kb) = if is_circle_badge {
+        (0.10, 0.08, 0.14)
+    } else {
+        (0.96, 0.96, 0.99)
+    };
+    draw_badge_glyph(
+        d,
+        x + cap_w * 0.5,
+        cap_y + cap_h * 0.5,
+        cap_h,
+        keycap,
+        is_circle_badge,
+        ps_symbols,
+        kr,
+        kg,
+        kb,
+        s,
+        alpha,
+    );
+    cap_w
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_rich_desc_line(
+    d: &ViseDrawApi,
+    start_x: f32,
+    y: f32,
+    text: &str,
+    size_px: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    is_pad: bool,
+    kind: pause_menu::GamepadKind,
+    s: f32,
+) {
+    let mut cx = start_x;
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        if open > 0 {
+            let chunk = &rest[..open];
+            draw_crisp_text(
+                d,
+                cx,
+                y,
+                view_of(chunk),
+                size_px,
+                VISE_FONT_REGULAR,
+                r,
+                g,
+                b,
+                a,
+                VISE_TEXT_ALIGN_LEFT,
+            );
+            cx += measure_crisp_text_w(d, chunk, size_px, VISE_FONT_REGULAR);
+        }
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            rest = &rest[open..];
+            break;
+        };
+        let tok = &after_open[..close];
+        let (keycap, circle, ps) = if tok == "accept" {
+            if !is_pad {
+                ("Enter", false, false)
+            } else {
+                match kind {
+                    pause_menu::GamepadKind::PlayStation => ("X", true, true),
+                    pause_menu::GamepadKind::Nintendo => ("B", true, false),
+                    pause_menu::GamepadKind::Xbox => ("A", true, false),
+                }
+            }
+        } else if tok == "dpad_lr" {
+            ("DPAD_LR", false, false)
+        } else if tok == "fast_step" {
+            if !is_pad {
+                ("Shift", false, false)
+            } else {
+                match kind {
+                    pause_menu::GamepadKind::PlayStation => ("L1 / R1", false, false),
+                    pause_menu::GamepadKind::Nintendo => ("L / R", false, false),
+                    pause_menu::GamepadKind::Xbox => ("LB / RB", false, false),
+                }
+            }
+        } else {
+            (tok, false, false)
+        };
+        cx += 2.0 * s;
+        cx += draw_inline_badge(d, cx, y, size_px, keycap, circle, ps, is_pad, kind, s, a);
+        cx += 2.0 * s;
+        rest = &after_open[close + 1..];
+    }
+    if !rest.is_empty() {
+        draw_crisp_text(
+            d,
+            cx,
+            y,
+            view_of(rest),
+            size_px,
+            VISE_FONT_REGULAR,
+            r,
+            g,
+            b,
+            a,
+            VISE_TEXT_ALIGN_LEFT,
+        );
+    }
+}
+
+/// Draws a native bottom-right prompt (`LABEL [ICON]`) with real embedded button sprites
+/// (falling back to crisp drawn badges on VISE < ABI 1.10).
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_footer_prompt(
     d: &ViseDrawApi,
@@ -864,17 +1393,102 @@ unsafe fn draw_footer_prompt(
     label: &str,
     keycap: &str,
     keycap_w: f32,
+    is_circle_badge: bool,
+    ps_symbols: bool,
+    is_pad: bool,
+    kind: pause_menu::GamepadKind,
     hovered: bool,
     s: f32,
     alpha: f32,
 ) -> (f32, f32) {
-    let cap_h = (26.0 * s).round();
-    let cap_w = keycap_w.round();
+    let label_size = 15.0 * s;
+    let label_y = y + (h - label_size) * 0.5 - 0.5 * s;
+
+    if is_pad && matches!(keycap, "LB / RB" | "L1 / R1" | "L / R") {
+        let (left_ic, right_ic) = match kind {
+            pause_menu::GamepadKind::PlayStation => (IconId::PsL1, IconId::PsR1),
+            pause_menu::GamepadKind::Nintendo => (IconId::SwitchL, IconId::SwitchR),
+            pause_menu::GamepadKind::Xbox => (IconId::XboxLb, IconId::XboxRb),
+        };
+        let icon_sz = (28.0 * s).round();
+        let gap = (4.0 * s).round();
+        let icon_y = (y + (h - icon_sz) * 0.5).round();
+        let rx = (right_x - icon_sz).round();
+        let lx = (rx - gap - icon_sz).round();
+        if try_draw_icon(d, right_ic, rx, icon_y, icon_sz, 0.98, 0.97, 1.0, alpha)
+            && try_draw_icon(d, left_ic, lx, icon_y, icon_sz, 0.98, 0.97, 1.0, alpha)
+        {
+            let label_x = lx - 8.0 * s;
+            draw_crisp_text(
+                d,
+                label_x,
+                label_y,
+                view_of(label),
+                label_size,
+                VISE_FONT_BOLD,
+                0.98,
+                0.97,
+                1.0,
+                (if hovered { 1.0 } else { 0.92 }) * alpha,
+                VISE_TEXT_ALIGN_RIGHT,
+            );
+            let lw = measure_crisp_text_w(d, label, label_size, VISE_FONT_BOLD);
+            let left_x = label_x - lw;
+            return (left_x, right_x - left_x);
+        }
+    }
+
+    if let Some(icon) = icon_for_single(keycap, is_pad, kind) {
+        let icon_sz = (28.0 * s).round();
+        let icon_x = (right_x - icon_sz).round();
+        let icon_y = (y + (h - icon_sz) * 0.5).round();
+        if try_draw_icon(
+            d,
+            icon,
+            icon_x,
+            icon_y,
+            icon_sz,
+            0.98,
+            0.97,
+            1.0,
+            (if hovered { 1.0 } else { 0.96 }) * alpha,
+        ) {
+            let label_x = icon_x - 8.0 * s;
+            draw_crisp_text(
+                d,
+                label_x,
+                label_y,
+                view_of(label),
+                label_size,
+                VISE_FONT_BOLD,
+                0.98,
+                0.97,
+                1.0,
+                (if hovered { 1.0 } else { 0.92 }) * alpha,
+                VISE_TEXT_ALIGN_RIGHT,
+            );
+            let lw = measure_crisp_text_w(d, label, label_size, VISE_FONT_BOLD);
+            let left_x = label_x - lw;
+            return (left_x, right_x - left_x);
+        }
+    }
+
+    let cap_h = (24.0 * s).round();
+    let cap_w = if is_circle_badge {
+        cap_h
+    } else {
+        keycap_w.round()
+    };
     let cap_x = (right_x - cap_w).round();
     let cap_y = (y + (h - cap_h) * 0.5).round();
-    let label_size = 16.5 * s;
-    let label_x = cap_x - 10.0 * s;
-    let label_y = y + (h - label_size) * 0.5 - 1.0 * s;
+    let radius = if is_circle_badge {
+        cap_h * 0.5
+    } else {
+        4.0 * s
+    };
+    let label_size = 15.0 * s;
+    let label_x = cap_x - 8.0 * s;
+    let label_y = y + (h - label_size) * 0.5 - 0.5 * s;
 
     draw_crisp_text(
         d,
@@ -883,25 +1497,25 @@ unsafe fn draw_footer_prompt(
         view_of(label),
         label_size,
         VISE_FONT_BOLD,
-        0.96,
-        0.95,
-        0.99,
-        (if hovered { 1.0 } else { 0.88 }) * alpha,
+        0.98,
+        0.97,
+        1.0,
+        (if hovered { 1.0 } else { 0.92 }) * alpha,
         VISE_TEXT_ALIGN_RIGHT,
     );
 
-    if hovered {
+    if is_circle_badge || hovered {
         (d.draw_rect)(
             d.ctx,
             cap_x,
             cap_y,
             cap_w,
             cap_h,
-            0.96,
-            0.96,
-            0.99,
-            0.95 * alpha,
-            4.0 * s,
+            0.98,
+            0.97,
+            1.0,
+            0.96 * alpha,
+            radius,
         );
     } else {
         (d.draw_rect_outline)(
@@ -910,36 +1524,37 @@ unsafe fn draw_footer_prompt(
             cap_y,
             cap_w,
             cap_h,
+            0.96,
             0.95,
-            0.94,
-            0.98,
-            0.78 * alpha,
-            4.0 * s,
-            1.4 * s.max(1.0),
+            0.99,
+            0.80 * alpha,
+            radius,
+            (1.3 * s).max(1.0),
         );
     }
 
-    let cap_text_size = 13.0 * s;
-    let (kr, kg, kb) = if hovered {
+    let dark_glyph = is_circle_badge || hovered;
+    let (kr, kg, kb) = if dark_glyph {
         (0.10, 0.08, 0.14)
     } else {
         (0.96, 0.96, 0.99)
     };
-    draw_crisp_text(
+    draw_badge_glyph(
         d,
         cap_x + cap_w * 0.5,
-        cap_y + (cap_h - cap_text_size) * 0.5 - 0.5 * s,
-        view_of(keycap),
-        cap_text_size,
-        VISE_FONT_BOLD,
+        cap_y + cap_h * 0.5,
+        cap_h,
+        keycap,
+        is_circle_badge,
+        ps_symbols,
         kr,
         kg,
         kb,
+        s,
         alpha,
-        VISE_TEXT_ALIGN_CENTER,
     );
 
-    let est_label_w = (label.len() as f32) * 9.5 * s;
+    let est_label_w = (label.len() as f32) * label_size * 0.55;
     let left_x = label_x - est_label_w;
     (left_x, right_x - left_x)
 }
@@ -949,27 +1564,38 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     let vh = d.viewport_height;
     let s = (vh / 1080.0).clamp(0.75, 2.0);
 
-    // Native full-screen two-column Settings geometry
-    let margin_x = 48.0 * s;
+    // Native full-screen two-column Settings geometry (matched to 1080p native layout)
+    let margin_x = 34.0 * s;
     let left_x = margin_x;
-    let left_w = (vw * 0.485).clamp(520.0 * s, 920.0 * s);
-    let right_x = left_x + left_w + (vw * 0.09).clamp(64.0 * s, 160.0 * s);
+    let left_w = (vw * 0.485).clamp(520.0 * s, 932.0 * s);
+    let right_x = left_x + left_w + (vw * 0.105).clamp(84.0 * s, 210.0 * s);
     let right_w = (vw - right_x - margin_x).max(220.0 * s);
 
-    let section_y = 192.0 * s;
-    let rows_top_base = section_y + 42.0 * s;
-    let row_h = 56.0 * s;
+    let list_top = 152.0 * s;
+    let header_h = 38.0 * s;
+    let section_gap = 22.0 * s;
+    let row_h = 54.0 * s;
+    let row_right_x = left_x + left_w - 22.0 * s;
 
-    // Slider geometry inside left column rows (track on the right, value to its right)
-    let val_col_w = 88.0 * s;
-    let track_w = (left_w * 0.30).clamp(150.0 * s, 250.0 * s);
+    // Row Y offsets for the two sections: FIELD OF VIEW (0..=2) and GENERAL (3..=4).
+    let row_y_rel = |idx: usize| -> f32 {
+        if idx < 3 {
+            header_h + (idx as f32) * row_h
+        } else {
+            header_h + 3.0 * row_h + section_gap + header_h + ((idx - 3) as f32) * row_h
+        }
+    };
+
+    // Slider geometry inside left column rows (track on the right, value centered to its right)
+    let val_col_w = 112.0 * s;
+    let track_w = (left_w * 0.21).clamp(155.0 * s, 200.0 * s);
     let track_x = left_x + left_w - val_col_w - track_w;
 
     // Bottom-right clickable BACK prompt rect
-    let footer_h = 36.0 * s;
-    let footer_y = vh - 58.0 * s;
+    let footer_h = 34.0 * s;
+    let footer_y = vh - 52.0 * s;
     let back_right_x = vw - margin_x;
-    let back_hit_w = 148.0 * s;
+    let back_hit_w = 136.0 * s;
     let back_hit_x = back_right_x - back_hit_w;
 
     let mut back_hovered = false;
@@ -1024,7 +1650,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                     st.apply(MenuAction::Back);
                 } else if moved || just_pressed {
                     for idx in 0..MenuRow::COUNT {
-                        let ry = rows_top_base + (idx as f32) * row_h;
+                        let ry = list_top + row_y_rel(idx);
                         let in_row =
                             mx >= left_x && mx <= left_x + left_w && my >= ry && my <= ry + row_h;
                         if in_row {
@@ -1074,10 +1700,17 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
 
         if should_close {
             // Keep PAUSE_PAGE_VISIBLE true and hold pause-page ownership until fade-out finishes
-            // so the B/Esc press is swallowed by `on_pause_command` and never exits the Pause Menu.
+            // and Back/Esc is released + settled so it never exits the Pause Menu.
             PAUSE_PAGE_OPEN.store(false, Ordering::Release);
+            let now = Instant::now();
+            let back_released_at = if pause_menu::is_back_input_held() {
+                None
+            } else {
+                Some(now)
+            };
             *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::FadingOut {
-                started: Instant::now(),
+                started: now,
+                back_released_at,
                 snapshot: st,
             };
             (st, 1.0f32, 0.0f32)
@@ -1089,23 +1722,48 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                 }
                 _ => 1.0,
             };
-            (st, t, (1.0 - t) * 10.0 * s)
+            (st, t, (1.0 - t) * 8.0 * s)
         }
     } else {
-        let anim = *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner());
-        match anim {
-            PauseAnim::FadingOut { started, snapshot } => {
-                let p = started.elapsed().as_secs_f32() / PAUSE_FADE_OUT_S;
-                if p >= 1.0 {
-                    *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
+        let mut anim_guard = PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner());
+        match *anim_guard {
+            PauseAnim::FadingOut {
+                started,
+                mut back_released_at,
+                snapshot,
+            } => {
+                let now = Instant::now();
+                let elapsed = started.elapsed().as_secs_f32();
+                if pause_menu::is_back_input_held() {
+                    back_released_at = None;
+                } else if back_released_at.is_none() {
+                    back_released_at = Some(now);
+                }
+                let input_settled = back_released_at
+                    .is_some_and(|t| t.elapsed().as_secs_f32() >= BACK_RELEASE_SETTLE_S)
+                    || elapsed >= BACK_RELEASE_MAX_WAIT_S;
+                let p = elapsed / PAUSE_FADE_OUT_S;
+                if p >= 1.0 && input_settled {
+                    *anim_guard = PauseAnim::Hidden;
+                    drop(anim_guard);
                     PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
                     release_pause_page_to_host();
                     return;
                 }
+                *anim_guard = PauseAnim::FadingOut {
+                    started,
+                    back_released_at,
+                    snapshot,
+                };
+                drop(anim_guard);
+                if p >= 1.0 {
+                    return;
+                }
                 let t = 1.0 - ease_out_cubic(p);
-                (snapshot, t, (1.0 - t) * 8.0 * s)
+                (snapshot, t, (1.0 - t) * 6.0 * s)
             }
             _ => {
+                drop(anim_guard);
                 PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
                 return;
             }
@@ -1119,13 +1777,13 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     // 1. Full-screen native Settings backdrop
     draw_vice_backdrop(d, alpha);
 
-    // 2. Top-left page header & active pill tab
+    // 2. Top-left native header & crisp sharp-edged tab bar
     draw_crisp_text(
         d,
         left_x,
-        32.0 * s + y_offset * 0.4,
+        24.0 * s + y_offset * 0.4,
         view_of("NATIVE FIRST PERSON"),
-        34.0 * s,
+        25.0 * s,
         VISE_FONT_BOLD,
         0.98,
         0.97,
@@ -1134,8 +1792,8 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         VISE_TEXT_ALIGN_LEFT,
     );
 
-    let tab_y = (82.0 * s + y_offset * 0.4).round();
-    let tab_w = 104.0 * s;
+    let tab_y = (66.0 * s + y_offset * 0.4).round();
+    let tab_w = 100.0 * s;
     let tab_h = 28.0 * s;
     (d.draw_rect)(
         d.ctx,
@@ -1143,52 +1801,77 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         tab_y,
         tab_w.round(),
         tab_h.round(),
-        0.97,
-        0.96,
         0.99,
-        0.96 * alpha,
-        2.0 * s,
+        0.98,
+        1.0,
+        0.98 * alpha,
+        0.0,
     );
     draw_crisp_text(
         d,
         left_x + tab_w * 0.5,
-        tab_y + (tab_h - 15.0 * s) * 0.5 - 0.5 * s,
+        tab_y + (tab_h - 14.5 * s) * 0.5 - 0.5 * s,
         view_of("SETTINGS"),
-        15.0 * s,
+        14.5 * s,
         VISE_FONT_BOLD,
-        0.13,
-        0.08,
-        0.18,
+        0.10,
+        0.07,
+        0.14,
         alpha,
         VISE_TEXT_ALIGN_CENTER,
     );
     draw_crisp_text(
         d,
-        left_x + tab_w + 14.0 * s,
-        tab_y + (tab_h - 15.0 * s) * 0.5 - 0.5 * s,
+        left_x + tab_w + 16.0 * s,
+        tab_y + (tab_h - 14.5 * s) * 0.5 - 0.5 * s,
         view_of(concat!("v", env!("CARGO_PKG_VERSION"))),
-        15.0 * s,
+        14.5 * s,
         VISE_FONT_REGULAR,
-        0.82,
-        0.74,
-        0.88,
-        0.82 * alpha,
+        0.92,
+        0.86,
+        0.96,
+        0.80 * alpha,
         VISE_TEXT_ALIGN_LEFT,
     );
+    draw_fading_rule(
+        d,
+        left_x,
+        tab_y + tab_h + 1.0,
+        left_w * 1.1,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.18 * alpha,
+    );
 
-    // 3. Left column: section header + native rows
-    let rows_top = rows_top_base + y_offset;
+    // 3. Left column: grouped section headers + native rows
+    let fov_hdr_y = (list_top + y_offset + 6.0 * s).round();
     draw_crisp_text(
         d,
         left_x,
-        section_y + y_offset,
-        view_of("CAMERA & GENERAL"),
-        23.0 * s,
+        fov_hdr_y,
+        view_of("FIELD OF VIEW"),
+        20.5 * s,
         VISE_FONT_BOLD,
+        0.98,
         0.97,
-        0.96,
         1.0,
-        alpha,
+        0.96 * alpha,
+        VISE_TEXT_ALIGN_LEFT,
+    );
+    let gen_hdr_y = (list_top + header_h + 3.0 * row_h + section_gap + y_offset + 6.0 * s).round();
+    draw_crisp_text(
+        d,
+        left_x,
+        gen_hdr_y,
+        view_of("GENERAL"),
+        20.5 * s,
+        VISE_FONT_BOLD,
+        0.98,
+        0.97,
+        1.0,
+        0.96 * alpha,
         VISE_TEXT_ALIGN_LEFT,
     );
 
@@ -1201,7 +1884,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     ];
 
     for (idx, label) in labels.iter().enumerate() {
-        let ry = (rows_top + (idx as f32) * row_h).round();
+        let ry = (list_top + row_y_rel(idx) + y_offset).round();
         let selected = st.selected == idx;
 
         if selected {
@@ -1218,27 +1901,23 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
             1.0,
             1.0,
             1.0,
-            0.14 * alpha,
+            0.13 * alpha,
             0.0,
         );
 
         let (lr, lg, lb, la) = if selected {
-            (0.11, 0.08, 0.15, alpha)
+            (0.10, 0.07, 0.14, alpha)
         } else {
             (0.95, 0.93, 0.98, 0.90 * alpha)
         };
-        let label_size = 20.0 * s;
+        let label_size = 18.0 * s;
         draw_crisp_text(
             d,
             left_x + 18.0 * s,
             ry + (row_h - label_size) * 0.5 - 1.0 * s,
             view_of(label),
             label_size,
-            if selected {
-                VISE_FONT_BOLD
-            } else {
-                VISE_FONT_REGULAR
-            },
+            VISE_FONT_REGULAR,
             lr,
             lg,
             lb,
@@ -1263,119 +1942,109 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                     )
                 };
                 let frac = pause_menu::slot_fraction(slot);
-                let track_h = (10.0 * s).round();
+                let track_h = (8.0 * s).round();
                 let track_y = (ry + (row_h - track_h) * 0.5).round();
                 let tx = track_x.round();
                 let tw = track_w.round();
 
-                if selected {
-                    // Light bar with dark border & crisp vertical thumb (matches native selected slider)
+                (d.draw_rect)(
+                    d.ctx,
+                    tx,
+                    track_y,
+                    tw,
+                    track_h,
+                    if selected { 0.52 } else { 0.42 },
+                    if selected { 0.46 } else { 0.34 },
+                    if selected { 0.56 } else { 0.48 },
+                    0.72 * alpha,
+                    0.0,
+                );
+                if frac > 0.0 {
                     (d.draw_rect)(
                         d.ctx,
                         tx,
                         track_y,
-                        tw,
+                        (tw * frac).round(),
                         track_h,
-                        0.72,
-                        0.68,
-                        0.78,
-                        0.55 * alpha,
+                        0.933,
+                        0.467,
+                        0.659,
+                        0.96 * alpha,
                         0.0,
                     );
-                    if frac > 0.0 {
-                        (d.draw_rect)(
-                            d.ctx,
-                            tx,
-                            track_y,
-                            (tw * frac).round(),
-                            track_h,
-                            0.94,
-                            0.43,
-                            0.63,
-                            0.95 * alpha,
-                            0.0,
-                        );
-                    }
-                    (d.draw_rect_outline)(
-                        d.ctx,
-                        tx,
-                        track_y,
-                        tw,
-                        track_h,
-                        0.18,
-                        0.14,
-                        0.24,
-                        0.65 * alpha,
-                        0.0,
-                        1.0,
-                    );
-                } else {
-                    // Dark subtle trough + accent pink fill (#F06EA0)
-                    (d.draw_rect)(
-                        d.ctx,
-                        tx,
-                        track_y,
-                        tw,
-                        track_h,
-                        0.16,
-                        0.10,
-                        0.22,
-                        0.55 * alpha,
-                        0.0,
-                    );
-                    if frac > 0.0 {
-                        (d.draw_rect)(
-                            d.ctx,
-                            tx,
-                            track_y,
-                            (tw * frac).round(),
-                            track_h,
-                            0.94,
-                            0.43,
-                            0.63,
-                            0.96 * alpha,
-                            0.0,
-                        );
-                    }
                 }
+                (d.draw_rect_outline)(
+                    d.ctx,
+                    tx,
+                    track_y,
+                    tw,
+                    track_h,
+                    0.14,
+                    0.09,
+                    0.18,
+                    0.78 * alpha,
+                    0.0,
+                    1.0,
+                );
 
-                // Vertical thumb marker
-                let thumb_w = (4.0 * s).round().max(2.0);
-                let thumb_h = (18.0 * s).round();
+                // Vertical thumb needle
+                let thumb_w = (3.0 * s).round().max(2.0);
+                let thumb_h = (16.0 * s).round();
                 let thumb_x = (tx + tw * frac - thumb_w * 0.5).round();
                 let thumb_y = (ry + (row_h - thumb_h) * 0.5).round();
                 (d.draw_rect)(
                     d.ctx, thumb_x, thumb_y, thumb_w, thumb_h, 0.99, 0.98, 1.0, alpha, 0.0,
                 );
-                if selected {
-                    (d.draw_rect_outline)(
-                        d.ctx,
-                        thumb_x,
-                        thumb_y,
-                        thumb_w,
-                        thumb_h,
-                        0.16,
-                        0.12,
-                        0.22,
-                        0.75 * alpha,
-                        0.0,
-                        1.0,
-                    );
-                }
+                (d.draw_rect_outline)(
+                    d.ctx,
+                    thumb_x,
+                    thumb_y,
+                    thumb_w,
+                    thumb_h,
+                    0.14,
+                    0.09,
+                    0.18,
+                    0.80 * alpha,
+                    0.0,
+                    1.0,
+                );
 
-                // Value right-aligned next to slider track
-                let val_size = 19.0 * s;
+                // Value centered in right value column
+                let val_size = 17.5 * s;
                 draw_crisp_text(
                     d,
-                    left_x + left_w - 18.0 * s,
+                    left_x + left_w - val_col_w * 0.5,
                     ry + (row_h - val_size) * 0.5 - 1.0 * s,
                     view_of(&val_text),
                     val_size,
-                    if selected {
-                        VISE_FONT_BOLD
-                    } else {
-                        VISE_FONT_REGULAR
-                    },
+                    VISE_FONT_REGULAR,
+                    lr,
+                    lg,
+                    lb,
+                    la,
+                    VISE_TEXT_ALIGN_CENTER,
+                );
+            }
+            MenuRow::UpdateAlerts => {
+                let text = if st.check_updates { "On" } else { "Off" };
+                draw_toggle_pill(
+                    d,
+                    row_right_x,
+                    ry,
+                    row_h,
+                    st.check_updates,
+                    selected,
+                    s,
+                    alpha,
+                );
+                let val_size = 17.5 * s;
+                draw_crisp_text(
+                    d,
+                    row_right_x - 62.0 * s,
+                    ry + (row_h - val_size) * 0.5 - 1.0 * s,
+                    view_of(text),
+                    val_size,
+                    VISE_FONT_REGULAR,
                     lr,
                     lg,
                     lb,
@@ -1383,69 +2052,151 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                     VISE_TEXT_ALIGN_RIGHT,
                 );
             }
-            MenuRow::UpdateAlerts => {
-                let text = if st.check_updates { "On" } else { "Off" };
-                let (vr, vg, vb) = if selected {
-                    (0.11, 0.08, 0.15)
-                } else if st.check_updates {
-                    (0.96, 0.62, 0.78)
-                } else {
-                    (0.80, 0.76, 0.86)
-                };
-                let val_size = 19.0 * s;
-                draw_crisp_text(
-                    d,
-                    left_x + left_w - 18.0 * s,
-                    ry + (row_h - val_size) * 0.5 - 1.0 * s,
-                    view_of(text),
-                    val_size,
-                    if selected {
-                        VISE_FONT_BOLD
-                    } else {
-                        VISE_FONT_REGULAR
-                    },
-                    vr,
-                    vg,
-                    vb,
-                    alpha,
-                    VISE_TEXT_ALIGN_RIGHT,
-                );
-            }
             MenuRow::ResetDefaults => {
-                let val_size = 17.5 * s;
-                let reset_hint = if INPUT_IS_GAMEPAD.load(Ordering::Acquire) {
-                    "Press A"
+                let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
+                let kind = pause_menu::last_gamepad_kind();
+                let is_ps = is_pad && kind == pause_menu::GamepadKind::PlayStation;
+                let keycap = if !is_pad {
+                    "Enter"
                 } else {
-                    "Enter / Click"
+                    match kind {
+                        pause_menu::GamepadKind::PlayStation => "X",
+                        pause_menu::GamepadKind::Nintendo => "B",
+                        pause_menu::GamepadKind::Xbox => "A",
+                    }
                 };
+                let text_size = 16.0 * s;
+                let icon_sz = (25.0 * s).round();
+                let icon_x = (row_right_x - icon_sz).round();
+                let icon_y = (ry + (row_h - icon_sz) * 0.5).round();
+                if let Some(icon) = icon_for_single(keycap, is_pad, kind) {
+                    if try_draw_icon(
+                        d,
+                        icon,
+                        icon_x,
+                        icon_y,
+                        icon_sz,
+                        lr,
+                        lg,
+                        lb,
+                        (if selected { 0.92 } else { 0.88 }) * alpha,
+                    ) {
+                        draw_crisp_text(
+                            d,
+                            icon_x - 8.0 * s,
+                            ry + (row_h - text_size) * 0.5 - 1.0 * s,
+                            view_of(if is_pad { "Press" } else { "Click /" }),
+                            text_size,
+                            VISE_FONT_REGULAR,
+                            lr,
+                            lg,
+                            lb,
+                            (if selected { 0.85 } else { 0.70 }) * alpha,
+                            VISE_TEXT_ALIGN_RIGHT,
+                        );
+                        continue;
+                    }
+                }
+                let cap_h = (22.0 * s).round();
+                let cap_w = if is_pad { cap_h } else { (48.0 * s).round() };
+                let cap_x = (row_right_x - cap_w).round();
+                let cap_y = (ry + (row_h - cap_h) * 0.5).round();
+                let radius = if is_pad { cap_h * 0.5 } else { 4.0 * s };
+                let text_size = 16.0 * s;
                 draw_crisp_text(
                     d,
-                    left_x + left_w - 18.0 * s,
-                    ry + (row_h - val_size) * 0.5 - 1.0 * s,
-                    view_of(reset_hint),
-                    val_size,
+                    cap_x - 8.0 * s,
+                    ry + (row_h - text_size) * 0.5 - 1.0 * s,
+                    view_of(if is_pad { "Press" } else { "Click /" }),
+                    text_size,
                     VISE_FONT_REGULAR,
                     lr,
                     lg,
                     lb,
-                    (if selected { 0.85 } else { 0.68 }) * alpha,
+                    (if selected { 0.85 } else { 0.70 }) * alpha,
                     VISE_TEXT_ALIGN_RIGHT,
                 );
+                if is_pad {
+                    let (br, bg, bb) = if selected {
+                        (0.14, 0.10, 0.18)
+                    } else {
+                        (0.98, 0.97, 1.0)
+                    };
+                    (d.draw_rect)(
+                        d.ctx,
+                        cap_x,
+                        cap_y,
+                        cap_w,
+                        cap_h,
+                        br,
+                        bg,
+                        bb,
+                        0.95 * alpha,
+                        radius,
+                    );
+                    let (gr, gg, gb) = if selected {
+                        (0.98, 0.97, 1.0)
+                    } else {
+                        (0.10, 0.08, 0.14)
+                    };
+                    draw_badge_glyph(
+                        d,
+                        cap_x + cap_w * 0.5,
+                        cap_y + cap_h * 0.5,
+                        cap_h,
+                        keycap,
+                        true,
+                        is_ps,
+                        gr,
+                        gg,
+                        gb,
+                        s,
+                        alpha,
+                    );
+                } else {
+                    (d.draw_rect_outline)(
+                        d.ctx,
+                        cap_x,
+                        cap_y,
+                        cap_w,
+                        cap_h,
+                        lr,
+                        lg,
+                        lb,
+                        0.72 * alpha,
+                        radius,
+                        (1.2 * s).max(1.0),
+                    );
+                    draw_badge_glyph(
+                        d,
+                        cap_x + cap_w * 0.5,
+                        cap_y + cap_h * 0.5,
+                        cap_h,
+                        keycap,
+                        false,
+                        false,
+                        lr,
+                        lg,
+                        lb,
+                        s,
+                        (if selected { 0.90 } else { 0.82 }) * alpha,
+                    );
+                }
             }
         }
     }
 
-    // Bottom-left item index counter (e.g. "1 / 4")
-    let counter_y = vh - 126.0 * s;
+    // Bottom-left item index counter (e.g. "1  /  5")
+    let counter_y = list_top + row_y_rel(MenuRow::COUNT - 1) + row_h + 36.0 * s + y_offset;
     let cur_str = format!("{}", st.selected + 1);
-    let total_str = format!("/ {}", MenuRow::COUNT);
+    let total_str = format!("/  {}", MenuRow::COUNT);
     draw_crisp_text(
         d,
         left_x,
         counter_y,
         view_of(&cur_str),
-        22.0 * s,
-        VISE_FONT_BOLD,
+        17.5 * s,
+        VISE_FONT_REGULAR,
         0.98,
         0.97,
         1.0,
@@ -1454,34 +2205,36 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     );
     draw_crisp_text(
         d,
-        left_x + 20.0 * s,
+        left_x + 22.0 * s,
         counter_y,
         view_of(&total_str),
-        22.0 * s,
+        17.5 * s,
         VISE_FONT_REGULAR,
-        0.82,
-        0.76,
-        0.88,
-        0.75 * alpha,
+        0.90,
+        0.86,
+        0.94,
+        0.58 * alpha,
         VISE_TEXT_ALIGN_LEFT,
     );
 
     // 4. Right column: dynamic native description pane for the highlighted setting
+    let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
+    let pad_kind = pause_menu::last_gamepad_kind();
     let (desc_title, desc_line1, desc_line2) = match MenuRow::from_index(st.selected) {
         MenuRow::OnFootFov => (
             "ON-FOOT FOV",
-            "Horizontal first-person field of view while walking or running.",
-            "Range 70-120 or Default (game camera). Applies live and saves to NativeFirstPerson.ini.",
+            "Horizontal first-person field of view while walking or running (70-120 or Default).",
+            "Use {dpad_lr} to adjust ({fast_step} for +/-5). Saves to NativeFirstPerson.ini.",
         ),
         MenuRow::InVehicleFov => (
             "IN-VEHICLE FOV",
-            "Independent first-person field of view while driving or riding.",
-            "Range 70-120 or Default (game camera). Applies live and saves to NativeFirstPerson.ini.",
+            "Independent first-person field of view while driving or riding (70-120 or Default).",
+            "Use {dpad_lr} to adjust ({fast_step} for +/-5). Saves to NativeFirstPerson.ini.",
         ),
         MenuRow::ThirdPersonFov => (
             "THIRD-PERSON FOV",
-            "Optional horizontal field of view while playing in third-person.",
-            "Range 70-120 or Default (untouched game camera). Applies live and saves to NativeFirstPerson.ini.",
+            "Optional horizontal third-person field of view (70-120 or Default untouched).",
+            "Use {dpad_lr} to adjust ({fast_step} for +/-5). Saves to NativeFirstPerson.ini.",
         ),
         MenuRow::UpdateAlerts => (
             "STARTUP UPDATE ALERTS",
@@ -1491,16 +2244,21 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         MenuRow::ResetDefaults => (
             "RESET FOV TO DEFAULT",
             "Restores On-Foot, In-Vehicle, and Third-Person FOV back to default.",
-            "Press A, Enter, or click to reset immediately.",
+            if is_pad {
+                "Press {accept} to reset immediately."
+            } else {
+                "Press {accept} or click to reset immediately."
+            },
         ),
     };
 
+    let desc_top = 176.0 * s + y_offset;
     draw_crisp_text(
         d,
         right_x,
-        section_y + y_offset,
+        desc_top,
         view_of(desc_title),
-        24.0 * s,
+        21.5 * s,
         VISE_FONT_BOLD,
         0.98,
         0.97,
@@ -1511,48 +2269,94 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     draw_fading_rule(
         d,
         right_x,
-        section_y + 38.0 * s + y_offset,
-        right_w.min(460.0 * s),
-        2.0 * s,
+        desc_top + 34.0 * s,
+        right_w.min(520.0 * s),
+        1.5 * s,
         0.94,
-        0.43,
-        0.63,
+        0.46,
+        0.66,
         0.85 * alpha,
     );
-    draw_crisp_text(
+    draw_rich_desc_line(
         d,
         right_x,
-        section_y + 62.0 * s + y_offset,
-        view_of(desc_line1),
-        19.0 * s,
-        VISE_FONT_REGULAR,
-        0.93,
-        0.90,
-        0.96,
-        0.94 * alpha,
-        VISE_TEXT_ALIGN_LEFT,
-    );
-    draw_crisp_text(
-        d,
-        right_x,
-        section_y + 102.0 * s + y_offset,
-        view_of(desc_line2),
+        desc_top + 56.0 * s,
+        desc_line1,
         17.5 * s,
-        VISE_FONT_REGULAR,
-        0.82,
-        0.77,
-        0.88,
+        0.96,
+        0.94,
+        0.98,
+        0.94 * alpha,
+        is_pad,
+        pad_kind,
+        s,
+    );
+    draw_rich_desc_line(
+        d,
+        right_x,
+        desc_top + 98.0 * s,
+        desc_line2,
+        16.5 * s,
+        0.90,
+        0.86,
+        0.94,
         0.88 * alpha,
-        VISE_TEXT_ALIGN_LEFT,
+        is_pad,
+        pad_kind,
+        s,
     );
 
-    // 5. Bottom-right native prompt bar (dynamically adapts to Gamepad vs Keyboard/Mouse)
-    let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
-    let (back_key, back_w, fast_key, fast_w, adj_key, adj_w) = if is_pad {
-        ("B", 34.0 * s, "LB / RB", 72.0 * s, "D-Pad", 64.0 * s)
+    // 5. Bottom-right native prompt bar (auto-detects Xbox / PlayStation / Nintendo / Keyboard)
+    let on_slider = matches!(
+        MenuRow::from_index(st.selected),
+        MenuRow::OnFootFov | MenuRow::InVehicleFov | MenuRow::ThirdPersonFov
+    );
+    let (back_key, back_w, fast_key, fast_w, adj_label, adj_key, adj_w, adj_circle) = if is_pad {
+        match pad_kind {
+            pause_menu::GamepadKind::PlayStation => (
+                "O",
+                24.0 * s,
+                "L1 / R1",
+                68.0 * s,
+                if on_slider { "ADJUST" } else { "SELECT" },
+                if on_slider { "DPAD_LR" } else { "X" },
+                if on_slider { 46.0 * s } else { 24.0 * s },
+                !on_slider,
+            ),
+            pause_menu::GamepadKind::Nintendo => (
+                "A",
+                24.0 * s,
+                "L / R",
+                56.0 * s,
+                if on_slider { "ADJUST" } else { "SELECT" },
+                if on_slider { "DPAD_LR" } else { "B" },
+                if on_slider { 46.0 * s } else { 24.0 * s },
+                !on_slider,
+            ),
+            pause_menu::GamepadKind::Xbox => (
+                "B",
+                24.0 * s,
+                "LB / RB",
+                68.0 * s,
+                if on_slider { "ADJUST" } else { "SELECT" },
+                if on_slider { "DPAD_LR" } else { "A" },
+                if on_slider { 46.0 * s } else { 24.0 * s },
+                !on_slider,
+            ),
+        }
     } else {
-        ("Esc", 46.0 * s, "Shift", 54.0 * s, "Arrows", 68.0 * s)
+        (
+            "Esc",
+            44.0 * s,
+            "Shift",
+            52.0 * s,
+            if on_slider { "ADJUST" } else { "SELECT" },
+            if on_slider { "DPAD_LR" } else { "Enter" },
+            if on_slider { 56.0 * s } else { 50.0 * s },
+            false,
+        )
     };
+    let is_ps = is_pad && pad_kind == pause_menu::GamepadKind::PlayStation;
     let (back_left, _) = draw_footer_prompt(
         d,
         back_right_x,
@@ -1561,30 +2365,42 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         "BACK",
         back_key,
         back_w,
+        is_pad,
+        is_ps,
+        is_pad,
+        pad_kind,
         back_hovered,
         s,
         alpha,
     );
-    let (fast_left, _) = draw_footer_prompt(
+    let (adj_left, _) = draw_footer_prompt(
         d,
-        back_left - 24.0 * s,
+        back_left - 22.0 * s,
         footer_y,
         footer_h,
-        "STEP +/-5",
-        fast_key,
-        fast_w,
+        adj_label,
+        adj_key,
+        adj_w,
+        adj_circle,
+        adj_circle && is_ps,
+        is_pad,
+        pad_kind,
         false,
         s,
         alpha,
     );
     let _ = draw_footer_prompt(
         d,
-        fast_left - 24.0 * s,
+        adj_left - 22.0 * s,
         footer_y,
         footer_h,
-        "ADJUST",
-        adj_key,
-        adj_w,
+        "STEP +/-5",
+        fast_key,
+        fast_w,
+        false,
+        false,
+        is_pad,
+        pad_kind,
         false,
         s,
         alpha,
@@ -2158,6 +2974,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
         return;
     }
     PAUSE_PAGE_OPEN.store(false, Ordering::Release);
+    crate::sony_hid::stop();
     *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *VISE_TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/0xAuro/NativeFirstPerson/refs/heads/main/docs/portwatch/icon.png" alt="NFP Logo" width="100">
+  <img src="https://raw.githubusercontent.com/0xAuro/NativeFirstPerson/refs/heads/main/assets/icon.png" alt="NFP Logo" width="100">
 </p>
 
 <h1 align="center">NativeFirstPerson</h1>
@@ -102,6 +102,8 @@ See [CHANGELOG.md](CHANGELOG.md).
 Original first-person view and camera-prompt behavior: larpcity larp PR **#2767**. Implementation: [@reqlay](https://github.com/reqlay).
 
 Standalone VISE port and FOV INI glue: [@0xAuro](https://github.com/0xAuro).
+
+Button prompt icons: [Kenney Input Prompts](https://kenney.nl/assets/input-prompts) (CC0 1.0 Public Domain), adapted via [@thyaguster](https://github.com/thyaguster) (MIT).
 
 ## License
 
