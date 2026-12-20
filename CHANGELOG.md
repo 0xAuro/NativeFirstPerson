@@ -9,8 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.2] - 2026-12-20
 
+### Added
+- Embedded [Kenney Input Prompts](https://kenney.nl/assets/input-prompts) (CC0 1.0, adapted via `@thyaguster` MIT) rendered via VISE ABI 1.10 canvases (`create_canvas`/`update_canvas`/`draw_canvas`), auto-adapting to Xbox, PlayStation, Nintendo Switch, and Keyboard/Mouse across footer prompts (including horizontal D-Pad and paired bumpers), action rows, and inline description hints.
+- Shared overlapped PlayStation HID reader (`sony_hid.rs`) so DualSense, DualSense Edge, and DualShock 4 controllers work over USB and Bluetooth even on hosts that hide Sony pads from SDL3.
+
 ### Changed
-- Polished the Pause Menu settings page to match the native Settings UI proportions, warm plum-magenta backdrop gradient, grouped section headers (`FIELD OF VIEW` and `GENERAL`), rounded pill toggle switch, thin native sliders, and circular gamepad footer badges.
+- Polished the Pause Menu settings page to match the native Settings UI proportions, warm plum-magenta backdrop gradient, grouped section headers (`FIELD OF VIEW` and `GENERAL`), rounded pill toggle switch, and thin native sliders.
+- Moved listing images from `docs/portwatch/` into `assets/` and removed `.portwatch`.
 
 ### Fixed
 - Held Pause Menu page ownership until Back (`B` / `Esc` / `Backspace`) is released and settled so a slightly held press cannot leak through and close the entire Pause Menu.
