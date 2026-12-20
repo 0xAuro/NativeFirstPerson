@@ -215,6 +215,56 @@ fn vise_manifest_candidates(plugin_dir: Option<&Path>) -> Vec<std::path::PathBuf
     out
 }
 
+const VISE_REQ_EVENTS: &[(&str, &str)] = &[("NFP", "NativeFirstPerson"), ("NQ", "NativeQuit")];
+
+fn register_vise_requester(short_id: &str) {
+    use std::sync::atomic::AtomicUsize;
+    static REQ_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            attrs: *const c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    let pid = unsafe { GetCurrentProcessId() };
+    let name = wide_nul(&format!("Local\\0xAuro_VISE_Req_{short_id}_{pid}"));
+    // SAFETY: valid null-terminated UTF-16 name; kept open for process lifetime.
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    if !handle.is_null() {
+        REQ_HANDLE.store(handle as usize, Ordering::Relaxed);
+    }
+}
+
+pub fn vise_requesters_line() -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenEventW(desired_access: u32, inherit_handle: i32, name: *const u16) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetCurrentProcessId() -> u32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut names = Vec::new();
+    for &(short_id, label) in VISE_REQ_EVENTS {
+        let name = wide_nul(&format!("Local\\0xAuro_VISE_Req_{short_id}_{pid}"));
+        let h = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
+        if !h.is_null() {
+            unsafe { CloseHandle(h) };
+            names.push(label);
+        }
+    }
+    if names.is_empty() {
+        names.push("NativeFirstPerson");
+    }
+    format!("Requested by: {}", names.join(", "))
+}
+
 fn claim_vise_warning_once() -> bool {
     use std::sync::atomic::AtomicUsize;
     static CLAIM_HANDLE: AtomicUsize = AtomicUsize::new(0);
@@ -270,6 +320,7 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
         return;
     };
     if is_newer(MIN_VISE_VERSION, &installed) {
+        register_vise_requester("NFP");
         if claim_vise_warning_once() {
             log::line(&format!(
                 "NativeFirstPerson: installed VISE v{installed} is older than minimum v{MIN_VISE_VERSION}"

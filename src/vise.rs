@@ -1582,6 +1582,8 @@ unsafe fn draw_toast_card(
     let s = (d.viewport_height / 1080.0).clamp(0.75, 2.0);
     let title = notice.hint_title();
     let (line1, line2) = notice.toast_lines();
+    let line3 = matches!(notice, update_check::UpdateNotice::OutdatedVise { .. })
+        .then(update_check::vise_requesters_line);
     let remaining_s = (TOAST_TOTAL_S - elapsed_s).ceil().max(1.0) as u32;
     let timer_text = format!("(hiding alert in {remaining_s}s)");
 
@@ -1613,19 +1615,30 @@ unsafe fn draw_toast_card(
     );
     let (l1w, l1h) = measure_px(&line1, body_px, VISE_FONT_REGULAR, 0.94 * s);
     let (l2w, l2h) = measure_px(line2, sub_px, VISE_FONT_REGULAR, 0.84 * s);
+    let (l3w, l3h) = match line3.as_deref() {
+        Some(text) => measure_px(text, 13.5 * s, VISE_FONT_REGULAR, 0.78 * s),
+        None => (0.0, 0.0),
+    };
 
     let accent_w = 4.0 * s;
     let pad_x = 18.0 * s;
     let pad_y = 12.0 * s;
     let gap = 5.0 * s;
     let header_w = tw + 24.0 * s + tmw;
-    let text_w = header_w.max(l1w).max(l2w);
+    let text_w = header_w.max(l1w).max(l2w).max(l3w);
     let card_w = (accent_w + pad_x * 2.0 + text_w).min(d.viewport_width * 0.62);
-    let card_h = pad_y * 2.0 + th + gap + l1h + gap * 0.7 + l2h;
+    let extra_h = if line3.is_some() {
+        gap * 0.7 + l3h
+    } else {
+        0.0
+    };
+    let card_h = pad_y * 2.0 + th + gap + l1h + gap * 0.7 + l2h + extra_h;
 
-    // Slot 0 = VISE warning (top), slots 1..4 = mod updates stacked cleanly below.
+    // Slot 0 = VISE warning (top, 4 lines), slots 1..4 = mod updates stacked cleanly below.
+    let vise_extra = if slot > 0 { 24.0 * s } else { 0.0 };
     let x = 28.0 * s;
-    let y = (d.viewport_height * 0.34 + (slot as f32) * (card_h + 12.0 * s)).max(24.0 * s);
+    let y =
+        (d.viewport_height * 0.34 + vise_extra + (slot as f32) * (card_h + 12.0 * s)).max(24.0 * s);
     let rounding = 8.0 * s;
 
     unsafe {
@@ -1726,6 +1739,22 @@ unsafe fn draw_toast_card(
             0.92 * alpha,
             VISE_TEXT_ALIGN_LEFT,
         );
+        if let Some(ref text) = line3 {
+            ty += l2h + gap * 0.7;
+            draw_crisp_text(
+                d,
+                tx,
+                ty,
+                view_of(text),
+                13.5 * s,
+                VISE_FONT_REGULAR,
+                0.88,
+                0.76,
+                0.52,
+                0.88 * alpha,
+                VISE_TEXT_ALIGN_LEFT,
+            );
+        }
     }
 }
 
