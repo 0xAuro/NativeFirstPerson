@@ -477,14 +477,8 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
     while body.len() < MAX_COMPAT_BYTES {
         let to_read = chunk.len().min(MAX_COMPAT_BYTES - body.len()) as u32;
         let mut read = 0u32;
-        if unsafe {
-            WinHttpReadData(
-                req,
-                chunk.as_mut_ptr().cast::<c_void>(),
-                to_read,
-                &mut read,
-            )
-        } == 0
+        if unsafe { WinHttpReadData(req, chunk.as_mut_ptr().cast::<c_void>(), to_read, &mut read) }
+            == 0
             || read == 0
         {
             break;
