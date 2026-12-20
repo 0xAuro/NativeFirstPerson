@@ -1585,28 +1585,42 @@ unsafe fn draw_toast_card(
     let remaining_s = (TOAST_TOTAL_S - elapsed_s).ceil().max(1.0) as u32;
     let timer_text = format!("(hiding alert in {remaining_s}s)");
 
-    let title_scale = 1.08 * s;
-    let body_scale = 0.94 * s;
-    let sub_scale = 0.84 * s;
+    let title_px = 19.5 * s;
+    let timer_px = 14.5 * s;
+    let body_px = 17.0 * s;
+    let sub_px = 15.0 * s;
 
-    let measure = |text: &str, scale: f32| -> (f32, f32) {
+    let measure_px = |text: &str, px: f32, font: i32, fallback_scale: f32| -> (f32, f32) {
         let (mut w, mut h) = (0.0f32, 0.0f32);
-        unsafe { (d.measure_text)(d.ctx, view_of(text), scale, &mut w, &mut h) };
-        (w.max(0.0), h.max(14.0 * scale))
+        let min_size =
+            std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+        if (d.size as usize) >= min_size {
+            if let Some(f) = d.measure_text_px {
+                unsafe { f(d.ctx, view_of(text), px, font, &mut w, &mut h) };
+                return (w.max(0.0), h.max(px));
+            }
+        }
+        unsafe { (d.measure_text)(d.ctx, view_of(text), fallback_scale, &mut w, &mut h) };
+        (w.max(0.0) * 1.18, h.max(14.0 * fallback_scale))
     };
 
-    let (tw, th) = measure(title, title_scale);
-    let (tmw, _) = measure("(hiding alert in 30s)", sub_scale);
-    let (l1w, l1h) = measure(&line1, body_scale);
-    let (l2w, l2h) = measure(line2, sub_scale);
+    let (tw, th) = measure_px(title, title_px, VISE_FONT_BOLD, 1.08 * s);
+    let (tmw, _) = measure_px(
+        "(hiding alert in 30s)",
+        timer_px,
+        VISE_FONT_REGULAR,
+        0.84 * s,
+    );
+    let (l1w, l1h) = measure_px(&line1, body_px, VISE_FONT_REGULAR, 0.94 * s);
+    let (l2w, l2h) = measure_px(line2, sub_px, VISE_FONT_REGULAR, 0.84 * s);
 
     let accent_w = 4.0 * s;
-    let pad_x = 16.0 * s;
+    let pad_x = 18.0 * s;
     let pad_y = 12.0 * s;
     let gap = 5.0 * s;
-    let header_w = tw + 18.0 * s + tmw;
+    let header_w = tw + 24.0 * s + tmw;
     let text_w = header_w.max(l1w).max(l2w);
-    let card_w = (accent_w + pad_x * 2.0 + text_w).min(d.viewport_width * 0.55);
+    let card_w = (accent_w + pad_x * 2.0 + text_w).min(d.viewport_width * 0.62);
     let card_h = pad_y * 2.0 + th + gap + l1h + gap * 0.7 + l2h;
 
     // Slot 0 = VISE warning (top), slots 1..4 = mod updates stacked cleanly below.
