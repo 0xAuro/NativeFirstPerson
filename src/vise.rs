@@ -64,8 +64,6 @@ const PAUSE_FADE_IN_S: f32 = 0.16;
 const PAUSE_FADE_OUT_S: f32 = 0.16;
 const BACK_RELEASE_SETTLE_S: f32 = 0.08;
 const BACK_RELEASE_MAX_WAIT_S: f32 = 0.65;
-const PALM_CANVAS_W: u32 = 640;
-const PALM_CANVAS_H: u32 = 480;
 /// Script `on_tick` pauses while the native Pause Menu is open, but keeps firing every frame
 /// during live gameplay (including when the in-game phone is open). Require at least this much
 /// silence from `on_tick` before accepting a pause-entry selection so non-pause UI lists (like
@@ -140,22 +138,8 @@ struct ViseDrawApi {
     >,
     measure_text_px:
         Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32)>,
-    // ABI 1.10: present when size >= offset_of!(ViseDrawApi, destroy_canvas) + 8.
+    // ABI 1.10: present when size >= offset_of!(ViseDrawApi, draw_rect_gradient) + 8.
     draw_rect_gradient: Option<ViseDrawRectGradientFn>,
-    #[allow(dead_code)]
-    push_clip_rect: Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32)>,
-    #[allow(dead_code)]
-    pop_clip_rect: Option<unsafe extern "C" fn(*mut c_void)>,
-    create_canvas: Option<unsafe extern "C" fn(*mut c_void, u32, u32) -> u32>,
-    update_canvas: Option<unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, u32) -> i32>,
-    draw_canvas:
-        Option<unsafe extern "C" fn(*mut c_void, u32, f32, f32, f32, f32, f32, f32, f32, f32)>,
-    destroy_canvas: Option<unsafe extern "C" fn(*mut c_void, u32)>,
-}
-
-fn has_abi_110(draw: &ViseDrawApi) -> bool {
-    let min_size = std::mem::offset_of!(ViseDrawApi, destroy_canvas) + std::mem::size_of::<usize>();
-    (draw.size as usize) >= min_size
 }
 
 /// Draws a hardware linear gradient when the VISE host exposes ABI 1.10 `draw_rect_gradient`.
@@ -331,8 +315,6 @@ enum PauseAnim {
         snapshot: PausePageState,
     },
 }
-
-static PALM_CANVAS: Mutex<(bool, u32)> = Mutex::new((false, 0));
 
 static SESSION: std::sync::OnceLock<Mutex<Option<HostSession>>> = std::sync::OnceLock::new();
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
@@ -728,193 +710,8 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stamp_capsule(
-    mask: &mut [f32],
-    w: usize,
-    h: usize,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    r0: f32,
-    r1: f32,
-    opacity: f32,
-) {
-    let max_r = r0.max(r1) + 1.5;
-    let min_x = (x0.min(x1) - max_r).floor().max(0.0) as usize;
-    let max_x = ((x0.max(x1) + max_r).ceil() as usize).min(w.saturating_sub(1));
-    let min_y = (y0.min(y1) - max_r).floor().max(0.0) as usize;
-    let max_y = ((y0.max(y1) + max_r).ceil() as usize).min(h.saturating_sub(1));
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let len2 = dx * dx + dy * dy;
-    for py in min_y..=max_y {
-        let fy = py as f32 + 0.5;
-        let row_off = py * w;
-        for px in min_x..=max_x {
-            let fx = px as f32 + 0.5;
-            let t = if len2 > 1e-5 {
-                (((fx - x0) * dx + (fy - y0) * dy) / len2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let cx = x0 + dx * t;
-            let cy = y0 + dy * t;
-            let rad = r0 + (r1 - r0) * t;
-            let dist = (fx - cx).hypot(fy - cy);
-            let cov = (rad + 0.65 - dist).clamp(0.0, 1.0) * opacity;
-            if cov > 0.0 {
-                let dst = &mut mask[row_off + px];
-                if cov > *dst {
-                    *dst = cov;
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_palm_tree_mask(
-    mask: &mut [f32],
-    w: usize,
-    h: usize,
-    base_x: f32,
-    base_y: f32,
-    crown_x: f32,
-    crown_y: f32,
-    ctrl_x: f32,
-    ctrl_y: f32,
-    scale: f32,
-    opacity: f32,
-    frond_count: usize,
-) {
-    const TRUNK_SEGS: usize = 22;
-    let mut px = base_x;
-    let mut py = base_y;
-    for i in 1..=TRUNK_SEGS {
-        let t = i as f32 / TRUNK_SEGS as f32;
-        let u = 1.0 - t;
-        let nx = u * u * base_x + 2.0 * u * t * ctrl_x + t * t * crown_x;
-        let ny = u * u * base_y + 2.0 * u * t * ctrl_y + t * t * crown_y;
-        let r0 = (11.5 * (1.0 - ((i - 1) as f32 / TRUNK_SEGS as f32) * 0.56)) * scale;
-        let r1 = (11.5 * (1.0 - t * 0.56)) * scale;
-        stamp_capsule(mask, w, h, px, py, nx, ny, r0, r1, opacity);
-        px = nx;
-        py = ny;
-    }
-
-    let pi = std::f32::consts::PI;
-    for f in 0..frond_count {
-        let frac = f as f32 / frond_count as f32;
-        let jitter = ((f % 3) as f32 - 1.0) * 0.055;
-        let angle = -pi * 0.96 + frac * (pi * 1.92) + jitter;
-        let len = (96.0 + ((f * 37) % 38) as f32) * scale;
-        let droop = (34.0 + ((f * 23) % 28) as f32) * scale;
-        let dir_x = angle.cos();
-        let dir_y = angle.sin();
-        let tip_x = crown_x + dir_x * len;
-        let tip_y = crown_y + dir_y * len * 0.72 + droop;
-        let mid_x = crown_x + dir_x * (len * 0.52);
-        let mid_y = crown_y + dir_y * (len * 0.58) - 14.0 * scale;
-
-        const SPINE_SEGS: usize = 12;
-        let mut sx = crown_x;
-        let mut sy = crown_y;
-        for s in 1..=SPINE_SEGS {
-            let t = s as f32 / SPINE_SEGS as f32;
-            let u = 1.0 - t;
-            let nx = u * u * crown_x + 2.0 * u * t * mid_x + t * t * tip_x;
-            let ny = u * u * crown_y + 2.0 * u * t * mid_y + t * t * tip_y;
-            let sr0 = (2.6 * (1.0 - 0.75 * ((s - 1) as f32 / SPINE_SEGS as f32))) * scale;
-            let sr1 = (2.6 * (1.0 - 0.75 * t)) * scale;
-            stamp_capsule(mask, w, h, sx, sy, nx, ny, sr0, sr1, opacity);
-
-            if (2..SPINE_SEGS).contains(&s) {
-                let env = (t * pi).sin();
-                let leaf_len = (26.0 + 16.0 * env) * scale * (0.85 + 0.15 * ((s + f) % 2) as f32);
-                let tang_x = nx - sx;
-                let tang_y = ny - sy;
-                let tang_inv = 1.0 / tang_x.hypot(tang_y).max(1e-4);
-                let tx = tang_x * tang_inv;
-                let ty = tang_y * tang_inv;
-                let norm_x = -ty;
-                let norm_y = tx;
-                for side in [-1.0f32, 1.0f32] {
-                    let lx = tx * 0.38 + norm_x * (0.68 * side);
-                    let ly = ty * 0.38 + norm_y * (0.68 * side) + 0.58;
-                    let linv = 1.0 / lx.hypot(ly).max(1e-4);
-                    let ex = nx + lx * linv * leaf_len;
-                    let ey = ny + ly * linv * leaf_len;
-                    stamp_capsule(
-                        mask,
-                        w,
-                        h,
-                        nx,
-                        ny,
-                        ex,
-                        ey,
-                        2.0 * scale * env + 0.5,
-                        0.35,
-                        opacity * 0.94,
-                    );
-                }
-            }
-            sx = nx;
-            sy = ny;
-        }
-    }
-}
-
-unsafe fn ensure_palm_canvas(d: &ViseDrawApi) -> u32 {
-    let mut guard = PALM_CANVAS.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.0 {
-        return guard.1;
-    }
-    guard.0 = true;
-    if !has_abi_110(d) {
-        return 0;
-    }
-    let (Some(create_fn), Some(update_fn)) = (d.create_canvas, d.update_canvas) else {
-        return 0;
-    };
-    let id = unsafe { create_fn(d.ctx, PALM_CANVAS_W, PALM_CANVAS_H) };
-    if id == 0 {
-        return 0;
-    }
-    let w = PALM_CANVAS_W as usize;
-    let h = PALM_CANVAS_H as usize;
-    let mut mask = vec![0.0f32; w * h];
-    draw_palm_tree_mask(
-        &mut mask, w, h, 88.0, 495.0, 114.0, 340.0, 94.0, 415.0, 0.64, 0.62, 13,
-    );
-    draw_palm_tree_mask(
-        &mut mask, w, h, 355.0, 500.0, 305.0, 178.0, 350.0, 345.0, 1.18, 0.95, 17,
-    );
-    draw_palm_tree_mask(
-        &mut mask, w, h, 595.0, 500.0, 540.0, 245.0, 588.0, 375.0, 0.96, 0.85, 15,
-    );
-
-    let mut rgba = vec![0u8; w * h * 4];
-    for (i, &a) in mask.iter().enumerate() {
-        rgba[i * 4] = 255;
-        rgba[i * 4 + 1] = 255;
-        rgba[i * 4 + 2] = 255;
-        rgba[i * 4 + 3] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    }
-    if unsafe { update_fn(d.ctx, id, rgba.as_ptr(), rgba.len(), PALM_CANVAS_W * 4) } == VISE_OK {
-        guard.1 = id;
-        id
-    } else {
-        if let Some(destroy_fn) = d.destroy_canvas {
-            unsafe { destroy_fn(d.ctx, id) };
-        }
-        0
-    }
-}
-
-/// Draws a smooth warm plum-magenta backdrop with procedural bottom-right tropical palm
-/// silhouettes using VISE ABI 1.10 `draw_rect_gradient` and `draw_canvas` when available.
+/// Draws a smooth warm plum-magenta backdrop using VISE ABI 1.10 `draw_rect_gradient`
+/// when available, with a banded fallback on older hosts.
 unsafe fn draw_vice_backdrop(d: &ViseDrawApi, alpha: f32) {
     let vw = d.viewport_width;
     let vh = d.viewport_height;
@@ -952,32 +749,21 @@ unsafe fn draw_vice_backdrop(d: &ViseDrawApi, alpha: f32) {
             0.22 * alpha,
             VISE_GRADIENT_HORIZONTAL,
         );
-    } else {
-        const BANDS: usize = 64;
-        for i in 0..BANDS {
-            let y0 = ((i as f32) * vh / (BANDS as f32)).round();
-            let y1 = (((i + 1) as f32) * vh / (BANDS as f32)).round();
-            let h = y1 - y0;
-            if h <= 0.0 {
-                continue;
-            }
-            let t = (i as f32 + 0.5) / (BANDS as f32);
-            let r = r0 + (r1 - r0) * t;
-            let g = g0 + (g1 - g0) * t;
-            let b = b0 + (b1 - b0) * t;
-            (d.draw_rect)(d.ctx, 0.0, y0, vw, h, r, g, b, alpha, 0.0);
-        }
+        return;
     }
-
-    let palm_id = unsafe { ensure_palm_canvas(d) };
-    if palm_id != 0 {
-        if let Some(draw_canvas) = d.draw_canvas {
-            let ph = vh * 0.66;
-            let pw = ph * (PALM_CANVAS_W as f32 / PALM_CANVAS_H as f32);
-            let px = vw - pw * 0.94;
-            let py = vh - ph * 0.96;
-            unsafe { draw_canvas(d.ctx, palm_id, px, py, pw, ph, 0.19, 0.08, 0.24, 0.42 * alpha) };
+    const BANDS: usize = 64;
+    for i in 0..BANDS {
+        let y0 = ((i as f32) * vh / (BANDS as f32)).round();
+        let y1 = (((i + 1) as f32) * vh / (BANDS as f32)).round();
+        let h = y1 - y0;
+        if h <= 0.0 {
+            continue;
         }
+        let t = (i as f32 + 0.5) / (BANDS as f32);
+        let r = r0 + (r1 - r0) * t;
+        let g = g0 + (g1 - g0) * t;
+        let b = b0 + (b1 - b0) * t;
+        (d.draw_rect)(d.ctx, 0.0, y0, vw, h, r, g, b, alpha, 0.0);
     }
 }
 
