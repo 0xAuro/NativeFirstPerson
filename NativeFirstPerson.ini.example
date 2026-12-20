@@ -2,6 +2,8 @@
 ; default = mod default (90 deg).
 fov_on_foot = 90
 fov_in_vehicle = 90
+; Optional third-person horizontal FOV override (70-120 or default to leave untouched).
+fov_third_person = default
 
 ; Check GitHub Releases once on startup and show an in-game alert if a newer version is available.
 check_updates = true

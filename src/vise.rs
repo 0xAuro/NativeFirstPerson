@@ -551,6 +551,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         st.open_with(
             fov_sync::on_foot_slot(),
             fov_sync::in_vehicle_slot(),
+            fov_sync::third_person_slot(),
             fov_sync::check_updates_enabled(),
         );
     }
@@ -1014,6 +1015,9 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                         } else if drag_row == 1 && st.vehicle_slot != slot {
                             st.vehicle_slot = slot;
                             st.dirty_fov = true;
+                        } else if drag_row == 2 && st.third_person_slot != slot {
+                            st.third_person_slot = slot;
+                            st.dirty_fov = true;
                         }
                     }
                 } else if just_pressed && back_hovered {
@@ -1027,7 +1031,9 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                             st.selected = idx;
                             if just_pressed {
                                 match MenuRow::from_index(idx) {
-                                    MenuRow::OnFootFov | MenuRow::InVehicleFov => {
+                                    MenuRow::OnFootFov
+                                    | MenuRow::InVehicleFov
+                                    | MenuRow::ThirdPersonFov => {
                                         if mx >= track_x - 16.0 * s
                                             && mx <= track_x + track_w + 16.0 * s
                                         {
@@ -1039,6 +1045,9 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                                                 st.dirty_fov = true;
                                             } else if idx == 1 && st.vehicle_slot != slot {
                                                 st.vehicle_slot = slot;
+                                                st.dirty_fov = true;
+                                            } else if idx == 2 && st.third_person_slot != slot {
+                                                st.third_person_slot = slot;
                                                 st.dirty_fov = true;
                                             }
                                         }
@@ -1186,6 +1195,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     let labels = [
         "On-Foot FOV",
         "In-Vehicle FOV",
+        "Third-Person FOV",
         "Startup Update Alerts",
         "Reset FOV to Default",
     ];
@@ -1237,11 +1247,20 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         );
 
         match MenuRow::from_index(idx) {
-            MenuRow::OnFootFov | MenuRow::InVehicleFov => {
+            MenuRow::OnFootFov | MenuRow::InVehicleFov | MenuRow::ThirdPersonFov => {
                 let (slot, val_text) = if idx == 0 {
                     (st.foot_slot, pause_menu::foot_label(st.foot_slot))
-                } else {
+                } else if idx == 1 {
                     (st.vehicle_slot, pause_menu::vehicle_label(st.vehicle_slot))
+                } else {
+                    (
+                        st.third_person_slot,
+                        if st.third_person_slot == 0 {
+                            "Default".to_string()
+                        } else {
+                            st.third_person_slot.to_string()
+                        },
+                    )
                 };
                 let frac = pause_menu::slot_fraction(slot);
                 let track_h = (10.0 * s).round();
@@ -1459,6 +1478,11 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
             "Independent first-person field of view while driving or riding.",
             "Range 70-120 or Default (game camera). Applies live and saves to NativeFirstPerson.ini.",
         ),
+        MenuRow::ThirdPersonFov => (
+            "THIRD-PERSON FOV",
+            "Optional horizontal field of view while playing in third-person.",
+            "Range 70-120 or Default (untouched game camera). Applies live and saves to NativeFirstPerson.ini.",
+        ),
         MenuRow::UpdateAlerts => (
             "STARTUP UPDATE ALERTS",
             "Shows a brief notification on startup when a newer release is available.",
@@ -1466,7 +1490,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         ),
         MenuRow::ResetDefaults => (
             "RESET FOV TO DEFAULT",
-            "Restores both On-Foot and In-Vehicle FOV back to the game's default.",
+            "Restores On-Foot, In-Vehicle, and Third-Person FOV back to default.",
             "Press A, Enter, or click to reset immediately.",
         ),
     };

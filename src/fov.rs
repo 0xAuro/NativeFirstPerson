@@ -81,7 +81,7 @@ impl Selection {
         self.class == CLASS_IN_VEHICLE
     }
 
-    unsafe fn lens(self, base: usize, view: usize) -> Option<f32> {
+    unsafe fn lens(self, base: usize, view: usize) -> Option<(f32, bool)> {
         let director = self.director;
         if !ptr_ok(director as u64) || !ptr_ok(view as u64) {
             return None;
@@ -97,17 +97,17 @@ impl Selection {
             }
         }
         unsafe {
-            if (view as *const usize).read() != base + VIEW_VTABLE
-                || ((view + HOOKS.view_state_layout.mode_at) as *const u32).read() != 2
-            {
+            if (view as *const usize).read() != base + VIEW_VTABLE {
                 return None;
             }
-            Some(((director + 0x180 + FOV) as *const f32).read())
+            let mode = ((view + HOOKS.view_state_layout.mode_at) as *const u32).read();
+            let native = ((director + 0x180 + FOV) as *const f32).read();
+            Some((native, mode == 2))
         }
     }
 }
 
-unsafe fn gameplay_lens(base: usize) -> Option<(f32, bool, u32)> {
+unsafe fn gameplay_lens(base: usize) -> Option<(f32, bool, u32, bool)> {
     let selected = unsafe {
         Selection {
             gameplay: ((base + HOOKS.gameplay_director) as *const usize).read(),
@@ -127,7 +127,8 @@ unsafe fn gameplay_lens(base: usize) -> Option<(f32, bool, u32)> {
         NATIVE_IN_VEHICLE.load(Ordering::Relaxed),
         selected.in_vehicle(),
     );
-    unsafe { selected.lens(base, view_state()) }.map(|native| (native, in_vehicle, selected.class))
+    unsafe { selected.lens(base, view_state()) }
+        .map(|(native, is_first_person)| (native, in_vehicle, selected.class, is_first_person))
 }
 
 fn apply(lens: &mut f32, native: f32, horizontal: f32, in_vehicle: bool, class: u32) {
@@ -168,10 +169,18 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
     {
         return;
     }
-    let Some((native, in_vehicle, class)) = (unsafe { gameplay_lens(base) }) else {
+    let Some((native, in_vehicle, class, is_first_person)) = (unsafe { gameplay_lens(base) })
+    else {
         return;
     };
-    let horizontal = fov_sync::horizontal_fov(in_vehicle);
+    let horizontal = if is_first_person {
+        fov_sync::horizontal_fov(in_vehicle)
+    } else {
+        let Some(tp) = fov_sync::third_person_horizontal_fov() else {
+            return;
+        };
+        tp
+    };
     let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
     apply(lens, native, horizontal, in_vehicle, class);
 }

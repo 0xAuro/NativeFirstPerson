@@ -27,6 +27,7 @@ static NATIVE_WATCH: Mutex<Option<WatchedFile>> = Mutex::new(None);
 static SETTINGS_WATCH: Mutex<Option<WatchedFile>> = Mutex::new(None);
 static ON_FOOT: AtomicU8 = AtomicU8::new(0);
 static IN_VEHICLE: AtomicU8 = AtomicU8::new(0);
+static THIRD_PERSON: AtomicU8 = AtomicU8::new(0);
 static SETTINGS_FOV: AtomicU8 = AtomicU8::new(0);
 static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
 static WARN_OUTDATED_VISE: AtomicBool = AtomicBool::new(true);
@@ -57,6 +58,11 @@ pub fn in_vehicle_slot() -> u8 {
     IN_VEHICLE.load(Ordering::Relaxed)
 }
 
+/// Raw stored third-person FOV (`0` = keep game camera, otherwise `70..=120`).
+pub fn third_person_slot() -> u8 {
+    THIRD_PERSON.load(Ordering::Relaxed)
+}
+
 fn sanitize_slot(slot: u8) -> u8 {
     if slot == 0 {
         0
@@ -65,15 +71,17 @@ fn sanitize_slot(slot: u8) -> u8 {
     }
 }
 
-/// Updates both FOV slots in memory and persists them to `NativeFirstPerson.ini`.
-pub fn set_fov_slots(foot: u8, vehicle: u8) {
+/// Updates all FOV slots in memory and persists them to `NativeFirstPerson.ini`.
+pub fn set_fov_slots(foot: u8, vehicle: u8, third_person: u8) {
     let f = sanitize_slot(foot);
     let v = sanitize_slot(vehicle);
+    let tp = sanitize_slot(third_person);
     ON_FOOT.store(f, Ordering::Relaxed);
     IN_VEHICLE.store(v, Ordering::Relaxed);
+    THIRD_PERSON.store(tp, Ordering::Relaxed);
     let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(watch) = guard.as_mut() {
-        write_ini(&watch.path, f, v);
+        write_ini(&watch.path, f, v, tp);
         watch.mtime = file_mtime(&watch.path);
     }
 }
@@ -83,9 +91,10 @@ pub fn set_check_updates(enabled: bool) {
     CHECK_UPDATES.store(enabled, Ordering::Relaxed);
     let f = ON_FOOT.load(Ordering::Relaxed);
     let v = IN_VEHICLE.load(Ordering::Relaxed);
+    let tp = THIRD_PERSON.load(Ordering::Relaxed);
     let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(watch) = guard.as_mut() {
-        write_ini(&watch.path, f, v);
+        write_ini(&watch.path, f, v, tp);
         watch.mtime = file_mtime(&watch.path);
     }
 }
@@ -168,9 +177,10 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
-fn write_ini(path: &Path, foot: u8, vehicle: u8) {
+fn write_ini(path: &Path, foot: u8, vehicle: u8, third_person: u8) {
     let f = format_slot(foot);
     let v = format_slot(vehicle);
+    let tp = format_slot(third_person);
     let check = if CHECK_UPDATES.load(Ordering::Relaxed) {
         "true"
     } else {
@@ -187,7 +197,7 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8) {
         "false"
     };
     let body = format!(
-        "{}fov_on_foot = {f}\nfov_in_vehicle = {v}\n\n\
+        "{}fov_on_foot = {f}\nfov_in_vehicle = {v}\nfov_third_person = {tp}\n\n\
          ; Check GitHub Releases once on startup and show an in-game alert if a newer version is available.\n\
          check_updates = {check}\n\n\
          ; Show an in-game warning on startup if the installed VISE version is below this release's minimum.\n\
@@ -203,6 +213,7 @@ fn load_native_ini(path: &Path) {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let mut foot = Parsed::Default;
     let mut vehicle = Parsed::Default;
+    let mut third_person = Parsed::Default;
     let mut invalid = false;
 
     for line in text.lines() {
@@ -222,6 +233,13 @@ fn load_native_ini(path: &Path) {
                 if matches!(vehicle, Parsed::Invalid) {
                     invalid = true;
                     vehicle = Parsed::Degrees(DEFAULT_IN_VEHICLE);
+                }
+            }
+            "fov_third_person" => {
+                third_person = parse_key(value);
+                if matches!(third_person, Parsed::Invalid) {
+                    invalid = true;
+                    third_person = Parsed::Default;
                 }
             }
             "check_updates" => {
@@ -251,13 +269,18 @@ fn load_native_ini(path: &Path) {
         Parsed::Default | Parsed::Invalid => 0,
         Parsed::Degrees(d) => d,
     };
+    let tp_deg = match third_person {
+        Parsed::Default | Parsed::Invalid => 0,
+        Parsed::Degrees(d) => d,
+    };
 
     ON_FOOT.store(foot_deg, Ordering::Relaxed);
     IN_VEHICLE.store(veh_deg, Ordering::Relaxed);
+    THIRD_PERSON.store(tp_deg, Ordering::Relaxed);
 
     if invalid {
-        log::line("NativeFirstPerson: invalid FOV in ini reset to 90");
-        write_ini(path, foot_deg, veh_deg);
+        log::line("NativeFirstPerson: invalid FOV in ini reset to default");
+        write_ini(path, foot_deg, veh_deg, tp_deg);
     }
 }
 
@@ -336,7 +359,12 @@ fn mirror_settings_to_native(foot: u8, vehicle: u8) {
     let Some(watch) = guard.as_mut() else {
         return;
     };
-    write_ini(&watch.path, foot, vehicle);
+    write_ini(
+        &watch.path,
+        foot,
+        vehicle,
+        THIRD_PERSON.load(Ordering::Relaxed),
+    );
     ON_FOOT.store(foot, Ordering::Relaxed);
     IN_VEHICLE.store(vehicle, Ordering::Relaxed);
     watch.mtime = file_mtime(&watch.path);
@@ -401,7 +429,7 @@ fn reload_settings_if_changed(force: bool, apply_mirror: bool) {
 pub fn init(native_ini: PathBuf) {
     let created_native = !native_ini.exists();
     if created_native {
-        write_ini(&native_ini, DEFAULT_ON_FOOT, DEFAULT_IN_VEHICLE);
+        write_ini(&native_ini, DEFAULT_ON_FOOT, DEFAULT_IN_VEHICLE, 0);
     }
     let native_mtime = file_mtime(&native_ini);
     *NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(WatchedFile {
@@ -479,6 +507,13 @@ pub fn horizontal_fov(in_vehicle: bool) -> f32 {
         DEFAULT_ON_FOOT
     };
     f32::from(effective_slot(stored, default))
+}
+
+/// Optional third-person horizontal FOV override (`None` = leave game camera untouched).
+pub fn third_person_horizontal_fov() -> Option<f32> {
+    poll_if_due();
+    let stored = THIRD_PERSON.load(Ordering::Relaxed);
+    (stored != 0).then(|| f32::from(stored))
 }
 
 #[cfg(test)]
