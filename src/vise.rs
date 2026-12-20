@@ -977,6 +977,63 @@ unsafe fn draw_fading_rule(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_badge_glyph(
+    d: &ViseDrawApi,
+    cx: f32,
+    cy: f32,
+    cap_h: f32,
+    keycap: &str,
+    is_circle_badge: bool,
+    ps_symbols: bool,
+    kr: f32,
+    kg: f32,
+    kb: f32,
+    s: f32,
+    alpha: f32,
+) {
+    if is_circle_badge && ps_symbols {
+        if keycap == "O" {
+            let rad = (cap_h * 0.28).round();
+            (d.draw_rect_outline)(
+                d.ctx,
+                (cx - rad).round(),
+                (cy - rad).round(),
+                rad * 2.0,
+                rad * 2.0,
+                kr,
+                kg,
+                kb,
+                alpha,
+                rad,
+                (2.0 * s).max(1.5),
+            );
+            return;
+        }
+        if keycap == "X" {
+            let arm = (cap_h * 0.24).round();
+            let lw = (2.0 * s).max(1.5);
+            (d.draw_line)(d.ctx, cx - arm, cy - arm, cx + arm, cy + arm, kr, kg, kb, alpha, lw);
+            (d.draw_line)(d.ctx, cx + arm, cy - arm, cx - arm, cy + arm, kr, kg, kb, alpha, lw);
+            return;
+        }
+    }
+    let cap_text_size = (if is_circle_badge { 13.5 } else { 12.5 }) * s;
+    draw_crisp_text(
+        d,
+        cx,
+        cy - cap_text_size * 0.5 - 0.5 * s,
+        view_of(keycap),
+        cap_text_size,
+        VISE_FONT_BOLD,
+        kr,
+        kg,
+        kb,
+        alpha,
+        VISE_TEXT_ALIGN_CENTER,
+    );
+}
+
 /// Draws a native bottom-right prompt (`LABEL [KEYCAP]` or circular gamepad badge) with optional hover highlight.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_footer_prompt(
@@ -988,6 +1045,7 @@ unsafe fn draw_footer_prompt(
     keycap: &str,
     keycap_w: f32,
     is_circle_badge: bool,
+    ps_symbols: bool,
     hovered: bool,
     s: f32,
     alpha: f32,
@@ -1052,25 +1110,25 @@ unsafe fn draw_footer_prompt(
         );
     }
 
-    let cap_text_size = (if is_circle_badge { 13.5 } else { 12.5 }) * s;
     let dark_glyph = is_circle_badge || hovered;
     let (kr, kg, kb) = if dark_glyph {
         (0.10, 0.08, 0.14)
     } else {
         (0.96, 0.96, 0.99)
     };
-    draw_crisp_text(
+    draw_badge_glyph(
         d,
         cap_x + cap_w * 0.5,
-        cap_y + (cap_h - cap_text_size) * 0.5 - 0.5 * s,
-        view_of(keycap),
-        cap_text_size,
-        VISE_FONT_BOLD,
+        cap_y + cap_h * 0.5,
+        cap_h,
+        keycap,
+        is_circle_badge,
+        ps_symbols,
         kr,
         kg,
         kb,
+        s,
         alpha,
-        VISE_TEXT_ALIGN_CENTER,
     );
 
     let est_label_w = (label.len() as f32) * label_size * 0.55;
@@ -1563,25 +1621,92 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                 );
             }
             MenuRow::ResetDefaults => {
-                let val_size = 16.5 * s;
-                let reset_hint = if INPUT_IS_GAMEPAD.load(Ordering::Acquire) {
-                    "Press A"
+                let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
+                let kind = pause_menu::last_gamepad_kind();
+                let is_ps = is_pad && kind == pause_menu::GamepadKind::PlayStation;
+                let keycap = if !is_pad {
+                    "Enter"
                 } else {
-                    "Enter / Click"
+                    match kind {
+                        pause_menu::GamepadKind::PlayStation => "X",
+                        pause_menu::GamepadKind::Nintendo => "B",
+                        pause_menu::GamepadKind::Xbox => "A",
+                    }
                 };
+                let cap_h = (22.0 * s).round();
+                let cap_w = if is_pad { cap_h } else { (48.0 * s).round() };
+                let cap_x = (row_right_x - cap_w).round();
+                let cap_y = (ry + (row_h - cap_h) * 0.5).round();
+                let radius = if is_pad { cap_h * 0.5 } else { 4.0 * s };
+                let text_size = 16.0 * s;
                 draw_crisp_text(
                     d,
-                    row_right_x,
-                    ry + (row_h - val_size) * 0.5 - 1.0 * s,
-                    view_of(reset_hint),
-                    val_size,
+                    cap_x - 8.0 * s,
+                    ry + (row_h - text_size) * 0.5 - 1.0 * s,
+                    view_of(if is_pad { "Press" } else { "Click /" }),
+                    text_size,
                     VISE_FONT_REGULAR,
                     lr,
                     lg,
                     lb,
-                    (if selected { 0.85 } else { 0.68 }) * alpha,
+                    (if selected { 0.85 } else { 0.70 }) * alpha,
                     VISE_TEXT_ALIGN_RIGHT,
                 );
+                if is_pad {
+                    let (br, bg, bb) = if selected {
+                        (0.14, 0.10, 0.18)
+                    } else {
+                        (0.98, 0.97, 1.0)
+                    };
+                    (d.draw_rect)(d.ctx, cap_x, cap_y, cap_w, cap_h, br, bg, bb, 0.95 * alpha, radius);
+                    let (gr, gg, gb) = if selected {
+                        (0.98, 0.97, 1.0)
+                    } else {
+                        (0.10, 0.08, 0.14)
+                    };
+                    draw_badge_glyph(
+                        d,
+                        cap_x + cap_w * 0.5,
+                        cap_y + cap_h * 0.5,
+                        cap_h,
+                        keycap,
+                        true,
+                        is_ps,
+                        gr,
+                        gg,
+                        gb,
+                        s,
+                        alpha,
+                    );
+                } else {
+                    (d.draw_rect_outline)(
+                        d.ctx,
+                        cap_x,
+                        cap_y,
+                        cap_w,
+                        cap_h,
+                        lr,
+                        lg,
+                        lb,
+                        0.72 * alpha,
+                        radius,
+                        (1.2 * s).max(1.0),
+                    );
+                    draw_badge_glyph(
+                        d,
+                        cap_x + cap_w * 0.5,
+                        cap_y + cap_h * 0.5,
+                        cap_h,
+                        keycap,
+                        false,
+                        false,
+                        lr,
+                        lg,
+                        lb,
+                        s,
+                        (if selected { 0.90 } else { 0.82 }) * alpha,
+                    );
+                }
             }
         }
     }
@@ -1698,13 +1823,24 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         VISE_TEXT_ALIGN_LEFT,
     );
 
-    // 5. Bottom-right native prompt bar (circular badges on gamepad, keycaps on keyboard)
+    // 5. Bottom-right native prompt bar (auto-detects Xbox / PlayStation / Nintendo / Keyboard)
     let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
     let (back_key, back_w, fast_key, fast_w, adj_label, adj_key, adj_w) = if is_pad {
-        ("B", 24.0 * s, "LB / RB", 68.0 * s, "SELECT", "A", 24.0 * s)
+        match pause_menu::last_gamepad_kind() {
+            pause_menu::GamepadKind::PlayStation => {
+                ("O", 24.0 * s, "L1 / R1", 68.0 * s, "SELECT", "X", 24.0 * s)
+            }
+            pause_menu::GamepadKind::Nintendo => {
+                ("A", 24.0 * s, "L / R", 56.0 * s, "SELECT", "B", 24.0 * s)
+            }
+            pause_menu::GamepadKind::Xbox => {
+                ("B", 24.0 * s, "LB / RB", 68.0 * s, "SELECT", "A", 24.0 * s)
+            }
+        }
     } else {
         ("Esc", 44.0 * s, "Shift", 52.0 * s, "ADJUST", "Arrows", 64.0 * s)
     };
+    let is_ps = is_pad && pause_menu::last_gamepad_kind() == pause_menu::GamepadKind::PlayStation;
     let (back_left, _) = draw_footer_prompt(
         d,
         back_right_x,
@@ -1714,6 +1850,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         back_key,
         back_w,
         is_pad,
+        is_ps,
         back_hovered,
         s,
         alpha,
@@ -1727,6 +1864,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         adj_key,
         adj_w,
         is_pad,
+        is_ps,
         false,
         s,
         alpha,
@@ -1739,6 +1877,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         "STEP +/-5",
         fast_key,
         fast_w,
+        false,
         false,
         false,
         s,
