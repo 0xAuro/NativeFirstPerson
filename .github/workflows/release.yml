@@ -63,8 +63,14 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxq "NativeFirstPerson-v${VER}.zip"; then
+              echo "has_zip=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "has_zip=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "release_exists=false" >> "$GITHUB_OUTPUT"
+            echo "has_zip=false" >> "$GITHUB_OUTPUT"
           fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -73,9 +79,9 @@ jobs:
         id: gate
         shell: bash
         run: |
-          if [[ "${{ steps.ver.outputs.release_exists }}" == "true" && "${{ inputs.force }}" != "true" ]]; then
+          if [[ "${{ steps.ver.outputs.has_zip }}" == "true" && "${{ inputs.force }}" != "true" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "Release ${{ steps.ver.outputs.tag }} already exists — use workflow_dispatch with force=true to replace assets."
+            echo "Release ${{ steps.ver.outputs.tag }} already has NativeFirstPerson-v${{ steps.ver.outputs.version }}.zip — use workflow_dispatch with force=true to replace assets."
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
