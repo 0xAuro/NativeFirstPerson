@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
 ### Added
 
 - Optional **Third-Person FOV** slider (`70-120` or `Default` to leave the game camera untouched) in the Pause Menu and `fov_third_person` in `NativeFirstPerson.ini` (closes #33).

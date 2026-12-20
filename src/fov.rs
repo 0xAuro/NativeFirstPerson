@@ -37,8 +37,10 @@ fn resolve_in_vehicle(native_state: u8, fallback: bool) -> bool {
     }
 }
 
-fn apply_label(in_vehicle: bool) -> &'static str {
-    if in_vehicle {
+fn apply_label(is_first_person: bool, in_vehicle: bool) -> &'static str {
+    if !is_first_person {
+        "third_person"
+    } else if in_vehicle {
         "vehicle"
     } else {
         "foot"
@@ -131,7 +133,14 @@ unsafe fn gameplay_lens(base: usize) -> Option<(f32, bool, u32, bool)> {
         .map(|(native, is_first_person)| (native, in_vehicle, selected.class, is_first_person))
 }
 
-fn apply(lens: &mut f32, native: f32, horizontal: f32, in_vehicle: bool, class: u32) {
+fn apply(
+    lens: &mut f32,
+    native: f32,
+    horizontal: f32,
+    is_first_person: bool,
+    in_vehicle: bool,
+    class: u32,
+) {
     let Some(value) = adjusted(native, horizontal) else {
         return;
     };
@@ -149,11 +158,18 @@ fn apply(lens: &mut f32, native: f32, horizontal: f32, in_vehicle: bool, class: 
         return;
     }
     *lens = value;
-    let key = (if in_vehicle { 1u64 << 32 } else { 0 }) | u64::from(horizontal.to_bits());
+    let mode_tag = if !is_first_person {
+        2u64 << 32
+    } else if in_vehicle {
+        1u64 << 32
+    } else {
+        0
+    };
+    let key = mode_tag | u64::from(horizontal.to_bits());
     if LAST_APPLY_LOG.swap(key, Ordering::Relaxed) != key {
         log::line(&format!(
             "NativeFirstPerson: fov apply {}={} (class={class:#x})",
-            apply_label(in_vehicle),
+            apply_label(is_first_person, in_vehicle),
             horizontal as u8
         ));
     }
@@ -182,7 +198,7 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
         tp
     };
     let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
-    apply(lens, native, horizontal, in_vehicle, class);
+    apply(lens, native, horizontal, is_first_person, in_vehicle, class);
 }
 
 /// Validates FOV hook byte expectations and resolves the publish call target.
@@ -264,12 +280,12 @@ mod tests {
     #[test]
     fn apply_only_rewrites_when_lens_matches_director_native() {
         let mut lens = 54.0f32;
-        apply(&mut lens, 54.0, 90.0, false, 0xa2e9_2989);
+        apply(&mut lens, 54.0, 90.0, true, false, 0xa2e9_2989);
         assert!((lens - adjusted(54.0, 90.0).unwrap()).abs() < 1e-5);
 
         // If stack lens differs from director native (e.g. blend/override), leave untouched.
         let mut blended = 40.0f32;
-        apply(&mut blended, 54.0, 90.0, true, 0x1f13_c983);
+        apply(&mut blended, 54.0, 90.0, true, true, 0x1f13_c983);
         assert_eq!(blended, 40.0);
     }
 

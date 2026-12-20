@@ -2161,6 +2161,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
     }
     PAUSE_PAGE_OPEN.store(false, Ordering::Release);
     *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *VISE_TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
     *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
     if let Some(pause_handle) = session.pause_entry {
