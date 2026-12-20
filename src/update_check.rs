@@ -13,8 +13,8 @@ const LATEST_RELEASE_PATH: &str = "/0xAuro/NativeFirstPerson/releases/latest";
 const TIMEOUT_MS: i32 = 3000;
 
 /// Minimum recommended VISE version for this release.
-/// Bump this constant per release (for example, to the release containing letilav0/VISE#346).
-pub const MIN_VISE_VERSION: &str = "0.8.0";
+/// Bump this constant per release (v0.9.1 includes pause row routing fixes and ABI 1.10 #342 polish).
+pub const MIN_VISE_VERSION: &str = "0.9.1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateNotice {
