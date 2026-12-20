@@ -9,23 +9,47 @@ use crate::log;
 
 const REPO_HOST: &str = "github.com";
 const LATEST_RELEASE_PATH: &str = "/0xAuro/NativeFirstPerson/releases/latest";
+const RAW_HOST: &str = "raw.githubusercontent.com";
+const VISE_COMPAT_PATH: &str = "/0xAuro/NativeFirstPerson/main/vise-compat.json";
 const TIMEOUT_MS: i32 = 3000;
+const MAX_COMPAT_BYTES: usize = 4096;
 
-/// Minimum recommended VISE version for this release.
-/// Bump this constant per release (v0.9.1 includes pause row routing fixes and ABI 1.10 #342 polish).
+/// Compiled-in fallback minimum VISE version (overridden live by `vise-compat.json` when online).
 pub const MIN_VISE_VERSION: &str = "0.9.1";
+/// Compiled-in fallback recommended VISE version (overridden live by `vise-compat.json` when online).
+pub const RECOMMENDED_VISE_VERSION: &str = "0.9.1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateNotice {
-    ModUpdate { current: String, latest: String },
-    OutdatedVise { installed: String, minimum: String },
+    ModUpdate {
+        current: String,
+        latest: String,
+    },
+    OutdatedVise {
+        installed: String,
+        target: String,
+        required: bool,
+    },
 }
 
 impl UpdateNotice {
     pub fn hint_title(&self) -> &'static str {
         match self {
             UpdateNotice::ModUpdate { .. } => "NativeFirstPerson Update",
-            UpdateNotice::OutdatedVise { .. } => "VISE Update Recommended",
+            UpdateNotice::OutdatedVise { required: true, .. } => "VISE Update Required",
+            UpdateNotice::OutdatedVise {
+                required: false, ..
+            } => "VISE Update Recommended",
+        }
+    }
+
+    pub fn toast_accent(&self) -> (f32, f32, f32) {
+        match self {
+            UpdateNotice::ModUpdate { .. } => (0.55, 0.36, 0.96),
+            UpdateNotice::OutdatedVise { required: true, .. } => (0.96, 0.42, 0.24),
+            UpdateNotice::OutdatedVise {
+                required: false, ..
+            } => (0.96, 0.68, 0.22),
         }
     }
 
@@ -35,9 +59,21 @@ impl UpdateNotice {
                 format!("v{latest} available (installed: v{current})"),
                 "Download the latest release on GitHub",
             ),
-            UpdateNotice::OutdatedVise { installed, minimum } => (
-                format!("Installed VISE v{installed} is below v{minimum}"),
+            UpdateNotice::OutdatedVise {
+                installed,
+                target,
+                required: true,
+            } => (
+                format!("Installed VISE v{installed} is below minimum v{target}"),
                 "Update VISE to avoid bugs (warn_outdated_vise = false hides)",
+            ),
+            UpdateNotice::OutdatedVise {
+                installed,
+                target,
+                required: false,
+            } => (
+                format!("Installed VISE v{installed} (recommended: v{target})"),
+                "Update VISE for new features & fixes (warn_outdated_vise = false hides)",
             ),
         }
     }
@@ -45,9 +81,16 @@ impl UpdateNotice {
     pub fn log_summary(&self) -> String {
         match self {
             UpdateNotice::ModUpdate { latest, .. } => format!("update hint (v{latest})"),
-            UpdateNotice::OutdatedVise { installed, minimum } => {
-                format!("outdated VISE warning (v{installed} < v{minimum})")
-            }
+            UpdateNotice::OutdatedVise {
+                installed,
+                target,
+                required: true,
+            } => format!("required VISE warning (v{installed} < min v{target})"),
+            UpdateNotice::OutdatedVise {
+                installed,
+                target,
+                required: false,
+            } => format!("recommended VISE notice (v{installed} < rec v{target})"),
         }
     }
 
@@ -56,8 +99,19 @@ impl UpdateNotice {
             UpdateNotice::ModUpdate { current, latest } => format!(
                 "v{latest} is available (installed: v{current}). Download the latest release on GitHub."
             ),
-            UpdateNotice::OutdatedVise { installed, minimum } => format!(
-                "Installed VISE v{installed} is below v{minimum}. Update VISE to avoid bugs. Set warn_outdated_vise = false in NativeFirstPerson.ini to hide."
+            UpdateNotice::OutdatedVise {
+                installed,
+                target,
+                required: true,
+            } => format!(
+                "Installed VISE v{installed} is below minimum v{target}. Update VISE to avoid bugs. Set warn_outdated_vise = false in NativeFirstPerson.ini to hide."
+            ),
+            UpdateNotice::OutdatedVise {
+                installed,
+                target,
+                required: false,
+            } => format!(
+                "Installed VISE v{installed} is below recommended v{target}. Update VISE for new features and fixes. Set warn_outdated_vise = false in NativeFirstPerson.ini to hide."
             ),
         }
     }
@@ -299,7 +353,144 @@ fn claim_vise_warning_once() -> bool {
     true
 }
 
-/// Checks the installed `vise-bundle.json` version against `MIN_VISE_VERSION` and queues a warning if older.
+pub(crate) fn parse_vise_compat_json(json: &str) -> (String, String) {
+    let min_ver = extract_json_string(json, "min_vise_version")
+        .filter(|v| parse_semver(v).is_some())
+        .unwrap_or_else(|| MIN_VISE_VERSION.to_string());
+    let rec_ver = extract_json_string(json, "recommended_vise_version")
+        .filter(|v| parse_semver(v).is_some())
+        .unwrap_or_else(|| RECOMMENDED_VISE_VERSION.to_string());
+    (min_ver, rec_ver)
+}
+
+pub(crate) fn evaluate_vise_compat(
+    installed: &str,
+    min_ver: &str,
+    rec_ver: &str,
+) -> Option<UpdateNotice> {
+    if is_newer(min_ver, installed) {
+        Some(UpdateNotice::OutdatedVise {
+            installed: installed.to_string(),
+            target: min_ver.to_string(),
+            required: true,
+        })
+    } else if is_newer(rec_ver, installed) {
+        Some(UpdateNotice::OutdatedVise {
+            installed: installed.to_string(),
+            target: rec_ver.to_string(),
+            required: false,
+        })
+    } else {
+        None
+    }
+}
+
+fn fetch_remote_vise_compat() -> Option<(String, String)> {
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    let agent = wide_nul(concat!("NativeFirstPerson/", env!("CARGO_PKG_VERSION")));
+    let mut session = unsafe {
+        WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        session = unsafe {
+            WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        };
+    }
+    if session.is_null() {
+        return None;
+    }
+    let _session = WinHttpHandle(session);
+    unsafe {
+        WinHttpSetTimeouts(session, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
+    }
+
+    let host = wide_nul(RAW_HOST);
+    let conn = unsafe { WinHttpConnect(session, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0) };
+    if conn.is_null() {
+        return None;
+    }
+    let _conn = WinHttpHandle(conn);
+
+    let verb = wide_nul("GET");
+    let path = wide_nul(VISE_COMPAT_PATH);
+    let req = unsafe {
+        WinHttpOpenRequest(
+            conn,
+            verb.as_ptr(),
+            path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    };
+    if req.is_null() {
+        return None;
+    }
+    let _req = WinHttpHandle(req);
+
+    if unsafe { WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } == 0 {
+        return None;
+    }
+    if unsafe { WinHttpReceiveResponse(req, std::ptr::null_mut()) } == 0 {
+        return None;
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_len = std::mem::size_of::<u32>() as u32;
+    if unsafe {
+        WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            std::ptr::addr_of_mut!(status_code).cast::<c_void>(),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || status_code != 200
+    {
+        return None;
+    }
+
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while body.len() < MAX_COMPAT_BYTES {
+        let to_read = chunk.len().min(MAX_COMPAT_BYTES - body.len()) as u32;
+        let mut read = 0u32;
+        if unsafe { WinHttpReadData(req, chunk.as_mut_ptr().cast::<c_void>(), to_read, &mut read) }
+            == 0
+            || read == 0
+        {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read as usize]);
+    }
+    let text = std::str::from_utf8(&body).ok()?;
+    Some(parse_vise_compat_json(text))
+}
+
+/// Checks the installed `vise-bundle.json` version against remote `vise-compat.json`
+/// (with compiled-in fallback when offline) and queues a warning if outdated.
 pub fn check_vise_version(plugin_dir: Option<&Path>) {
     if !crate::fov_sync::warn_outdated_vise_enabled() {
         log::line("NativeFirstPerson: VISE version warning disabled (warn_outdated_vise = false)");
@@ -319,26 +510,38 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
         ));
         return;
     };
-    if is_newer(MIN_VISE_VERSION, &installed) {
-        register_vise_requester("NFP");
-        if claim_vise_warning_once() {
-            log::line(&format!(
-                "NativeFirstPerson: installed VISE v{installed} is older than minimum v{MIN_VISE_VERSION}"
-            ));
-            set_pending_vise(UpdateNotice::OutdatedVise {
-                installed,
-                minimum: MIN_VISE_VERSION.to_string(),
-            });
-        } else {
-            log::line(&format!(
-                "NativeFirstPerson: installed VISE v{installed} < v{MIN_VISE_VERSION} (warning already claimed by another 0xAuro plugin)"
-            ));
-        }
-    } else {
-        log::line(&format!(
-            "NativeFirstPerson: installed VISE v{installed} meets minimum v{MIN_VISE_VERSION}"
-        ));
-    }
+
+    let _ = std::thread::Builder::new()
+        .name("NativeFirstPerson-ViseCompat".into())
+        .spawn(move || {
+            let (min_ver, rec_ver, source) = match fetch_remote_vise_compat() {
+                Some((min_v, rec_v)) => (min_v, rec_v, "remote"),
+                None => (
+                    MIN_VISE_VERSION.to_string(),
+                    RECOMMENDED_VISE_VERSION.to_string(),
+                    "fallback",
+                ),
+            };
+            if let Some(notice) = evaluate_vise_compat(&installed, &min_ver, &rec_ver) {
+                register_vise_requester("NFP");
+                if claim_vise_warning_once() {
+                    log::line(&format!(
+                        "NativeFirstPerson: {} ({source}: min v{min_ver}, rec v{rec_ver})",
+                        notice.log_summary()
+                    ));
+                    set_pending_vise(notice);
+                } else {
+                    log::line(&format!(
+                        "NativeFirstPerson: {} (warning already claimed by another 0xAuro plugin)",
+                        notice.log_summary()
+                    ));
+                }
+            } else {
+                log::line(&format!(
+                    "NativeFirstPerson: installed VISE v{installed} meets {source} pins (min v{min_ver}, rec v{rec_ver})"
+                ));
+            }
+        });
 }
 
 /// Parses `vX.Y.Z` or `X.Y.Z` (ignoring optional `-prerelease`/`+build` suffixes).
@@ -596,9 +799,52 @@ mod tests {
         assert!(!is_newer("0.8.0", "0.9.0"));
         let warn = UpdateNotice::OutdatedVise {
             installed: "0.7.1".to_string(),
-            minimum: "0.8.0".to_string(),
+            target: "0.8.0".to_string(),
+            required: true,
         };
-        assert_eq!(warn.hint_title(), "VISE Update Recommended");
+        assert_eq!(warn.hint_title(), "VISE Update Required");
         assert!(warn.hint_body().contains("warn_outdated_vise = false"));
+        assert!(warn.hint_body().len() <= 255);
+
+        let rec = UpdateNotice::OutdatedVise {
+            installed: "0.9.1".to_string(),
+            target: "0.9.2".to_string(),
+            required: false,
+        };
+        assert_eq!(rec.hint_title(), "VISE Update Recommended");
+        assert!(rec.hint_body().len() <= 255);
+    }
+
+    #[test]
+    fn parses_and_evaluates_remote_vise_compat_pins() {
+        let (min_v, rec_v) = parse_vise_compat_json(
+            r#"{ "min_vise_version": "0.9.1", "recommended_vise_version": "0.9.2" }"#,
+        );
+        assert_eq!(min_v, "0.9.1");
+        assert_eq!(rec_v, "0.9.2");
+
+        // Partial/invalid JSON falls back to compiled-in constants.
+        let (min_f, rec_f) = parse_vise_compat_json(r#"{ "min_vise_version": "not-semver" }"#);
+        assert_eq!(min_f, MIN_VISE_VERSION);
+        assert_eq!(rec_f, RECOMMENDED_VISE_VERSION);
+
+        // Two-tier evaluation: below min -> required, between min and rec -> recommended, >= rec -> None.
+        assert_eq!(
+            evaluate_vise_compat("0.9.0", "0.9.1", "0.9.2"),
+            Some(UpdateNotice::OutdatedVise {
+                installed: "0.9.0".to_string(),
+                target: "0.9.1".to_string(),
+                required: true,
+            })
+        );
+        assert_eq!(
+            evaluate_vise_compat("0.9.1", "0.9.1", "0.9.2"),
+            Some(UpdateNotice::OutdatedVise {
+                installed: "0.9.1".to_string(),
+                target: "0.9.2".to_string(),
+                required: false,
+            })
+        );
+        assert_eq!(evaluate_vise_compat("0.9.2", "0.9.1", "0.9.2"), None);
     }
 }
