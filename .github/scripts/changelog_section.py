@@ -17,14 +17,14 @@ def main() -> int:
     ver = sys.argv[2]
     text = path.read_text(encoding="utf-8")
     m = re.search(
-        rf"^## \[{re.escape(ver)}\].*?(?=^## \[|\Z)",
+        rf"^## (?:\[{re.escape(ver)}\]|{re.escape(ver)}\b).*?(?=^## (?:\[|\d)|\Z)",
         text,
         flags=re.MULTILINE | re.DOTALL,
     )
     if not m:
         return 0
     lines = m.group(0).strip().splitlines()
-    if lines and lines[0].startswith("## ["):
+    if lines and lines[0].startswith("## "):
         lines = lines[1:]
     body = "\n".join(lines).strip()
     if body:
