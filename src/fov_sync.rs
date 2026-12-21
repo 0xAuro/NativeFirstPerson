@@ -108,6 +108,85 @@ fn ini_header() -> &'static str {
      ; default = mod default (90 deg).\n"
 }
 
+const INI_TEMPLATE: &[(&str, &str)] = &[
+    (
+        "fov_on_foot",
+        "; First-person horizontal FOV on foot at 16:9 (70-120, or default = 90).\n\
+fov_on_foot = default",
+    ),
+    (
+        "fov_in_vehicle",
+        "; First-person horizontal FOV in vehicles at 16:9 (70-120, or default = 90).\n\
+fov_in_vehicle = default",
+    ),
+    (
+        "fov_third_person",
+        "; Third-person horizontal FOV override at 16:9 (70-120, or default = keep game camera).\n\
+fov_third_person = default",
+    ),
+    (
+        "check_updates",
+        "; Check GitHub Releases once on startup and show an in-game alert if a newer version is available.\n\
+check_updates = true",
+    ),
+    (
+        "warn_outdated_vise",
+        "; Show an in-game warning on startup if the installed VISE version is below this release's minimum.\n\
+warn_outdated_vise = true",
+    ),
+    (
+        "pause_menu",
+        "; Show the \"Native First Person\" settings page inside the in-game Pause Menu (true/false).\n\
+pause_menu = true",
+    ),
+];
+
+/// Returns a new file body with any missing template keys appended (preserving all existing
+/// lines, comments, and values untouched), or `None` when every template key is already present.
+fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
+    let mut present = Vec::new();
+    for raw in existing.trim_start_matches('\u{FEFF}').lines() {
+        let Some((k, _)) = entry(raw) else {
+            continue;
+        };
+        present.push(k.to_ascii_lowercase());
+    }
+
+    let missing: Vec<(&'static str, &'static str)> = INI_TEMPLATE
+        .iter()
+        .copied()
+        .filter(|(key, _)| !present.iter().any(|p| p == key))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+
+    let eol = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut out = existing.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    let mut added_keys = Vec::with_capacity(missing.len());
+    for (i, (key, block)) in missing.into_iter().enumerate() {
+        let needs_blank_line = if i == 0 {
+            !out.is_empty() && !out.ends_with("\n\n") && !out.ends_with("\r\n\r\n")
+        } else {
+            true
+        };
+        if needs_blank_line {
+            out.push_str(eol);
+        }
+        out.push_str(&block.replace('\n', eol));
+        out.push_str(eol);
+        added_keys.push(key);
+    }
+    Some((out, added_keys))
+}
+
 fn entry(line: &str) -> Option<(&str, &str)> {
     let t = line.trim();
     if t.is_empty() || t.starts_with([';', '#', '[']) {
@@ -216,11 +295,11 @@ fn load_native_ini(path: &Path) {
     let mut third_person = Parsed::Default;
     let mut invalid = false;
 
-    for line in text.lines() {
+    for line in text.trim_start_matches('\u{FEFF}').lines() {
         let Some((key, value)) = entry(line) else {
             continue;
         };
-        match key {
+        match key.to_ascii_lowercase().as_str() {
             "fov_on_foot" => {
                 foot = parse_key(value);
                 if matches!(foot, Parsed::Invalid) {
@@ -430,6 +509,15 @@ pub fn init(native_ini: PathBuf) {
     let created_native = !native_ini.exists();
     if created_native {
         write_ini(&native_ini, DEFAULT_ON_FOOT, DEFAULT_IN_VEHICLE, 0);
+    } else if let Ok(existing) = std::fs::read_to_string(&native_ini) {
+        if let Some((updated, added)) = append_missing_keys(&existing) {
+            if std::fs::write(&native_ini, updated).is_ok() {
+                log::line(&format!(
+                    "NativeFirstPerson: appended missing NativeFirstPerson.ini setting(s): {}",
+                    added.join(", ")
+                ));
+            }
+        }
     }
     let native_mtime = file_mtime(&native_ini);
     *NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(WatchedFile {
@@ -629,5 +717,37 @@ mod tests {
         assert_eq!(IN_VEHICLE.load(Ordering::Relaxed), 90);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_missing_keys_preserves_existing_values_and_comments() {
+        let old = "; custom comment\nfov_on_foot = 105\ncheck_updates = false\n";
+        let (updated, added) = append_missing_keys(old).expect("missing keys should be appended");
+        assert_eq!(
+            added,
+            vec![
+                "fov_in_vehicle",
+                "fov_third_person",
+                "warn_outdated_vise",
+                "pause_menu"
+            ]
+        );
+        assert!(updated.starts_with(old));
+        assert!(append_missing_keys(&updated).is_none());
+    }
+
+    #[test]
+    fn append_missing_keys_handles_bom_case_insensitivity_crlf_and_trailing_blank_line() {
+        let old = "\u{FEFF}FOV_On_Foot = 100\r\nFov_In_Vehicle = 95\r\nFov_Third_Person = default\r\nCheck_Updates = false\r\nWarn_Outdated_Vise = false\r\n\r\n";
+        let (updated, added) =
+            append_missing_keys(old).expect("only pause_menu should be appended");
+        assert_eq!(added, vec!["pause_menu"]);
+        assert!(updated.starts_with(old));
+        assert!(updated.contains("pause_menu = true\r\n"));
+        assert!(
+            !updated.contains("\r\n\r\n\r\n"),
+            "should not insert an extra blank line when one is already present"
+        );
+        assert!(append_missing_keys(&updated).is_none());
     }
 }
