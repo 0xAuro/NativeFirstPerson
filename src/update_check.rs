@@ -17,7 +17,7 @@ const MAX_COMPAT_BYTES: usize = 4096;
 /// Compiled-in fallback minimum VISE version (overridden live by `vise-compat.json` when online).
 pub const MIN_VISE_VERSION: &str = "0.9.1";
 /// Compiled-in fallback recommended VISE version (overridden live by `vise-compat.json` when online).
-pub const RECOMMENDED_VISE_VERSION: &str = "0.9.1";
+pub const RECOMMENDED_VISE_VERSION: &str = "0.9.5";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateNotice {
