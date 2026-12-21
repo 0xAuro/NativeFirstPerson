@@ -141,49 +141,90 @@ pause_menu = true",
     ),
 ];
 
-/// Returns a new file body with any missing template keys appended (preserving all existing
-/// lines, comments, and values untouched), or `None` when every template key is already present.
+/// Returns a new file body with any missing template keys inserted in canonical template order
+/// (preserving all existing lines, comments, and values untouched), or `None` when every template
+/// key is already present.
 fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
-    let mut present = Vec::new();
-    for raw in existing.trim_start_matches('\u{FEFF}').lines() {
-        let Some((k, _)) = entry(raw) else {
-            continue;
-        };
-        present.push(k.to_ascii_lowercase());
-    }
+    let has_bom = existing.starts_with('\u{FEFF}');
+    let body = existing.trim_start_matches('\u{FEFF}');
+    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
 
-    let missing: Vec<(&'static str, &'static str)> = INI_TEMPLATE
-        .iter()
-        .copied()
-        .filter(|(key, _)| !present.iter().any(|p| p == key))
+    let mut lines: Vec<String> = body
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
         .collect();
-    if missing.is_empty() {
+
+    let key_on_line = |raw: &str| -> Option<String> {
+        let (k, _) = entry(raw)?;
+        (!k.is_empty()).then(|| k.to_ascii_lowercase())
+    };
+
+    if INI_TEMPLATE.iter().all(|(key, _)| {
+        lines
+            .iter()
+            .any(|l| key_on_line(l).as_deref() == Some(*key))
+    }) {
         return None;
     }
 
-    let eol = if existing.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut out = existing.to_string();
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push_str(eol);
-    }
-    let mut added_keys = Vec::with_capacity(missing.len());
-    for (i, (key, block)) in missing.into_iter().enumerate() {
-        let needs_blank_line = if i == 0 {
-            !out.is_empty() && !out.ends_with("\n\n") && !out.ends_with("\r\n\r\n")
-        } else {
-            true
-        };
-        if needs_blank_line {
-            out.push_str(eol);
+    let mut added_keys = Vec::new();
+    for (tmpl_idx, &(key, block)) in INI_TEMPLATE.iter().enumerate() {
+        if lines.iter().any(|l| key_on_line(l).as_deref() == Some(key)) {
+            continue;
         }
-        out.push_str(&block.replace('\n', eol));
-        out.push_str(eol);
+
+        let anchor_line = INI_TEMPLATE[tmpl_idx + 1..]
+            .iter()
+            .find_map(|(next_key, _)| {
+                lines
+                    .iter()
+                    .position(|l| key_on_line(l).as_deref() == Some(*next_key))
+            });
+
+        let block_lines: Vec<String> = block.lines().map(str::to_string).collect();
+
+        if let Some(mut insert_at) = anchor_line {
+            while insert_at > 0 {
+                let prev = lines[insert_at - 1].trim();
+                if prev.starts_with(';') || prev.starts_with('#') {
+                    insert_at -= 1;
+                } else {
+                    break;
+                }
+            }
+            while insert_at > 0 && lines[insert_at - 1].trim().is_empty() {
+                insert_at -= 1;
+                lines.remove(insert_at);
+            }
+            let mut to_insert = Vec::with_capacity(block_lines.len() + 2);
+            if insert_at > 0 {
+                to_insert.push(String::new());
+            }
+            to_insert.extend(block_lines);
+            to_insert.push(String::new());
+            lines.splice(insert_at..insert_at, to_insert);
+        } else {
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.extend(block_lines);
+        }
         added_keys.push(key);
     }
+
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+
+    let mut out = String::new();
+    if has_bom {
+        out.push('\u{FEFF}');
+    }
+    out.push_str(&lines.join(eol));
+    out.push_str(eol);
     Some((out, added_keys))
 }
 
@@ -720,33 +761,43 @@ mod tests {
     }
 
     #[test]
-    fn append_missing_keys_preserves_existing_values_and_comments() {
-        let old = "; custom comment\nfov_on_foot = 105\ncheck_updates = false\n";
-        let (updated, added) = append_missing_keys(old).expect("missing keys should be appended");
+    fn append_missing_keys_preserves_order_values_and_comments() {
+        let old =
+            "; custom comment\nfov_on_foot = 105\ncheck_updates = false\npause_menu = false\n";
+        let (updated, added) = append_missing_keys(old).expect("missing keys should be inserted");
         assert_eq!(
             added,
-            vec![
-                "fov_in_vehicle",
-                "fov_third_person",
-                "warn_outdated_vise",
-                "pause_menu"
-            ]
+            vec!["fov_in_vehicle", "fov_third_person", "warn_outdated_vise"]
         );
-        assert!(updated.starts_with(old));
+        let pos_foot = updated.find("fov_on_foot = 105").unwrap();
+        let pos_veh = updated.find("fov_in_vehicle = default").unwrap();
+        let pos_tp = updated.find("fov_third_person = default").unwrap();
+        let pos_chk = updated.find("check_updates = false").unwrap();
+        let pos_warn = updated.find("warn_outdated_vise = true").unwrap();
+        let pos_pm = updated.find("pause_menu = false").unwrap();
+        assert!(updated.starts_with("; custom comment\nfov_on_foot = 105\n"));
+        assert!(
+            pos_foot < pos_veh
+                && pos_veh < pos_tp
+                && pos_tp < pos_chk
+                && pos_chk < pos_warn
+                && pos_warn < pos_pm
+        );
+        assert!(!updated.contains("\n\n\n"));
         assert!(append_missing_keys(&updated).is_none());
     }
 
     #[test]
-    fn append_missing_keys_handles_bom_case_insensitivity_crlf_and_trailing_blank_line() {
-        let old = "\u{FEFF}FOV_On_Foot = 100\r\nFov_In_Vehicle = 95\r\nFov_Third_Person = default\r\nCheck_Updates = false\r\nWarn_Outdated_Vise = false\r\n\r\n";
+    fn append_missing_keys_handles_bom_case_insensitivity_crlf_and_trailing_blank_lines() {
+        let old = "\u{FEFF}FOV_On_Foot = 100\r\nFov_In_Vehicle = 95\r\nFov_Third_Person = default\r\nCheck_Updates = false\r\nWarn_Outdated_Vise = false\r\n\r\n\r\n";
         let (updated, added) =
             append_missing_keys(old).expect("only pause_menu should be appended");
         assert_eq!(added, vec!["pause_menu"]);
-        assert!(updated.starts_with(old));
+        assert!(updated.starts_with("\u{FEFF}FOV_On_Foot = 100\r\n"));
         assert!(updated.contains("pause_menu = true\r\n"));
         assert!(
             !updated.contains("\r\n\r\n\r\n"),
-            "should not insert an extra blank line when one is already present"
+            "extra trailing blank lines should be collapsed to one blank line"
         );
         assert!(append_missing_keys(&updated).is_none());
     }
