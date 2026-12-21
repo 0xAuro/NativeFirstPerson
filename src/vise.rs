@@ -61,6 +61,8 @@ const UPDATE_HINT_MAX_ATTEMPTS: u32 = 10;
 
 const TOAST_TOTAL_S: f32 = 30.0;
 const FEATURE_TOAST_TOTAL_S: f32 = 15.0;
+const MAX_VISIBLE_TOASTS: u32 = 4;
+const TOAST_MIN_SLOT_H: f32 = 108.0;
 const TOAST_FADE_IN_S: f32 = 0.35;
 const TOAST_FADE_OUT_S: f32 = 0.60;
 const PAUSE_FADE_IN_S: f32 = 0.16;
@@ -438,9 +440,9 @@ struct ToastActiveState {
 }
 
 impl ToastActiveState {
-    fn acquire_in(start_slot: u32, end_slot: u32) -> Self {
+    fn try_acquire() -> Option<Self> {
         let pid = unsafe { GetCurrentProcessId() };
-        for slot in start_slot..end_slot {
+        for slot in 0..MAX_VISIBLE_TOASTS {
             let name: Vec<u16> = format!("Local\\AuroViseToastSlot_{pid}_{slot}\0")
                 .encode_utf16()
                 .collect();
@@ -449,19 +451,15 @@ impl ToastActiveState {
                 continue;
             }
             if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-                return Self {
+                return Some(Self {
                     started: Instant::now(),
                     slot,
                     mutex: h as usize,
-                };
+                });
             }
             unsafe { CloseHandle(h) };
         }
-        Self {
-            started: Instant::now(),
-            slot: start_slot,
-            mutex: 0,
-        }
+        None
     }
 }
 
@@ -2478,11 +2476,10 @@ unsafe fn draw_toast_card(
     };
     let card_h = pad_y * 2.0 + th + gap + l1h + gap * 0.7 + l2h + extra_h;
 
-    // Slot 0 = VISE warning (top, 4 lines), slots 1..4 = mod updates stacked cleanly below.
-    let vise_extra = if slot > 0 { 24.0 * s } else { 0.0 };
+    // Shared 4-slot vertical stack (0..4) coordinated across all 0xAuro plugins.
+    let slot_stride = card_h.max(TOAST_MIN_SLOT_H * s) + 12.0 * s;
     let x = 28.0 * s;
-    let y =
-        (d.viewport_height * 0.34 + vise_extra + (slot as f32) * (card_h + 12.0 * s)).max(24.0 * s);
+    let y = (d.viewport_height * 0.34 + (slot as f32) * slot_stride).max(24.0 * s);
     let rounding = 8.0 * s;
 
     unsafe {
@@ -2602,7 +2599,6 @@ unsafe fn draw_toast_card(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 unsafe fn tick_and_draw_toast(
     d: &ViseDrawApi,
     notice: Option<update_check::UpdateNotice>,
@@ -2610,8 +2606,6 @@ unsafe fn tick_and_draw_toast(
     clear: fn(),
     on_first_show: Option<fn()>,
     total_s: f32,
-    start_slot: u32,
-    end_slot: u32,
 ) {
     let Some(notice) = notice else {
         return;
@@ -2619,7 +2613,14 @@ unsafe fn tick_and_draw_toast(
     let (elapsed_s, slot, first_show) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let first = guard.is_none();
-        let st = guard.get_or_insert_with(|| ToastActiveState::acquire_in(start_slot, end_slot));
+        if first {
+            let Some(acquired) = ToastActiveState::try_acquire() else {
+                // All 4 cross-mod toast slots are occupied; defer until one frees up.
+                return;
+            };
+            *guard = Some(acquired);
+        }
+        let st = guard.as_ref().unwrap();
         (st.started.elapsed().as_secs_f32(), st.slot, first)
     };
     if first_show {
@@ -2659,8 +2660,6 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
                 update_check::clear_pending_vise,
                 None,
                 TOAST_TOTAL_S,
-                0,
-                1,
             );
         }
     }
@@ -2673,8 +2672,6 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
                 update_check::clear_pending_mod,
                 None,
                 TOAST_TOTAL_S,
-                1,
-                5,
             );
         }
     }
@@ -2687,8 +2684,6 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
                 feature_alert::clear_pending,
                 Some(feature_alert::mark_shown),
                 FEATURE_TOAST_TOTAL_S,
-                1,
-                5,
             );
         }
     }
