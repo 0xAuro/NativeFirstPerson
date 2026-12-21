@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0](https://github.com/0xAuro/NativeFirstPerson/compare/v0.3.2...v0.4.0) (2026-12-21)
+
+
+### Features
+
+* add unified NativeSeries one-time feature alerts ([#46](https://github.com/0xAuro/NativeFirstPerson/issues/46)) ([14eb283](https://github.com/0xAuro/NativeFirstPerson/commit/14eb283affbd0d4833b1c52832d93711b7e9b95ddd13007c07dc73f697fdd417))
+* append missing template keys to outdated NativeFirstPerson.ini ([#49](https://github.com/0xAuro/NativeFirstPerson/issues/49)) ([5749b6d](https://github.com/0xAuro/NativeFirstPerson/commit/5749b6d1374706a38c71d500776e1e25be7d4a571ff3f615a14ad032a322056e))
+
+
+### Bug Fixes
+
+* cap cross-mod toasts at 4 slots and defer overflow ([#48](https://github.com/0xAuro/NativeFirstPerson/issues/48)) ([b59654f](https://github.com/0xAuro/NativeFirstPerson/commit/b59654fe1d27a6945b432610490af28a67a12e69b3d02b6b6e11156e1e7cb4cc))
+
 ## [0.3.2] - 2026-12-20
 
 ### Added
