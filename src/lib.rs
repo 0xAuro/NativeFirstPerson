@@ -5,6 +5,7 @@
 #![allow(non_snake_case)]
 
 mod button_icons;
+mod feature_alert;
 mod firstperson;
 mod fov;
 mod fov_sync;
@@ -57,6 +58,7 @@ pub(crate) fn ensure_runtime_init() {
             .map(fov_sync::native_ini_path_for_dir)
             .unwrap_or_else(|| std::path::PathBuf::from("plugins/NativeFirstPerson.ini"));
         fov_sync::init(native);
+        feature_alert::init(dir.as_deref());
         update_check::check_vise_version(dir.as_deref());
         update_check::start_async_if_enabled();
     });

@@ -30,16 +30,22 @@ pub enum UpdateNotice {
         target: String,
         required: bool,
     },
+    FeatureAlert {
+        title: String,
+        line1: String,
+        line2: String,
+    },
 }
 
 impl UpdateNotice {
-    pub fn hint_title(&self) -> &'static str {
+    pub fn hint_title(&self) -> &str {
         match self {
             UpdateNotice::ModUpdate { .. } => "NativeFirstPerson Update",
             UpdateNotice::OutdatedVise { required: true, .. } => "VISE Update Required",
             UpdateNotice::OutdatedVise {
                 required: false, ..
             } => "VISE Update Recommended",
+            UpdateNotice::FeatureAlert { title, .. } => title.as_str(),
         }
     }
 
@@ -50,10 +56,11 @@ impl UpdateNotice {
             UpdateNotice::OutdatedVise {
                 required: false, ..
             } => (0.96, 0.68, 0.22),
+            UpdateNotice::FeatureAlert { .. } => (0.22, 0.78, 0.88),
         }
     }
 
-    pub fn toast_lines(&self) -> (String, &'static str) {
+    pub fn toast_lines(&self) -> (String, &str) {
         match self {
             UpdateNotice::ModUpdate { current, latest } => (
                 format!("v{latest} available (installed: v{current})"),
@@ -75,6 +82,7 @@ impl UpdateNotice {
                 format!("Installed VISE v{installed} (recommended: v{target})"),
                 "Update VISE for new features & fixes (warn_outdated_vise = false hides)",
             ),
+            UpdateNotice::FeatureAlert { line1, line2, .. } => (line1.clone(), line2.as_str()),
         }
     }
 
@@ -91,6 +99,7 @@ impl UpdateNotice {
                 target,
                 required: false,
             } => format!("recommended VISE notice (v{installed} < rec v{target})"),
+            UpdateNotice::FeatureAlert { title, .. } => format!("feature alert ({title})"),
         }
     }
 
@@ -113,6 +122,7 @@ impl UpdateNotice {
             } => format!(
                 "Installed VISE v{installed} is below recommended v{target}. Update VISE for new features and fixes. Set warn_outdated_vise = false in NativeFirstPerson.ini to hide."
             ),
+            UpdateNotice::FeatureAlert { line1, line2, .. } => format!("{line1}. {line2}."),
         }
     }
 }
