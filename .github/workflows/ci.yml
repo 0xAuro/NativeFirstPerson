@@ -34,6 +34,49 @@ jobs:
           fi
           echo "Hygiene check passed: no disallowed references or PII found."
 
+  no-ai-coauthors:
+    name: No AI Co-Authors
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Reject AI co-author trailers
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          RANGE="${BASE_SHA}..${HEAD_SHA}"
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            RANGE="HEAD^1..HEAD^2"
+          fi
+
+          AI_PATTERN='(anthropic\.com|claude[[:space:]_-]*(code|ai|opus|sonnet|haiku|bot)|co-authored-by:[[:space:]]*claude[[:space:]]*<|copilot@github\.com|copilot-swe-agent|github[[:space:]_-]*copilot|openai\.com|\bchatgpt\b|\bcodex\b|gemini-code-assist|gemini[[:space:]_-]*(cli|ai|bot|pro|flash)|google-labs-jules|jules@google\.com|noreply@google\.com|antigravity|cursoragent|@cursor\.com|cursor[[:space:]_-]*agent|cursor\[bot\]|codeium\.com|windsurf\.com|\bwindsurf\b|\bcodeium\b|devin-ai|devin\[bot\]|cognition\.ai|aider\.chat|\baider\b.*<|amazon-q|codewhisperer|ampcode\.com|cody@sourcegraph\.com|factory-droid|droid@factory\.ai|cline\[bot\]|cline\.bot|roo-code|sweep-ai|tabnine|replit-agent|lovable\.dev|v0\[bot\])'
+
+          FOUND=0
+          while IFS= read -r sha; do
+            [ -z "$sha" ] && continue
+            MATCHES=$(git show -s --format='%B' "$sha" | grep -inE '^[[:space:]]*co-authored-by:' | grep -iE "$AI_PATTERN" || true)
+            if [ -n "$MATCHES" ]; then
+              echo "::error::Commit ${sha} contains a disallowed AI Co-Authored-By trailer:"
+              echo "$MATCHES"
+              FOUND=1
+            fi
+          done < <(git rev-list "$RANGE")
+
+          if [ "$FOUND" -ne 0 ]; then
+            echo ""
+            echo "AI co-author trailers are not allowed in this repository."
+            echo "Please strip the Co-Authored-By line(s) (e.g. via 'git rebase -i' or 'git commit --amend') and force-push."
+            exit 1
+          fi
+          echo "No AI co-author trailers found."
+
   ci:
     name: CI
     runs-on: windows-latest
