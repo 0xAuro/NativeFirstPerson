@@ -279,7 +279,11 @@ fn vise_manifest_candidates(plugin_dir: Option<&Path>) -> Vec<std::path::PathBuf
     out
 }
 
-const VISE_REQ_EVENTS: &[(&str, &str)] = &[("NFP", "NativeFirstPerson"), ("NQ", "NativeQuit")];
+const VISE_REQ_EVENTS: &[(&str, &str)] = &[
+    ("NFP", "NativeFirstPerson"),
+    ("NQ", "NativeQuit"),
+    ("NT", "NativeTransmission"),
+];
 
 fn register_vise_requester(short_id: &str) {
     use std::sync::atomic::AtomicUsize;
