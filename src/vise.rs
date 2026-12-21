@@ -535,6 +535,93 @@ fn toast_board() -> Option<&'static ToastBoardHandle> {
         .as_ref()
 }
 
+fn board_expire_stale(board: &mut ToastBoard, now_ms: u64) {
+    if board.version != 1 {
+        board.version = 1;
+    }
+    for e in &mut board.entries {
+        if e.active != 0 && now_ms.saturating_sub(e.heartbeat_ms) > TOAST_STALE_MS {
+            e.active = 0;
+        }
+    }
+}
+
+fn board_try_acquire_in(
+    board: &mut ToastBoard,
+    now_ms: u64,
+    owner_key: u64,
+    priority: u32,
+    initial_height: f32,
+) -> bool {
+    if let Some(existing) = board
+        .entries
+        .iter_mut()
+        .find(|e| e.active != 0 && e.owner_key == owner_key)
+    {
+        existing.heartbeat_ms = now_ms;
+        return true;
+    }
+    // Feature alerts yield open slots while a higher-priority update alert is waiting.
+    if priority >= TOAST_PRIO_FEATURE && now_ms < board.high_prio_wait_until_ms {
+        return false;
+    }
+    if let Some(free) = board.entries.iter_mut().find(|e| e.active == 0) {
+        *free = ToastBoardEntry {
+            active: 1,
+            priority,
+            owner_key,
+            started_ms: now_ms,
+            heartbeat_ms: now_ms,
+            height_px: initial_height,
+            _pad: 0,
+        };
+        return true;
+    }
+    if priority < TOAST_PRIO_FEATURE {
+        board.high_prio_wait_until_ms = now_ms.saturating_add(500);
+    }
+    false
+}
+
+fn board_target_y_in(
+    board: &mut ToastBoard,
+    now_ms: u64,
+    owner_key: u64,
+    height_px: f32,
+    base_y: f32,
+    gap_px: f32,
+) -> f32 {
+    for e in &mut board.entries {
+        if e.active != 0 && e.owner_key == owner_key {
+            e.heartbeat_ms = now_ms;
+            e.height_px = height_px;
+        }
+    }
+    let mut active: Vec<ToastBoardEntry> = board
+        .entries
+        .iter()
+        .copied()
+        .filter(|e| e.active != 0)
+        .collect();
+    active.sort_by_key(|e| (e.priority, e.started_ms, e.owner_key));
+    let mut y = base_y;
+    for e in active {
+        if e.owner_key == owner_key {
+            break;
+        }
+        y += e.height_px.max(40.0) + gap_px;
+    }
+    y
+}
+
+fn board_release_in(board: &mut ToastBoard, owner_key: u64) {
+    for e in &mut board.entries {
+        if e.active != 0 && e.owner_key == owner_key {
+            e.active = 0;
+        }
+    }
+}
+
 fn with_toast_board<R>(f: impl FnOnce(&mut ToastBoard, u64) -> R) -> Option<R> {
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_ABANDONED: u32 = 0x0000_0080;
@@ -545,14 +632,7 @@ fn with_toast_board<R>(f: impl FnOnce(&mut ToastBoard, u64) -> R) -> Option<R> {
     }
     let now_ms = unsafe { GetTickCount64() };
     let board = unsafe { &mut *(h.board as *mut ToastBoard) };
-    if board.version != 1 {
-        board.version = 1;
-    }
-    for e in &mut board.entries {
-        if e.active != 0 && now_ms.saturating_sub(e.heartbeat_ms) > TOAST_STALE_MS {
-            e.active = 0;
-        }
-    }
+    board_expire_stale(board, now_ms);
     let result = f(board, now_ms);
     unsafe { ReleaseMutex(h.mutex as HANDLE) };
     Some(result)
@@ -560,73 +640,20 @@ fn with_toast_board<R>(f: impl FnOnce(&mut ToastBoard, u64) -> R) -> Option<R> {
 
 fn board_try_acquire(owner_key: u64, priority: u32, initial_height: f32) -> bool {
     with_toast_board(|board, now_ms| {
-        if let Some(existing) = board
-            .entries
-            .iter_mut()
-            .find(|e| e.active != 0 && e.owner_key == owner_key)
-        {
-            existing.heartbeat_ms = now_ms;
-            return true;
-        }
-        // Feature alerts yield open slots while a higher-priority update alert is waiting.
-        if priority >= TOAST_PRIO_FEATURE && now_ms < board.high_prio_wait_until_ms {
-            return false;
-        }
-        if let Some(free) = board.entries.iter_mut().find(|e| e.active == 0) {
-            *free = ToastBoardEntry {
-                active: 1,
-                priority,
-                owner_key,
-                started_ms: now_ms,
-                heartbeat_ms: now_ms,
-                height_px: initial_height,
-                _pad: 0,
-            };
-            return true;
-        }
-        if priority < TOAST_PRIO_FEATURE {
-            board.high_prio_wait_until_ms = now_ms.saturating_add(500);
-        }
-        false
+        board_try_acquire_in(board, now_ms, owner_key, priority, initial_height)
     })
     .unwrap_or(false)
 }
 
 fn board_update_and_target_y(owner_key: u64, height_px: f32, base_y: f32, gap_px: f32) -> f32 {
     with_toast_board(|board, now_ms| {
-        for e in &mut board.entries {
-            if e.active != 0 && e.owner_key == owner_key {
-                e.heartbeat_ms = now_ms;
-                e.height_px = height_px;
-            }
-        }
-        let mut active: Vec<ToastBoardEntry> = board
-            .entries
-            .iter()
-            .copied()
-            .filter(|e| e.active != 0)
-            .collect();
-        active.sort_by_key(|e| (e.priority, e.started_ms, e.owner_key));
-        let mut y = base_y;
-        for e in active {
-            if e.owner_key == owner_key {
-                break;
-            }
-            y += e.height_px.max(40.0) + gap_px;
-        }
-        y
+        board_target_y_in(board, now_ms, owner_key, height_px, base_y, gap_px)
     })
     .unwrap_or(base_y)
 }
 
 fn board_release(owner_key: u64) {
-    let _ = with_toast_board(|board, _now| {
-        for e in &mut board.entries {
-            if e.active != 0 && e.owner_key == owner_key {
-                e.active = 0;
-            }
-        }
-    });
+    let _ = with_toast_board(|board, _now| board_release_in(board, owner_key));
 }
 
 struct ToastActiveState {
@@ -3264,4 +3291,91 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
         let _ = unreg((*host).ctx, session.tick);
     }
     unsafe { vise_log(host, VISE_LOG_INFO, "NativeFirstPerson: shutdown") };
+}
+
+#[cfg(test)]
+mod toast_board_tests {
+    use super::*;
+
+    fn empty_board() -> ToastBoard {
+        ToastBoard {
+            version: 1,
+            _pad: 0,
+            high_prio_wait_until_ms: 0,
+            entries: [ToastBoardEntry {
+                active: 0,
+                priority: 0,
+                owner_key: 0,
+                started_ms: 0,
+                heartbeat_ms: 0,
+                height_px: 0.0,
+                _pad: 0,
+            }; MAX_VISIBLE_TOASTS],
+        }
+    }
+
+    #[test]
+    fn board_caps_at_four_and_yields_to_waiting_update_alerts() {
+        let mut b = empty_board();
+        assert!(board_try_acquire_in(
+            &mut b,
+            100,
+            1,
+            TOAST_PRIO_FEATURE,
+            80.0
+        ));
+        assert!(board_try_acquire_in(&mut b, 101, 2, TOAST_PRIO_MOD, 80.0));
+        assert!(board_try_acquire_in(&mut b, 102, 3, TOAST_PRIO_MOD, 80.0));
+        assert!(board_try_acquire_in(&mut b, 103, 4, TOAST_PRIO_MOD, 80.0));
+        assert!(!board_try_acquire_in(
+            &mut b,
+            110,
+            5,
+            TOAST_PRIO_VISE,
+            100.0
+        ));
+        board_release_in(&mut b, 1);
+        assert!(!board_try_acquire_in(
+            &mut b,
+            120,
+            6,
+            TOAST_PRIO_FEATURE,
+            80.0
+        ));
+        assert!(board_try_acquire_in(&mut b, 125, 5, TOAST_PRIO_VISE, 100.0));
+    }
+
+    #[test]
+    fn board_sorts_by_priority_uses_even_gaps_and_compacts_upward() {
+        let mut b = empty_board();
+        assert!(board_try_acquire_in(
+            &mut b,
+            10,
+            10,
+            TOAST_PRIO_FEATURE,
+            80.0
+        ));
+        assert!(board_try_acquire_in(&mut b, 20, 20, TOAST_PRIO_VISE, 100.0));
+        assert!(board_try_acquire_in(&mut b, 30, 30, TOAST_PRIO_MOD, 85.0));
+
+        let base = 300.0;
+        let gap = 12.0;
+        assert_eq!(board_target_y_in(&mut b, 31, 20, 100.0, base, gap), 300.0);
+        assert_eq!(board_target_y_in(&mut b, 31, 30, 85.0, base, gap), 412.0);
+        assert_eq!(board_target_y_in(&mut b, 31, 10, 80.0, base, gap), 509.0);
+
+        board_release_in(&mut b, 20);
+        assert_eq!(board_target_y_in(&mut b, 32, 30, 85.0, base, gap), 300.0);
+        assert_eq!(board_target_y_in(&mut b, 32, 10, 80.0, base, gap), 397.0);
+    }
+
+    #[test]
+    fn board_expires_stale_heartbeats() {
+        let mut b = empty_board();
+        assert!(board_try_acquire_in(&mut b, 100, 1, TOAST_PRIO_MOD, 80.0));
+        board_expire_stale(&mut b, 100 + TOAST_STALE_MS);
+        assert_eq!(b.entries[0].active, 1);
+        board_expire_stale(&mut b, 100 + TOAST_STALE_MS + 1);
+        assert_eq!(b.entries[0].active, 0);
+    }
 }
