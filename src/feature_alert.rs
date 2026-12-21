@@ -23,6 +23,9 @@ pub const MAX_UNSEEN_ALERTS: usize = 2;
 pub struct FeatureAnnouncement {
     /// Stable ID persisted to `seen_features.txt` once shown.
     pub id: &'static str,
+    /// When `true`, still shows on the initial creation of `seen_features.txt` instead of being
+    /// silently seeded into the baseline. Use only for a single transition release.
+    pub bypass_fresh_baseline: bool,
     /// Toast header title.
     pub title: &'static str,
     /// Primary toast body line.
@@ -94,16 +97,33 @@ fn collect_unseen(
     queue
 }
 
+fn ensure_state_file_exists(path: &Path) {
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = OpenOptions::new().create(true).append(true).open(path);
+}
+
 fn prepare_queue(
     path: &Path,
     features: &'static [FeatureAnnouncement],
-    ini_was_missing: bool,
 ) -> VecDeque<&'static FeatureAnnouncement> {
-    if ini_was_missing && !path.exists() {
+    if !path.exists() {
+        ensure_state_file_exists(path);
+        let mut queue = VecDeque::new();
         for feat in features {
-            let _ = record_seen(path, feat.id);
+            if feat.bypass_fresh_baseline {
+                if (feat.is_applicable)() {
+                    queue.push_back(feat);
+                }
+            } else {
+                let _ = record_seen(path, feat.id);
+            }
         }
-        return VecDeque::new();
+        return queue;
     }
 
     let mut queue = collect_unseen(path, features);
@@ -115,14 +135,14 @@ fn prepare_queue(
     queue
 }
 
-/// Queues unseen, applicable feature announcements from [`FEATURES`], seeding a silent baseline
-/// on fresh installs and capping returning-user backlogs at [`MAX_UNSEEN_ALERTS`].
-pub fn init(plugin_dir: Option<&Path>, ini_was_missing: bool) {
+/// Queues unseen, applicable feature announcements from [`FEATURES`], creating
+/// `seen_features.txt` on first launch and capping returning-user backlogs at [`MAX_UNSEEN_ALERTS`].
+pub fn init(plugin_dir: Option<&Path>) {
     let Some(dir) = plugin_dir else {
         return;
     };
     let path = state_path(dir);
-    let entries = prepare_queue(&path, FEATURES, ini_was_missing);
+    let entries = prepare_queue(&path, FEATURES);
     if entries.is_empty() {
         return;
     }
@@ -212,6 +232,7 @@ mod tests {
     static TEST_FEATURES: &[FeatureAnnouncement] = &[
         FeatureAnnouncement {
             id: "feat_a",
+            bypass_fresh_baseline: false,
             title: "New in NativeFirstPerson",
             line1: "Feature A is now available.",
             line2: "Configure it in NativeFirstPerson.ini.",
@@ -219,6 +240,7 @@ mod tests {
         },
         FeatureAnnouncement {
             id: "feat_disabled",
+            bypass_fresh_baseline: false,
             title: "Disabled",
             line1: "Should not appear.",
             line2: "",
@@ -226,6 +248,7 @@ mod tests {
         },
         FeatureAnnouncement {
             id: "feat_b",
+            bypass_fresh_baseline: false,
             title: "New in NativeFirstPerson",
             line1: "Feature B is now available.",
             line2: "Configure it in NativeFirstPerson.ini.",
@@ -281,16 +304,24 @@ mod tests {
     }
 
     #[test]
-    fn fresh_install_seeds_silent_baseline_without_queueing_toasts() {
+    fn fresh_install_creates_baseline_and_empty_file() {
         let root = temp_dir("fresh");
         let path = state_path(&root);
 
-        let queued = prepare_queue(&path, TEST_FEATURES, true);
+        let queued = prepare_queue(&path, TEST_FEATURES);
+        assert!(path.exists());
         assert!(queued.is_empty());
         assert!(is_seen(&path, "feat_a"));
         assert!(is_seen(&path, "feat_b"));
 
+        let empty_root = temp_dir("empty");
+        let empty_path = state_path(&empty_root);
+        let empty_q = prepare_queue(&empty_path, &[]);
+        assert!(empty_q.is_empty());
+        assert!(empty_path.exists());
+
         let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&empty_root);
     }
 
     #[test]
@@ -298,6 +329,7 @@ mod tests {
         static MANY: &[FeatureAnnouncement] = &[
             FeatureAnnouncement {
                 id: "f1",
+                bypass_fresh_baseline: false,
                 title: "New",
                 line1: "1",
                 line2: "",
@@ -305,6 +337,7 @@ mod tests {
             },
             FeatureAnnouncement {
                 id: "f2",
+                bypass_fresh_baseline: false,
                 title: "New",
                 line1: "2",
                 line2: "",
@@ -312,6 +345,7 @@ mod tests {
             },
             FeatureAnnouncement {
                 id: "f3",
+                bypass_fresh_baseline: false,
                 title: "New",
                 line1: "3",
                 line2: "",
@@ -319,6 +353,7 @@ mod tests {
             },
             FeatureAnnouncement {
                 id: "f4",
+                bypass_fresh_baseline: false,
                 title: "New",
                 line1: "4",
                 line2: "",
@@ -327,8 +362,9 @@ mod tests {
         ];
         let root = temp_dir("cap");
         let path = state_path(&root);
+        ensure_state_file_exists(&path);
 
-        let queued = prepare_queue(&path, MANY, false);
+        let queued = prepare_queue(&path, MANY);
         let ids: Vec<&str> = queued.iter().map(|f| f.id).collect();
         assert_eq!(ids, vec!["f3", "f4"]);
         assert!(is_seen(&path, "f1"));
