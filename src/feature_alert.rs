@@ -14,6 +14,10 @@ use std::sync::Mutex;
 use crate::log;
 use crate::update_check::UpdateNotice;
 
+/// Maximum number of unseen feature alerts shown to a returning user who skipped several releases.
+/// Older unseen entries beyond this cap are silently marked as seen.
+pub const MAX_UNSEEN_ALERTS: usize = 2;
+
 /// Declarative definition of a one-time feature announcement.
 #[derive(Clone, Copy)]
 pub struct FeatureAnnouncement {
@@ -90,13 +94,35 @@ fn collect_unseen(
     queue
 }
 
-/// Queues all unseen, applicable feature announcements from [`FEATURES`].
-pub fn init(plugin_dir: Option<&Path>) {
+fn prepare_queue(
+    path: &Path,
+    features: &'static [FeatureAnnouncement],
+    ini_was_missing: bool,
+) -> VecDeque<&'static FeatureAnnouncement> {
+    if ini_was_missing && !path.exists() {
+        for feat in features {
+            let _ = record_seen(path, feat.id);
+        }
+        return VecDeque::new();
+    }
+
+    let mut queue = collect_unseen(path, features);
+    while queue.len() > MAX_UNSEEN_ALERTS {
+        if let Some(older) = queue.pop_front() {
+            let _ = record_seen(path, older.id);
+        }
+    }
+    queue
+}
+
+/// Queues unseen, applicable feature announcements from [`FEATURES`], seeding a silent baseline
+/// on fresh installs and capping returning-user backlogs at [`MAX_UNSEEN_ALERTS`].
+pub fn init(plugin_dir: Option<&Path>, ini_was_missing: bool) {
     let Some(dir) = plugin_dir else {
         return;
     };
     let path = state_path(dir);
-    let entries = collect_unseen(&path, FEATURES);
+    let entries = prepare_queue(&path, FEATURES, ini_was_missing);
     if entries.is_empty() {
         return;
     }
@@ -250,6 +276,65 @@ mod tests {
         let remaining = collect_unseen(&path, TEST_FEATURES);
         let ids: Vec<&str> = remaining.iter().map(|f| f.id).collect();
         assert_eq!(ids, vec!["feat_b"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_install_seeds_silent_baseline_without_queueing_toasts() {
+        let root = temp_dir("fresh");
+        let path = state_path(&root);
+
+        let queued = prepare_queue(&path, TEST_FEATURES, true);
+        assert!(queued.is_empty());
+        assert!(is_seen(&path, "feat_a"));
+        assert!(is_seen(&path, "feat_b"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn returning_user_backlog_caps_to_latest_and_retires_older() {
+        static MANY: &[FeatureAnnouncement] = &[
+            FeatureAnnouncement {
+                id: "f1",
+                title: "New",
+                line1: "1",
+                line2: "",
+                is_applicable: always_on,
+            },
+            FeatureAnnouncement {
+                id: "f2",
+                title: "New",
+                line1: "2",
+                line2: "",
+                is_applicable: always_on,
+            },
+            FeatureAnnouncement {
+                id: "f3",
+                title: "New",
+                line1: "3",
+                line2: "",
+                is_applicable: always_on,
+            },
+            FeatureAnnouncement {
+                id: "f4",
+                title: "New",
+                line1: "4",
+                line2: "",
+                is_applicable: always_on,
+            },
+        ];
+        let root = temp_dir("cap");
+        let path = state_path(&root);
+
+        let queued = prepare_queue(&path, MANY, false);
+        let ids: Vec<&str> = queued.iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec!["f3", "f4"]);
+        assert!(is_seen(&path, "f1"));
+        assert!(is_seen(&path, "f2"));
+        assert!(!is_seen(&path, "f3"));
+        assert!(!is_seen(&path, "f4"));
 
         let _ = fs::remove_dir_all(&root);
     }

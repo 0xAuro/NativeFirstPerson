@@ -57,8 +57,9 @@ pub(crate) fn ensure_runtime_init() {
             .as_deref()
             .map(fov_sync::native_ini_path_for_dir)
             .unwrap_or_else(|| std::path::PathBuf::from("plugins/NativeFirstPerson.ini"));
+        let ini_was_missing = !native.exists();
         fov_sync::init(native);
-        feature_alert::init(dir.as_deref());
+        feature_alert::init(dir.as_deref(), ini_was_missing);
         update_check::check_vise_version(dir.as_deref());
         update_check::start_async_if_enabled();
     });
