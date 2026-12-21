@@ -1068,4 +1068,42 @@ mod tests {
         let (_, _, moved2) = mt.update(120.0, 200.0, false);
         assert!(moved2);
     }
+
+    #[test]
+    fn pause_page_clamps_bounds_and_keeps_unrelated_settings_isolated() {
+        let mut st = PausePageState::new();
+        st.open_with(FOV_MAX, FOV_MIN, 0, true);
+
+        // Stepping past max clamps at FOV_MAX without affecting other rows.
+        st.apply(MenuAction::Right(5));
+        assert_eq!(st.foot_slot, FOV_MAX);
+        assert_eq!(st.vehicle_slot, FOV_MIN);
+        assert!(st.check_updates);
+
+        // Stepping below FOV_MIN snaps cleanly to 0 (Game Default).
+        st.apply(MenuAction::Down);
+        assert_eq!(st.selected_row(), MenuRow::InVehicleFov);
+        st.apply(MenuAction::Left(1));
+        assert_eq!(st.vehicle_slot, 0);
+        st.apply(MenuAction::Left(5));
+        assert_eq!(st.vehicle_slot, 0);
+
+        // Toggling UpdateAlerts does not alter any FOV slot.
+        st.apply(MenuAction::Down);
+        st.apply(MenuAction::Down);
+        assert_eq!(st.selected_row(), MenuRow::UpdateAlerts);
+        st.apply(MenuAction::Accept);
+        assert!(!st.check_updates);
+        assert_eq!(st.foot_slot, FOV_MAX);
+        assert_eq!(st.vehicle_slot, 0);
+
+        // ResetDefaults resets FOV slots to 0 without clobbering check_updates.
+        st.apply(MenuAction::Down);
+        assert_eq!(st.selected_row(), MenuRow::ResetDefaults);
+        st.apply(MenuAction::Accept);
+        assert_eq!(st.foot_slot, 0);
+        assert_eq!(st.vehicle_slot, 0);
+        assert_eq!(st.third_person_slot, 0);
+        assert!(!st.check_updates);
+    }
 }

@@ -296,4 +296,15 @@ mod tests {
         assert!(!resolve_in_vehicle(0, false));
         assert!(resolve_in_vehicle(0, true));
     }
+
+    #[test]
+    fn adjusted_is_strictly_monotonic_across_valid_horizontal_fov_range() {
+        let low = adjusted(54.0, 70.0).expect("70 deg valid");
+        let mid = adjusted(54.0, 90.0).expect("90 deg valid");
+        let high = adjusted(54.0, 120.0).expect("120 deg valid");
+        assert!(low < mid && mid < high, "expected {low} < {mid} < {high}");
+        // Higher native vertical FOV (e.g. narrow/4:3 or wider lens) stays within valid bounds.
+        let wide_lens = adjusted(75.0, 110.0).expect("75/110 valid");
+        assert!(wide_lens.is_finite() && wide_lens > 0.0 && wide_lens < 130.0);
+    }
 }
