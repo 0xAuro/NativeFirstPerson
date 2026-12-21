@@ -18,6 +18,7 @@ extern "system" {
 }
 
 use crate::button_icons::{self, IconId};
+use crate::feature_alert;
 use crate::fov_sync;
 use crate::hooks;
 use crate::log;
@@ -59,6 +60,7 @@ const UPDATE_HINT_RETRY_INTERVAL_S: f64 = 2.0;
 const UPDATE_HINT_MAX_ATTEMPTS: u32 = 10;
 
 const TOAST_TOTAL_S: f32 = 30.0;
+const FEATURE_TOAST_TOTAL_S: f32 = 15.0;
 const TOAST_FADE_IN_S: f32 = 0.35;
 const TOAST_FADE_OUT_S: f32 = 0.60;
 const PAUSE_FADE_IN_S: f32 = 0.16;
@@ -475,6 +477,7 @@ impl Drop for ToastActiveState {
 
 static TOAST_STATE: Mutex<Option<ToastActiveState>> = Mutex::new(None);
 static VISE_TOAST_STATE: Mutex<Option<ToastActiveState>> = Mutex::new(None);
+static FEATURE_TOAST_STATE: Mutex<Option<ToastActiveState>> = Mutex::new(None);
 static HINT_STATE: Mutex<UpdateHintState> = Mutex::new(UpdateHintState {
     elapsed_s: 0.0,
     next_try_s: UPDATE_HINT_INITIAL_DELAY_S,
@@ -623,12 +626,12 @@ pub fn try_install_with_base(base: usize, host: Option<usize>) {
     );
 }
 
-fn toast_alpha(elapsed_s: f32) -> f32 {
-    if elapsed_s < 0.0 || elapsed_s >= TOAST_TOTAL_S {
+fn toast_alpha(elapsed_s: f32, total_s: f32) -> f32 {
+    if elapsed_s < 0.0 || elapsed_s >= total_s {
         return 0.0;
     }
     let fade_in = (elapsed_s / TOAST_FADE_IN_S).clamp(0.0, 1.0);
-    let fade_out = ((TOAST_TOTAL_S - elapsed_s) / TOAST_FADE_OUT_S).clamp(0.0, 1.0);
+    let fade_out = ((total_s - elapsed_s) / TOAST_FADE_OUT_S).clamp(0.0, 1.0);
     fade_in.min(fade_out)
 }
 
@@ -2411,10 +2414,11 @@ unsafe fn draw_toast_card(
     d: &ViseDrawApi,
     notice: &update_check::UpdateNotice,
     elapsed_s: f32,
+    total_s: f32,
     slot: u32,
     accent: (f32, f32, f32),
 ) {
-    let alpha = toast_alpha(elapsed_s);
+    let alpha = toast_alpha(elapsed_s, total_s);
     if alpha <= 0.001 {
         return;
     }
@@ -2424,7 +2428,7 @@ unsafe fn draw_toast_card(
     let (line1, line2) = notice.toast_lines();
     let line3 = matches!(notice, update_check::UpdateNotice::OutdatedVise { .. })
         .then(update_check::vise_requesters_line);
-    let remaining_s = (TOAST_TOTAL_S - elapsed_s).ceil().max(1.0) as u32;
+    let remaining_s = (total_s - elapsed_s).ceil().max(1.0) as u32;
     let timer_text = format!("(hiding alert in {remaining_s}s)");
 
     let title_px = 19.5 * s;
@@ -2598,29 +2602,38 @@ unsafe fn draw_toast_card(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn tick_and_draw_toast(
     d: &ViseDrawApi,
     notice: Option<update_check::UpdateNotice>,
     state: &Mutex<Option<ToastActiveState>>,
     clear: fn(),
+    on_first_show: Option<fn()>,
+    total_s: f32,
     start_slot: u32,
     end_slot: u32,
 ) {
     let Some(notice) = notice else {
         return;
     };
-    let (elapsed_s, slot) = {
+    let (elapsed_s, slot, first_show) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let first = guard.is_none();
         let st = guard.get_or_insert_with(|| ToastActiveState::acquire_in(start_slot, end_slot));
-        (st.started.elapsed().as_secs_f32(), st.slot)
+        (st.started.elapsed().as_secs_f32(), st.slot, first)
     };
-    if elapsed_s >= TOAST_TOTAL_S {
+    if first_show {
+        if let Some(cb) = on_first_show {
+            cb();
+        }
+    }
+    if elapsed_s >= total_s {
         clear();
         *state.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return;
     }
     let accent = notice.toast_accent();
-    unsafe { draw_toast_card(d, &notice, elapsed_s, slot, accent) };
+    unsafe { draw_toast_card(d, &notice, elapsed_s, total_s, slot, accent) };
 }
 
 unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
@@ -2644,6 +2657,8 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
                 update_check::peek_pending_vise(),
                 &VISE_TOAST_STATE,
                 update_check::clear_pending_vise,
+                None,
+                TOAST_TOTAL_S,
                 0,
                 1,
             );
@@ -2656,6 +2671,22 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
                 update_check::peek_pending_mod(),
                 &TOAST_STATE,
                 update_check::clear_pending_mod,
+                None,
+                TOAST_TOTAL_S,
+                1,
+                5,
+            );
+        }
+    }
+    if feature_alert::has_pending() {
+        unsafe {
+            tick_and_draw_toast(
+                d,
+                feature_alert::peek_pending(),
+                &FEATURE_TOAST_STATE,
+                feature_alert::clear_pending,
+                Some(feature_alert::mark_shown),
+                FEATURE_TOAST_TOTAL_S,
                 1,
                 5,
             );
@@ -2977,6 +3008,9 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
     crate::sony_hid::stop();
     *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *VISE_TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *FEATURE_TOAST_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
     *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
     if let Some(pause_handle) = session.pause_entry {
