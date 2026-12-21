@@ -2,10 +2,10 @@
 
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 #[link(name = "kernel32")]
@@ -15,6 +15,24 @@ extern "system" {
         b_initial_owner: i32,
         lp_name: *const u16,
     ) -> HANDLE;
+    fn WaitForSingleObject(handle: HANDLE, milliseconds: u32) -> u32;
+    fn ReleaseMutex(handle: HANDLE) -> i32;
+    fn CreateFileMappingW(
+        file: HANDLE,
+        attrs: *const c_void,
+        protect: u32,
+        max_size_high: u32,
+        max_size_low: u32,
+        name: *const u16,
+    ) -> HANDLE;
+    fn MapViewOfFile(
+        mapping: HANDLE,
+        desired_access: u32,
+        offset_high: u32,
+        offset_low: u32,
+        bytes_to_map: usize,
+    ) -> *mut c_void;
+    fn GetTickCount64() -> u64;
 }
 
 use crate::button_icons::{self, IconId};
@@ -54,15 +72,21 @@ const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
 const NATIVE_PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
 /// `PED::IS_PED_IN_ANY_VEHICLE(Ped, bool, bool, bool) -> bool`
 const NATIVE_IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
-const UPDATE_HINT_SECONDS: f32 = 30.0;
+const UPDATE_HINT_SECONDS: f32 = 15.0;
 const UPDATE_HINT_INITIAL_DELAY_S: f64 = 4.0;
 const UPDATE_HINT_RETRY_INTERVAL_S: f64 = 2.0;
 const UPDATE_HINT_MAX_ATTEMPTS: u32 = 10;
 
-const TOAST_TOTAL_S: f32 = 30.0;
+const TOAST_TOTAL_S: f32 = 15.0;
 const FEATURE_TOAST_TOTAL_S: f32 = 15.0;
-const MAX_VISIBLE_TOASTS: u32 = 4;
-const TOAST_MIN_SLOT_H: f32 = 108.0;
+const MAX_VISIBLE_TOASTS: usize = 4;
+const TOAST_GAP_PX: f32 = 12.0;
+const TOAST_STALE_MS: u64 = 2000;
+const FEATURE_GRACE_S: f32 = 1.5;
+const TOAST_MOD_ID: u64 = 2; // 1 = NativeQuit, 2 = NativeFirstPerson, 3 = NativeTransmission
+const TOAST_PRIO_VISE: u32 = 0;
+const TOAST_PRIO_MOD: u32 = 1;
+const TOAST_PRIO_FEATURE: u32 = 2;
 const TOAST_FADE_IN_S: f32 = 0.35;
 const TOAST_FADE_OUT_S: f32 = 0.60;
 const PAUSE_FADE_IN_S: f32 = 0.16;
@@ -433,43 +457,224 @@ static PAD_POLLER: Mutex<GamepadPoller> = Mutex::new(GamepadPoller::new());
 static KEY_POLLER: Mutex<KeyboardPoller> = Mutex::new(KeyboardPoller::new());
 static MOUSE_TRACKER: Mutex<MouseTracker> = Mutex::new(MouseTracker::new());
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ToastBoardEntry {
+    active: u32,
+    priority: u32,
+    owner_key: u64,
+    started_ms: u64,
+    heartbeat_ms: u64,
+    height_px: f32,
+    _pad: u32,
+}
+
+#[repr(C)]
+struct ToastBoard {
+    version: u32,
+    _pad: u32,
+    high_prio_wait_until_ms: u64,
+    entries: [ToastBoardEntry; MAX_VISIBLE_TOASTS],
+}
+
+struct ToastBoardHandle {
+    mutex: usize,
+    _mapping: usize,
+    board: usize,
+}
+
+static TOAST_BOARD: OnceLock<Option<ToastBoardHandle>> = OnceLock::new();
+static HUD_FIRST_SEEN: OnceLock<Instant> = OnceLock::new();
+
+fn toast_board() -> Option<&'static ToastBoardHandle> {
+    TOAST_BOARD
+        .get_or_init(|| {
+            const PAGE_READWRITE: u32 = 0x04;
+            const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+            let pid = unsafe { GetCurrentProcessId() };
+            let lock_name: Vec<u16> = format!("Local\\AuroViseToastBoardLock_{pid}\0")
+                .encode_utf16()
+                .collect();
+            let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, lock_name.as_ptr()) };
+            if mutex.is_null() {
+                return None;
+            }
+            let map_name: Vec<u16> = format!("Local\\AuroViseToastBoard_{pid}\0")
+                .encode_utf16()
+                .collect();
+            let size = std::mem::size_of::<ToastBoard>() as u32;
+            let invalid = -1isize as HANDLE;
+            let mapping = unsafe {
+                CreateFileMappingW(
+                    invalid,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    size,
+                    map_name.as_ptr(),
+                )
+            };
+            if mapping.is_null() {
+                unsafe { CloseHandle(mutex) };
+                return None;
+            }
+            let ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size as usize) };
+            if ptr.is_null() {
+                unsafe {
+                    CloseHandle(mapping);
+                    CloseHandle(mutex);
+                }
+                return None;
+            }
+            Some(ToastBoardHandle {
+                mutex: mutex as usize,
+                _mapping: mapping as usize,
+                board: ptr as usize,
+            })
+        })
+        .as_ref()
+}
+
+fn with_toast_board<R>(f: impl FnOnce(&mut ToastBoard, u64) -> R) -> Option<R> {
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x0000_0080;
+    let h = toast_board()?;
+    let wait = unsafe { WaitForSingleObject(h.mutex as HANDLE, 50) };
+    if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+        return None;
+    }
+    let now_ms = unsafe { GetTickCount64() };
+    let board = unsafe { &mut *(h.board as *mut ToastBoard) };
+    if board.version != 1 {
+        board.version = 1;
+    }
+    for e in &mut board.entries {
+        if e.active != 0 && now_ms.saturating_sub(e.heartbeat_ms) > TOAST_STALE_MS {
+            e.active = 0;
+        }
+    }
+    let result = f(board, now_ms);
+    unsafe { ReleaseMutex(h.mutex as HANDLE) };
+    Some(result)
+}
+
+fn board_try_acquire(owner_key: u64, priority: u32, initial_height: f32) -> bool {
+    with_toast_board(|board, now_ms| {
+        if let Some(existing) = board
+            .entries
+            .iter_mut()
+            .find(|e| e.active != 0 && e.owner_key == owner_key)
+        {
+            existing.heartbeat_ms = now_ms;
+            return true;
+        }
+        // Feature alerts yield open slots while a higher-priority update alert is waiting.
+        if priority >= TOAST_PRIO_FEATURE && now_ms < board.high_prio_wait_until_ms {
+            return false;
+        }
+        if let Some(free) = board.entries.iter_mut().find(|e| e.active == 0) {
+            *free = ToastBoardEntry {
+                active: 1,
+                priority,
+                owner_key,
+                started_ms: now_ms,
+                heartbeat_ms: now_ms,
+                height_px: initial_height,
+                _pad: 0,
+            };
+            return true;
+        }
+        if priority < TOAST_PRIO_FEATURE {
+            board.high_prio_wait_until_ms = now_ms.saturating_add(500);
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
+fn board_update_and_target_y(owner_key: u64, height_px: f32, base_y: f32, gap_px: f32) -> f32 {
+    with_toast_board(|board, now_ms| {
+        for e in &mut board.entries {
+            if e.active != 0 && e.owner_key == owner_key {
+                e.heartbeat_ms = now_ms;
+                e.height_px = height_px;
+            }
+        }
+        let mut active: Vec<ToastBoardEntry> = board
+            .entries
+            .iter()
+            .copied()
+            .filter(|e| e.active != 0)
+            .collect();
+        active.sort_by_key(|e| (e.priority, e.started_ms, e.owner_key));
+        let mut y = base_y;
+        for e in active {
+            if e.owner_key == owner_key {
+                break;
+            }
+            y += e.height_px.max(40.0) + gap_px;
+        }
+        y
+    })
+    .unwrap_or(base_y)
+}
+
+fn board_release(owner_key: u64) {
+    let _ = with_toast_board(|board, _now| {
+        for e in &mut board.entries {
+            if e.active != 0 && e.owner_key == owner_key {
+                e.active = 0;
+            }
+        }
+    });
+}
+
 struct ToastActiveState {
     started: Instant,
-    slot: u32,
-    mutex: usize,
+    last_frame: Instant,
+    owner_key: u64,
+    smooth_y: Option<f32>,
 }
 
 impl ToastActiveState {
-    fn try_acquire() -> Option<Self> {
-        let pid = unsafe { GetCurrentProcessId() };
-        for slot in 0..MAX_VISIBLE_TOASTS {
-            let name: Vec<u16> = format!("Local\\AuroViseToastSlot_{pid}_{slot}\0")
-                .encode_utf16()
-                .collect();
-            let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-            if h.is_null() {
-                continue;
-            }
-            if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-                return Some(Self {
-                    started: Instant::now(),
-                    slot,
-                    mutex: h as usize,
-                });
-            }
-            unsafe { CloseHandle(h) };
+    fn try_acquire(owner_key: u64, priority: u32, initial_height: f32) -> Option<Self> {
+        if !board_try_acquire(owner_key, priority, initial_height) {
+            return None;
         }
-        None
+        let now = Instant::now();
+        Some(Self {
+            started: now,
+            last_frame: now,
+            owner_key,
+            smooth_y: None,
+        })
+    }
+
+    fn advance_y(&mut self, card_h: f32, base_y: f32, gap_px: f32) -> f32 {
+        let target_y = board_update_and_target_y(self.owner_key, card_h, base_y, gap_px);
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+        let y = match self.smooth_y {
+            Some(cur) => {
+                let k = 1.0 - (-14.0 * dt).exp();
+                let next = cur + (target_y - cur) * k;
+                if (target_y - next).abs() < 0.5 {
+                    target_y
+                } else {
+                    next
+                }
+            }
+            None => target_y,
+        };
+        self.smooth_y = Some(y);
+        y
     }
 }
 
 impl Drop for ToastActiveState {
     fn drop(&mut self) {
-        if self.mutex != 0 {
-            unsafe {
-                CloseHandle(self.mutex as HANDLE);
-            }
-        }
+        board_release(self.owner_key);
     }
 }
 
@@ -2413,7 +2618,7 @@ unsafe fn draw_toast_card(
     notice: &update_check::UpdateNotice,
     elapsed_s: f32,
     total_s: f32,
-    slot: u32,
+    state: &Mutex<Option<ToastActiveState>>,
     accent: (f32, f32, f32),
 ) {
     let alpha = toast_alpha(elapsed_s, total_s);
@@ -2476,10 +2681,15 @@ unsafe fn draw_toast_card(
     };
     let card_h = pad_y * 2.0 + th + gap + l1h + gap * 0.7 + l2h + extra_h;
 
-    // Shared 4-slot vertical stack (0..4) coordinated across all 0xAuro plugins.
-    let slot_stride = card_h.max(TOAST_MIN_SLOT_H * s) + 12.0 * s;
+    let base_y = (d.viewport_height * 0.34).max(24.0 * s);
     let x = 28.0 * s;
-    let y = (d.viewport_height * 0.34 + (slot as f32) * slot_stride).max(24.0 * s);
+    let y = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(st) => st.advance_y(card_h, base_y, TOAST_GAP_PX * s),
+            None => base_y,
+        }
+    };
     let rounding = 8.0 * s;
 
     unsafe {
@@ -2599,6 +2809,7 @@ unsafe fn draw_toast_card(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn tick_and_draw_toast(
     d: &ViseDrawApi,
     notice: Option<update_check::UpdateNotice>,
@@ -2606,22 +2817,40 @@ unsafe fn tick_and_draw_toast(
     clear: fn(),
     on_first_show: Option<fn()>,
     total_s: f32,
+    owner_key: u64,
+    priority: u32,
 ) {
     let Some(notice) = notice else {
         return;
     };
-    let (elapsed_s, slot, first_show) = {
+    if priority >= TOAST_PRIO_FEATURE {
+        let hud_age = HUD_FIRST_SEEN
+            .get_or_init(Instant::now)
+            .elapsed()
+            .as_secs_f32();
+        if hud_age < FEATURE_GRACE_S {
+            return;
+        }
+    }
+    let s = (d.viewport_height / 1080.0).clamp(0.75, 2.0);
+    let initial_h = if priority == TOAST_PRIO_VISE {
+        102.0 * s
+    } else {
+        85.0 * s
+    };
+    let (elapsed_s, first_show) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let first = guard.is_none();
         if first {
-            let Some(acquired) = ToastActiveState::try_acquire() else {
-                // All 4 cross-mod toast slots are occupied; defer until one frees up.
+            let Some(acquired) = ToastActiveState::try_acquire(owner_key, priority, initial_h)
+            else {
+                // All 4 cross-mod toast slots are occupied (or reserved for waiting update alerts).
                 return;
             };
             *guard = Some(acquired);
         }
         let st = guard.as_ref().unwrap();
-        (st.started.elapsed().as_secs_f32(), st.slot, first)
+        (st.started.elapsed().as_secs_f32(), first)
     };
     if first_show {
         if let Some(cb) = on_first_show {
@@ -2634,13 +2863,14 @@ unsafe fn tick_and_draw_toast(
         return;
     }
     let accent = notice.toast_accent();
-    unsafe { draw_toast_card(d, &notice, elapsed_s, total_s, slot, accent) };
+    unsafe { draw_toast_card(d, &notice, elapsed_s, total_s, state, accent) };
 }
 
 unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     if draw.is_null() {
         return;
     }
+    let _ = HUD_FIRST_SEEN.get_or_init(Instant::now);
     let d = unsafe { &*draw };
     if (d.size as usize) < std::mem::offset_of!(ViseDrawApi, draw_text_px)
         || d.viewport_width <= 0.0
@@ -2660,6 +2890,8 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
                 update_check::clear_pending_vise,
                 None,
                 TOAST_TOTAL_S,
+                TOAST_MOD_ID << 32,
+                TOAST_PRIO_VISE,
             );
         }
     }
@@ -2672,6 +2904,8 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
                 update_check::clear_pending_mod,
                 None,
                 TOAST_TOTAL_S,
+                (TOAST_MOD_ID << 32) | 1,
+                TOAST_PRIO_MOD,
             );
         }
     }
@@ -2684,6 +2918,8 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
                 feature_alert::clear_pending,
                 Some(feature_alert::mark_shown),
                 FEATURE_TOAST_TOTAL_S,
+                (TOAST_MOD_ID << 32) | 2,
+                TOAST_PRIO_FEATURE,
             );
         }
     }
