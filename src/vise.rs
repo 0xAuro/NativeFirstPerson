@@ -3244,7 +3244,7 @@ pub unsafe extern "C" fn vise_plugin_init(
 
 /// Unregisters the VISE tick callback on host shutdown.
 ///
-/// Note: installed `larp-loader::callhook` thunks remain mapped in the process, so this
+/// Note: installed `crate::callhook` thunks remain mapped in the process, so this
 /// plugin assumes the host keeps it loaded until process exit.
 ///
 /// # Safety

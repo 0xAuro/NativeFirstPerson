@@ -92,15 +92,6 @@ jobs:
         with:
           toolchain: "1.100.1"
 
-      - name: Fetch dependencies
-        if: steps.gate.outputs.skip != 'true'
-        run: cargo fetch --locked
-
-      - name: Patch vodka larp-loader __cpuid for stable Rust
-        if: steps.gate.outputs.skip != 'true'
-        shell: pwsh
-        run: ./.github/scripts/patch-vodka-larp-loader-cpuid.ps1
-
       - name: Build NativeFirstPerson (release)
         if: steps.gate.outputs.skip != 'true'
         run: cargo build --release --locked
@@ -160,7 +151,7 @@ jobs:
             echo "This release is a **convenient packaged build** of what is in the repo, not the only way to use NativeFirstPerson."
             echo
             echo "> [!NOTE]"
-            echo "> Prefer not to trust a binary? [Clone the source](https://github.com/${GITHUB_REPOSITORY}), run \`cargo fetch --locked\`, \`./.github/scripts/patch-vodka-larp-loader-cpuid.ps1\`, and \`cargo build --release --locked\`, rename \`NativeFirstPerson.dll\` → \`NativeFirstPerson.asi\`, and copy \`NativeFirstPerson.ini.example\` beside it."
+            echo "> Prefer not to trust a binary? [Clone the source](https://github.com/${GITHUB_REPOSITORY}), run \`cargo build --release --locked\`, rename \`NativeFirstPerson.dll\` → \`NativeFirstPerson.asi\`, and copy \`NativeFirstPerson.ini.example\` beside it."
             echo
             echo "## Install"
             echo

@@ -2,10 +2,10 @@
 
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
+use crate::callhook::{self, Regs};
 use crate::fov_sync;
 use crate::hooks::{ptr_ok, rel32_call_target, CLASS_IN_VEHICLE, CLASS_ON_FOOT, HOOKS};
 use crate::log;
-use larp_loader::callhook::{self, Regs};
 
 const PUBLISH_CALL: usize = 0x00c6_cb20;
 /// Reference publish RVA (`first_person_fov.rs`); the call at [`PUBLISH_CALL`] may target another mapping.

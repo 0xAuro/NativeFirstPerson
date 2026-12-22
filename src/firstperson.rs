@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
+use crate::callhook::{self, Regs};
 use crate::hooks::{call_targets, ptr_ok, NativeFirstPersonHooks};
-use larp_loader::callhook::{self, Regs};
 
 const THIRD_PERSON: u32 = 0;
 const FIRST_PERSON: u32 = 2;

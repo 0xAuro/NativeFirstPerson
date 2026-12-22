@@ -17,13 +17,13 @@ import sync_readme_download_badge as badge
 class BadgeScriptTests(unittest.TestCase):
     def test_bump_versions_does_not_rewrite_unrelated_version_strings(self) -> None:
         sample = (
-            "Uses larp-loader v0.1.1 and "
+            "Uses helper v0.1.1 and "
             "NativeFirstPerson-v0.1.1.zip "
             "https://example.com/releases/tag/v0.1.1 "
             "https://img.shields.io/badge/foo%2Fv0.1.1"
         )
         out = badge._bump_versions(sample, "0.1.1", "0.2.0")
-        self.assertIn("Uses larp-loader v0.1.1", out)
+        self.assertIn("Uses helper v0.1.1", out)
         self.assertIn("NativeFirstPerson-v0.2.0.zip", out)
         self.assertIn("releases/tag/v0.2.0", out)
         self.assertIn("%2Fv0.2.0", out)
@@ -56,8 +56,8 @@ class IssueTemplateSyncTests(unittest.TestCase):
         "  - type: input\n"
         "    id: port_and_vise\n"
         "    attributes:\n"
-        "      label: Port / host and VISE version\n"
-        "      placeholder: e.g. Vodka (latest), VISE v0.8.0\n"
+        "      label: Host runtime and VISE version\n"
+        "      placeholder: e.g. VISE v0.8.0\n"
     )
 
     def test_updates_mod_and_vise_placeholders_from_compat_file(self) -> None:
@@ -77,7 +77,7 @@ class IssueTemplateSyncTests(unittest.TestCase):
                 sys.argv = old_argv
             result = tpl.read_text(encoding="utf-8")
             self.assertIn("placeholder: e.g. v0.4.1", result)
-            self.assertIn("placeholder: e.g. Vodka (latest), VISE v0.9.7", result)
+            self.assertIn("placeholder: e.g. VISE v0.9.7", result)
 
     def test_falls_back_to_min_vise_version_when_recommended_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

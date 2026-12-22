@@ -37,11 +37,8 @@ GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships 
 ## Compatibility & Requirements
 
 - Windows 10 or 11 x64
-- A supported title build (hooks target the base image directly, so it works on **any port/runtime** with VISE — such as [vodka](https://github.com/skuza-oss/vodka) and other compatible hosts — that does not already include larp PR `#2767`)
+- A supported title build on any VISE-compatible host runtime that does not already ship a native first-person toggle (if already present, byte prechecks safely disable the plugin instead of conflicting)
 - [VISE loader](https://github.com/letilav0/VISE) (`v0.9.7+` recommended) installed with a working `plugins/` folder
-
-> [!IMPORTANT]
-> Not needed on upstream **larp**, which already ships first-person view natively (if loaded there, byte prechecks safely disable the plugin instead of conflicting).
 
 ## Quick start
 
@@ -55,20 +52,17 @@ No Rust or `cargo` needed.
 ### Build from source ![Static Badge](https://img.shields.io/badge/Devs-o?color=purple)
 
 - [Rust](https://www.rust-lang.org/) via [`rust-toolchain.toml`](rust-toolchain.toml)
-- Network reachability to GitHub for `larp-loader` from [skuza-oss/vodka](https://github.com/skuza-oss/vodka) (tag pinned in [`Cargo.toml`](Cargo.toml))
 
 ```powershell
 git clone https://github.com/0xAuro/NativeFirstPerson.git
 cd NativeFirstPerson
-cargo fetch --locked
-.\.github\scripts\patch-vodka-larp-loader-cpuid.ps1
 cargo build --release --locked
 ```
 
 Rename `target\release\NativeFirstPerson.dll` to `NativeFirstPerson.asi`, copy `NativeFirstPerson.ini.example` to `NativeFirstPerson.ini`, and install both in `plugins/`.
 
 > [!NOTE]
-> AV heuristics sometimes flag `target/` or `.cargo/git/checkouts/` (e.g. `blake3` build scripts). Prefer Releases if you do not want to compile locally.
+> AV heuristics sometimes flag `target/` build outputs. Prefer Releases if you do not want to compile locally.
 
 ## Config / How to use
 
@@ -88,9 +82,9 @@ Rename `target\release\NativeFirstPerson.dll` to `NativeFirstPerson.asi`, copy `
 - Set `warn_outdated_vise = true` (default) or `false` to toggle the startup warning when the installed VISE bundle is below this release's minimum recommended version.
 - Set `pause_menu = true` (default) or `false` to show or hide the **Native First Person** entry in the in-game Pause Menu (applies live).
 
-### Option 3: Live F10 FOV slider (vodka & compatible hosts)
+### Option 3: Live F10 FOV slider (compatible hosts)
 
-- On hosts that expose an **F10** picture menu writing `settings.ini` (such as [vodka](https://github.com/skuza-oss/vodka)), moving the **First-person FOV** slider (`70–120`) and confirming applies live and writes that value to both slots in `NativeFirstPerson.ini`.
+- On hosts that expose an **F10** picture menu writing `settings.ini`, moving the **First-person FOV** slider (`70–120`) and confirming applies live and writes that value to both slots in `NativeFirstPerson.ini`.
 - Changing unrelated F10 settings does not overwrite your `NativeFirstPerson.ini` values.
 
 > [!NOTE]
@@ -102,16 +96,14 @@ See [CHANGELOG.md](CHANGELOG.md).
 
 ## Credits
 
-**Port, not a from-scratch camera mod.** This repo brings the larpcity **larp** native first-person path to a standalone [VISE](https://github.com/letilav0/VISE) plugin compatible with any port running the supported title build.
+**Standalone VISE plugin** bringing the native first-person camera toggle and customizable horizontal FOV to any [VISE](https://github.com/letilav0/VISE)-compatible host running the supported title build.
 
-Original first-person view and camera-prompt behavior: larpcity larp PR **#2767**. Implementation: [@reqlay](https://github.com/reqlay).
+Original first-person camera and prompt research: [@reqlay](https://github.com/reqlay).
 
-Standalone VISE port and FOV INI glue: [@0xAuro](https://github.com/0xAuro).
+Standalone VISE plugin, pause menu UI, and FOV INI sync: [@0xAuro](https://github.com/0xAuro).
 
 Button prompt icons: [Kenney Input Prompts](https://kenney.nl/assets/input-prompts) (CC0 1.0 Public Domain), adapted via [@thyaguster](https://github.com/thyaguster) (MIT).
 
 ## License
 
-Copyright © 0xAuro. **GPL-3.0-or-later** (links `larp-loader` from vodka). See [LICENSE](LICENSE).
-
-Third-party code in `larp-loader` stays under upstream licenses in the vodka repo. If you ship binaries built from this source, GPLv3 section 6 applies: offer matching source for that build on the same terms as the binaries. [GPLv3 §6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
+Copyright © 0xAuro. **GPL-3.0-or-later**. See [LICENSE](LICENSE).
