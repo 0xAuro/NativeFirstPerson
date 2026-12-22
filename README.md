@@ -31,14 +31,17 @@
 
 GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships no game files, assets, saves, or proprietary SDK binaries. You supply your own copy.
 
-`.asi` plugins run native code inside the host. Only use mods from sources you trust.
+> [!WARNING]
+> `.asi` plugins run native code inside the host. Only use mods from sources you trust.
 
 ## Compatibility & Requirements
 
 - Windows 10 or 11 x64
 - A supported title build (hooks target the base image directly, so it works on **any port/runtime** with VISE — such as [vodka](https://github.com/skuza-oss/vodka) and other compatible hosts — that does not already include larp PR `#2767`)
-- Not needed on upstream **larp** (which already ships this feature natively; if loaded there, byte prechecks safely disable the plugin instead of conflicting)
-- [VISE loader](https://github.com/letilav0/VISE) (`v0.9.1+` recommended) installed with a working `plugins/` folder
+- [VISE loader](https://github.com/letilav0/VISE) (`v0.9.7+` recommended) installed with a working `plugins/` folder
+
+> [!IMPORTANT]
+> Not needed on upstream **larp**, which already ships first-person view natively (if loaded there, byte prechecks safely disable the plugin instead of conflicting).
 
 ## Quick start
 
@@ -64,6 +67,7 @@ cargo build --release --locked
 
 Rename `target\release\NativeFirstPerson.dll` to `NativeFirstPerson.asi`, copy `NativeFirstPerson.ini.example` to `NativeFirstPerson.ini`, and install both in `plugins/`.
 
+> [!NOTE]
 > AV heuristics sometimes flag `target/` or `.cargo/git/checkouts/` (e.g. `blake3` build scripts). Prefer Releases if you do not want to compile locally.
 
 ## Config / How to use
@@ -89,6 +93,7 @@ Rename `target\release\NativeFirstPerson.dll` to `NativeFirstPerson.asi`, copy `
 - On hosts that expose an **F10** picture menu writing `settings.ini` (such as [vodka](https://github.com/skuza-oss/vodka)), moving the **First-person FOV** slider (`70–120`) and confirming applies live and writes that value to both slots in `NativeFirstPerson.ini`.
 - Changing unrelated F10 settings does not overwrite your `NativeFirstPerson.ini` values.
 
+> [!NOTE]
 > Diagnostic output is written to `NativeFirstPerson.log` next to the plugin.
 
 ## Releases
