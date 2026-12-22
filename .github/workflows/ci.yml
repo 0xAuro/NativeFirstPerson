@@ -108,3 +108,42 @@ jobs:
 
       - name: Test release scripts
         run: python -m unittest discover -s .github/scripts -p "test_*.py"
+
+  coverage:
+    name: Coverage
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Patch vodka larp-loader __cpuid for stable Rust
+        shell: pwsh
+        run: ./.github/scripts/patch-vodka-larp-loader-cpuid.ps1
+
+      - name: Run unit test coverage
+        shell: pwsh
+        run: |
+          $ignore = '(^|[\\/])(lib|log|button_icons|vise|hooks|thread_pause)\.rs$'
+          $table = cargo llvm-cov --locked --ignore-filename-regex $ignore --fail-under-lines 40
+          $code = $LASTEXITCODE
+          $table | ForEach-Object { Write-Host $_ }
+          @(
+            "### Rust Line Coverage (excluding FFI/hook/HUD glue)"
+            ""
+            '```text'
+            ($table | Out-String).TrimEnd()
+            '```'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          exit $code
