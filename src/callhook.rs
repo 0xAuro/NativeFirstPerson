@@ -1,0 +1,240 @@
+//! Self-contained x86-64 `call rel32` redirect and byte-patch helpers.
+//!
+//! Each redirected call site jumps to a position-independent thunk placed on a
+//! page within `rel32` reach of the call site. The thunk preserves volatile
+//! GPRs, RFLAGS, and XMM0..XMM5, invokes a `Before` callback on a 16-byte
+//! aligned stack with Win64 shadow space, restores registers, and tail-jumps
+//! to the original target.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Memory::{
+    VirtualAlloc, VirtualProtect, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+/// General-purpose registers saved by the call-hook thunk (lowest address first).
+/// `ret` is the return address pushed by the `call` instruction.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Regs {
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+    pub flags: u64,
+    pub ret: u64,
+}
+
+/// Callback invoked before the redirected call target with saved registers.
+pub type Before = unsafe extern "C" fn(*mut Regs);
+
+/// Callback invoked on return when a `Before` hook replaced [`Regs::ret`] with
+/// an [`after_stub`]. Receives the callee's `rax` and a slot to write the real
+/// return address into.
+pub type After = unsafe extern "C" fn(u64, *mut u64);
+
+/// Returns `true` if the 5 bytes in `code` at `site` encode `call rel32` to `target`.
+pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
+    code.len() >= 5
+        && code[0] == 0xE8
+        && (site as i64 + 5 + i64::from(i32::from_le_bytes([code[1], code[2], code[3], code[4]])))
+            as usize
+            == target
+}
+
+fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+    let mut c = vec![
+        0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,
+    ];
+    c.extend([0x48, 0x81, 0xEC, 0x88, 0, 0, 0]); // sub rsp, 0x88
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x7F, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]);
+    }
+    c.extend([0x48, 0x8D, 0x8C, 0x24, 0x88, 0, 0, 0]); // lea rcx, [rsp+0x88]
+    c.extend([0x48, 0xB8]);
+    c.extend((before as u64).to_le_bytes()); // mov rax, before
+    c.extend([0xFF, 0xD0]); // call rax
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x6F, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]);
+    }
+    c.extend([0x48, 0x81, 0xC4, 0x88, 0, 0, 0]); // add rsp, 0x88
+    c.extend([
+        0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D,
+    ]);
+    c.extend(replaced);
+    c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
+    c.extend((resume as u64).to_le_bytes());
+    c
+}
+
+fn after_code(after: usize) -> Vec<u8> {
+    let mut c = vec![0x48, 0x83, 0xEC, 0x08, 0x50, 0x48, 0x83, 0xEC, 0x30];
+    c.extend([0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20]); // movdqu [rsp+0x20], xmm0
+    c.extend([0x48, 0x89, 0xC1, 0x48, 0x8D, 0x54, 0x24, 0x38]); // mov rcx, rax; lea rdx, [rsp+0x38]
+    c.extend([0x48, 0xB8]);
+    c.extend((after as u64).to_le_bytes()); // mov rax, after
+    c.extend([0xFF, 0xD0]); // call rax
+    c.extend([0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20]); // movdqu xmm0, [rsp+0x20]
+    c.extend([0x48, 0x83, 0xC4, 0x30, 0x58, 0xC3]); // add rsp, 0x30; pop rax; ret
+    c
+}
+
+fn alloc_near_page(near_to: usize) -> Result<*mut u8, String> {
+    const GRANULARITY: usize = 0x1_0000;
+    const MAX_DELTA: usize = 0x7000_0000;
+    let base = near_to & !(GRANULARITY - 1);
+    let mut delta = GRANULARITY;
+    while delta <= MAX_DELTA {
+        for cand in [base.checked_add(delta), base.checked_sub(delta)] {
+            let Some(addr) = cand else {
+                continue;
+            };
+            if addr < GRANULARITY {
+                continue;
+            }
+            let ptr = unsafe {
+                VirtualAlloc(
+                    addr as *const _,
+                    4096,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if !ptr.is_null() {
+                return Ok(ptr as *mut u8);
+            }
+        }
+        delta += GRANULARITY;
+    }
+    Err(format!(
+        "VirtualAlloc failed to find a page within rel32 reach of {near_to:#x}"
+    ))
+}
+
+fn place(near_to: usize, code: &[u8]) -> Result<usize, String> {
+    if code.len() > 4096 {
+        return Err("hook thunk too large".to_string());
+    }
+    let page = alloc_near_page(near_to)?;
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
+    let mut old = 0;
+    if unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
+        return Err(format!(
+            "VirtualProtect(hook thunk) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(page as usize)
+}
+
+unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<(), String> {
+    let mut old = 0;
+    if unsafe { VirtualProtect(at as _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+        return Err(format!(
+            "VirtualProtect(code) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+        VirtualProtect(at as _, bytes.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as _, bytes.len());
+    }
+    Ok(())
+}
+
+fn rel32(from_end: usize, to: usize) -> Result<[u8; 4], String> {
+    let rel = to as i64 - from_end as i64;
+    i32::try_from(rel)
+        .map(i32::to_le_bytes)
+        .map_err(|_| "hook thunk out of rel32 reach".to_string())
+}
+
+/// Redirects the `call target` at `site` to a thunk that runs `before` then jumps to `target`.
+///
+/// # Safety
+/// `site` must point to mapped executable code while no other thread executes it.
+pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Result<(), String> {
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if !is_call_to(found, site, target) {
+        return Err(format!(
+            "bytes at {site:#x} are {found:02x?}, not a call to {target:#x}"
+        ));
+    }
+    let thunk = place(site, &before_thunk(before as usize, &[], target))?;
+    let mut call = Vec::with_capacity(5);
+    call.push(0xE8);
+    call.extend_from_slice(&rel32(site + 5, thunk)?);
+    unsafe { write_code(site, &call) }
+}
+
+/// Replaces `expected` bytes at `at` with `new`, refusing if the bytes differ.
+///
+/// # Safety
+/// `at` must point to mapped code while no other thread executes it.
+pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<(), String> {
+    let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
+    if found != expected {
+        return Err(format!(
+            "bytes at {at:#x} are {found:02x?}, expected {expected:02x?}"
+        ));
+    }
+    unsafe { write_code(at, new) }
+}
+
+/// Allocates (once per callback) a return stub that invokes `after` and returns to the real caller.
+pub fn after_stub(after: After) -> Result<usize, String> {
+    static MADE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    static NEAR: AtomicUsize = AtomicUsize::new(0);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, stub)) = made.iter().find(|m| m.0 == after as usize) {
+        return Ok(stub);
+    }
+    let near_to = match NEAR.load(Ordering::Relaxed) {
+        0 => after as usize,
+        n => n,
+    };
+    let stub = place(near_to, &after_code(after as usize))?;
+    NEAR.store(stub, Ordering::Relaxed);
+    made.push((after as usize, stub));
+    Ok(stub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_call_to_matches_valid_rel32() {
+        let site = 0x1_4000_1000usize;
+        let target = 0x1_4000_2500usize;
+        let rel = (target as i64 - (site as i64 + 5)) as i32;
+        let mut bytes = [0xE8u8, 0, 0, 0, 0];
+        bytes[1..5].copy_from_slice(&rel.to_le_bytes());
+        assert!(is_call_to(&bytes, site, target));
+        assert!(!is_call_to(&bytes, site, target + 1));
+        bytes[0] = 0xE9;
+        assert!(!is_call_to(&bytes, site, target));
+    }
+
+    #[test]
+    fn rel32_rejects_out_of_range() {
+        assert!(rel32(0x1000, 0x2000).is_ok());
+        assert!(rel32(0x1000, 0x1_0000_0000).is_err());
+    }
+
+    #[test]
+    fn thunks_encode_expected_tail_and_return() {
+        let b = before_thunk(0x1122_3344_5566_7788, &[], 0x8877_6655_4433_2211);
+        assert!(b.ends_with(&0x8877_6655_4433_2211u64.to_le_bytes()));
+        let a = after_code(0x1122_3344_5566_7788);
+        assert_eq!(*a.last().unwrap(), 0xC3);
+    }
+}

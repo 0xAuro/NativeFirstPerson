@@ -16,9 +16,9 @@ body:
   - type: input
     id: port_and_vise
     attributes:
-      label: Port / host and VISE version
-      description: Which host port/runtime you are using and which VISE version is installed.
-      placeholder: e.g. Vodka (latest), VISE v0.9.7
+      label: Host runtime and VISE version
+      description: Which VISE version and host environment you are using.
+      placeholder: e.g. VISE v0.9.7
     validations:
       required: true
   - type: dropdown

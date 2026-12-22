@@ -5,6 +5,7 @@
 #![allow(non_snake_case)]
 
 mod button_icons;
+mod callhook;
 mod feature_alert;
 mod firstperson;
 mod fov;

@@ -194,7 +194,7 @@ pub(crate) fn rel32_call_target(code: &[u8], site: usize) -> Option<usize> {
 
 pub(crate) fn call_targets(site: usize, target: usize) -> bool {
     let code = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
-    larp_loader::callhook::is_call_to(code, site, target)
+    crate::callhook::is_call_to(code, site, target)
 }
 
 #[cfg(test)]

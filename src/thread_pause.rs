@@ -17,7 +17,7 @@ impl Drop for SuspendedThreads {
 /// resuming them on return or unwind.
 ///
 /// Callers should pre-validate inputs and minimize allocations inside `f`
-/// (note that `larp-loader::callhook::redirect_call` still allocates internally).
+/// (note that `crate::callhook::redirect_call` still allocates internally).
 pub fn with_other_threads_paused<R>(f: impl FnOnce() -> R) -> R {
     let _guard = SuspendedThreads(suspend_other_threads());
     f()

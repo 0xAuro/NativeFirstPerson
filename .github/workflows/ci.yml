@@ -93,13 +93,6 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Fetch dependencies
-        run: cargo fetch --locked
-
-      - name: Patch vodka larp-loader __cpuid for stable Rust
-        shell: pwsh
-        run: ./.github/scripts/patch-vodka-larp-loader-cpuid.ps1
-
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
@@ -125,17 +118,10 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      - name: Fetch dependencies
-        run: cargo fetch --locked
-
-      - name: Patch vodka larp-loader __cpuid for stable Rust
-        shell: pwsh
-        run: ./.github/scripts/patch-vodka-larp-loader-cpuid.ps1
-
       - name: Run unit test coverage
         shell: pwsh
         run: |
-          $ignore = '(^|[\\/])(lib|log|button_icons|vise|hooks|thread_pause)\.rs$'
+          $ignore = '(^|[\\/])(lib|log|button_icons|vise|hooks|thread_pause|callhook)\.rs$'
           $table = cargo llvm-cov --locked --ignore-filename-regex $ignore --fail-under-lines 40
           $code = $LASTEXITCODE
           $table | ForEach-Object { Write-Host $_ }
