@@ -29,7 +29,7 @@
 
 ## Disclaimer
 
-GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships no game files, assets, saves, or proprietary SDK binaries. You supply your own copy.
+GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships no game files, assets, saves, or proprietary SDK binaries.
 
 > [!WARNING]
 > `.asi` plugins run native code inside the host. Only use mods from sources you trust.
