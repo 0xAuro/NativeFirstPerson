@@ -184,6 +184,15 @@ jobs:
                 --jq .body
               echo
             fi
+            if [[ -n "${PREV}" ]]; then
+              OWNER="${GITHUB_REPOSITORY%%/*}"
+              THANKS_LINE="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${PREV}...${TAG}" 2>/dev/null \
+                | python .github/scripts/release_contributors.py "$OWNER" || true)"
+              if [[ -n "${THANKS_LINE}" ]]; then
+                echo "${THANKS_LINE}"
+                echo
+              fi
+            fi
             echo "## Integrity"
             echo
             echo "SHA-256 of \`NativeFirstPerson.asi\` (verify the file you downloaded matches this hash):"
