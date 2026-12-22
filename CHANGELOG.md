@@ -92,7 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Expanded supported horizontal FOV range to **70–120** (matching vodka's F10 slider) in both `NativeFirstPerson.ini` and `settings.ini`.
+- Expanded supported horizontal FOV range to **70–120** (matching the host F10 slider) in both `NativeFirstPerson.ini` and `settings.ini`.
 - GitHub Releases ship only `NativeFirstPerson-v{version}.zip` (no loose `.asi` / `.ini` assets).
 
 ### Fixed
@@ -115,5 +115,5 @@ The GitHub tag **`v0.1.0` cannot be reused** for publishing: an earlier release 
 ### Added
 
 - Initial public release: VISE plugin for first-person camera toggle and horizontal FOV on supported title builds.
-- First-person camera behavior ported from larpcity larp; credit [@reqlay](https://github.com/reqlay).
+- First-person camera behavior credit [@reqlay](https://github.com/reqlay).
 - Example `NativeFirstPerson.ini` and release workflow artifacts (`NativeFirstPerson.asi`).
