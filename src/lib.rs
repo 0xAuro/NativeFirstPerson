@@ -4,6 +4,7 @@
 // `[lib] name = "NativeFirstPerson"` intentionally produces `NativeFirstPerson.dll`.
 #![allow(non_snake_case)]
 
+mod bobbing;
 mod button_icons;
 mod callhook;
 mod feature_alert;

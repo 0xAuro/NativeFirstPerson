@@ -71,13 +71,14 @@ Rename `target\release\NativeFirstPerson.dll` to `NativeFirstPerson.asi`, copy `
 
 ### Option 1: In-game Pause Menu (all ports, VISE ABI 1.5+)
 
-- Open the game's **Pause Menu** and select **Native First Person** to adjust **On-Foot FOV (`70–120` / Default)**, **In-Vehicle FOV (`70–120` / Default)**, **Third-Person FOV (`70–120` / Default)**, **Startup Update Alerts**, or **Reset FOV to Default** live with gamepad (`D-Pad` / `LB`/`RB` ±5° / `A` / `B`) or keyboard (`Arrows`/`WASD`, `Shift` ±5°, `Enter`, `Esc`).
+- Open the game's **Pause Menu** and select **Native First Person** to adjust **On-Foot FOV (`70–120` / Default)**, **In-Vehicle FOV (`70–120` / Default)**, **Third-Person FOV (`70–120` / Default)**, **Head Bobbing (`Off` / `1–100%`)**, **Startup Update Alerts**, or **Reset to Defaults** live with gamepad (`D-Pad` / `LB`/`RB` ±5 / `A` / `B`) or keyboard (`Arrows`/`WASD`, `Shift` ±5, `Enter`, `Esc`).
 - Changes apply immediately and save to `NativeFirstPerson.ini`.
 
 ### Option 2: Edit the INI (all ports)
 
 - Set `fov_on_foot` and `fov_in_vehicle` independently to `default` or a number from **70** to **120** (horizontal at 16:9). Invalid values reset to **90°**.
 - Set `fov_third_person` to `default` (leave the game's third-person camera untouched) or a number from **70** to **120** (horizontal at 16:9).
+- Set `bobbing_intensity` from **0** (off, default) to **100**. Out-of-range numbers are clamped and non-numeric values reset to **0**. It moves the camera while walking in first person (**experimental**).
 - Set `check_updates = true` (default) or `false` to control the one-shot startup check against `https://github.com/0xAuro/NativeFirstPerson/releases/latest` (shows an in-game VISE overlay toast when a newer release is available).
 - Set `warn_outdated_vise = true` (default) or `false` to toggle the startup warning when the installed VISE bundle is below this release's minimum recommended version.
 - Set `pause_menu = true` (default) or `false` to show or hide the **Native First Person** entry in the in-game Pause Menu (applies live).

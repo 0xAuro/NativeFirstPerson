@@ -17,6 +17,9 @@ pub const FOV_MIN: u8 = 70;
 pub const FOV_MAX: u8 = 120;
 pub const DEFAULT_ON_FOOT: u8 = 90;
 pub const DEFAULT_IN_VEHICLE: u8 = 90;
+pub const BOBBING_MAX: u8 = 100;
+/// Off by default while the effect is experimental.
+pub const DEFAULT_BOBBING: u8 = 0;
 
 struct WatchedFile {
     path: PathBuf,
@@ -29,6 +32,7 @@ static ON_FOOT: AtomicU8 = AtomicU8::new(0);
 static IN_VEHICLE: AtomicU8 = AtomicU8::new(0);
 static THIRD_PERSON: AtomicU8 = AtomicU8::new(0);
 static SETTINGS_FOV: AtomicU8 = AtomicU8::new(0);
+static BOBBING: AtomicU8 = AtomicU8::new(DEFAULT_BOBBING);
 static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
 static WARN_OUTDATED_VISE: AtomicBool = AtomicBool::new(true);
 static PAUSE_MENU: AtomicBool = AtomicBool::new(true);
@@ -61,6 +65,26 @@ pub fn in_vehicle_slot() -> u8 {
 /// Raw stored third-person FOV (`0` = keep game camera, otherwise `70..=120`).
 pub fn third_person_slot() -> u8 {
     THIRD_PERSON.load(Ordering::Relaxed)
+}
+
+/// Head bobbing intensity (`0` = off, otherwise `1..=100` percent).
+pub fn bobbing_intensity() -> u8 {
+    BOBBING.load(Ordering::Relaxed)
+}
+
+/// Clamps to `0..=100`, stores and persists to `NativeFirstPerson.ini`.
+pub fn set_bobbing_intensity(intensity: u8) {
+    let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    BOBBING.store(intensity.min(BOBBING_MAX), Ordering::Relaxed);
+    if let Some(watch) = guard.as_mut() {
+        write_ini(
+            &watch.path,
+            ON_FOOT.load(Ordering::Relaxed),
+            IN_VEHICLE.load(Ordering::Relaxed),
+            THIRD_PERSON.load(Ordering::Relaxed),
+        );
+        watch.mtime = file_mtime(&watch.path);
+    }
 }
 
 fn sanitize_slot(slot: u8) -> u8 {
@@ -123,6 +147,11 @@ fov_in_vehicle = default",
         "fov_third_person",
         "; Third-person horizontal FOV override at 16:9 (70-120, or default = keep game camera).\n\
 fov_third_person = default",
+    ),
+    (
+        "bobbing_intensity",
+        "; Head bobbing intensity in percent (0-100, 0 = off). Experimental.\n\
+bobbing_intensity = 0",
     ),
     (
         "check_updates",
@@ -334,6 +363,22 @@ fn parse_key(value: &str) -> Parsed {
     }
 }
 
+/// Returns the intensity and whether the file needs rewriting (out of range or not a number).
+fn parse_bobbing(value: &str) -> (u8, bool) {
+    if value.eq_ignore_ascii_case("default") {
+        return (DEFAULT_BOBBING, false);
+    }
+    let token = value.split_whitespace().next().unwrap_or(value);
+    match token.parse::<f32>() {
+        Ok(v) if v.is_finite() => {
+            let rounded = v.round();
+            let clamped = rounded.clamp(0.0, f32::from(BOBBING_MAX));
+            (clamped as u8, clamped != rounded)
+        }
+        _ => (DEFAULT_BOBBING, true),
+    }
+}
+
 fn effective_slot(stored: u8, default: u8) -> u8 {
     if stored == 0 {
         default
@@ -388,8 +433,11 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8, third_person: u8) {
     } else {
         "false"
     };
+    let bobbing = BOBBING.load(Ordering::Relaxed);
     let body = format!(
         "{}fov_on_foot = {f}\nfov_in_vehicle = {v}\nfov_third_person = {tp}\n\n\
+         ; Head bobbing intensity in percent (0-100, 0 = off). Experimental.\n\
+         bobbing_intensity = {bobbing}\n\n\
          ; Check GitHub Releases once on startup and show an in-game alert if a newer version is available.\n\
          check_updates = {check}\n\n\
          ; Show an in-game warning on startup if the installed VISE version is below this release's minimum.\n\
@@ -407,6 +455,8 @@ fn load_native_ini(path: &Path) {
     let mut vehicle = Parsed::Default;
     let mut third_person = Parsed::Default;
     let mut invalid = false;
+    let mut bobbing = DEFAULT_BOBBING;
+    let mut invalid_bobbing = false;
 
     for line in text.trim_start_matches('\u{FEFF}').lines() {
         let Some((key, value)) = entry(line) else {
@@ -433,6 +483,9 @@ fn load_native_ini(path: &Path) {
                     invalid = true;
                     third_person = Parsed::Default;
                 }
+            }
+            "bobbing_intensity" => {
+                (bobbing, invalid_bobbing) = parse_bobbing(value);
             }
             "check_updates" => {
                 if let Some(enabled) = parse_bool(value) {
@@ -470,8 +523,15 @@ fn load_native_ini(path: &Path) {
     IN_VEHICLE.store(veh_deg, Ordering::Relaxed);
     THIRD_PERSON.store(tp_deg, Ordering::Relaxed);
 
+    BOBBING.store(bobbing, Ordering::Relaxed);
+
     if invalid {
         log::line("NativeFirstPerson: invalid FOV in ini reset to default");
+    }
+    if invalid_bobbing {
+        log::line("NativeFirstPerson: invalid bobbing_intensity in ini corrected");
+    }
+    if invalid || invalid_bobbing {
         write_ini(path, foot_deg, veh_deg, tp_deg);
     }
 }
@@ -847,7 +907,12 @@ mod tests {
         let (updated, added) = append_missing_keys(old).expect("missing keys should be inserted");
         assert_eq!(
             added,
-            vec!["fov_in_vehicle", "fov_third_person", "warn_outdated_vise"]
+            vec![
+                "fov_in_vehicle",
+                "fov_third_person",
+                "bobbing_intensity",
+                "warn_outdated_vise"
+            ]
         );
         let pos_foot = updated.find("fov_on_foot = 105").unwrap();
         let pos_veh = updated.find("fov_in_vehicle = default").unwrap();
@@ -869,7 +934,7 @@ mod tests {
 
     #[test]
     fn append_missing_keys_handles_bom_case_insensitivity_crlf_and_trailing_blank_lines() {
-        let old = "\u{FEFF}FOV_On_Foot = 100\r\nFov_In_Vehicle = 95\r\nFov_Third_Person = default\r\nCheck_Updates = false\r\nWarn_Outdated_Vise = false\r\n\r\n\r\n";
+        let old = "\u{FEFF}FOV_On_Foot = 100\r\nFov_In_Vehicle = 95\r\nFov_Third_Person = default\r\nBobbing_Intensity = 10\r\nCheck_Updates = false\r\nWarn_Outdated_Vise = false\r\n\r\n\r\n";
         let (updated, added) =
             append_missing_keys(old).expect("only pause_menu should be appended");
         assert_eq!(added, vec!["pause_menu"]);
@@ -884,7 +949,7 @@ mod tests {
 
     #[test]
     fn sync_ini_keys_prunes_explicitly_deprecated_keys_and_preserves_custom_lines() {
-        let old = "; Header comment\nfov_on_foot = 90\nfov_in_vehicle = 95\nfov_third_person = default\ncheck_updates = true\nwarn_outdated_vise = true\npause_menu = true\n\n; --- Legacy ---\n; Retired option comment\nlegacy_option = true\n\n; Keep my note\ncustom_note = keep\n";
+        let old = "; Header comment\nfov_on_foot = 90\nfov_in_vehicle = 95\nfov_third_person = default\nbobbing_intensity = 0\ncheck_updates = true\nwarn_outdated_vise = true\npause_menu = true\n\n; --- Legacy ---\n; Retired option comment\nlegacy_option = true\n\n; Keep my note\ncustom_note = keep\n";
         let synced =
             sync_ini_keys(old, &["legacy_option"]).expect("deprecated key should be pruned");
         assert!(synced.added.is_empty());
@@ -896,5 +961,42 @@ mod tests {
         assert!(synced.text.contains("custom_note = keep"));
         assert!(!synced.text.contains("\n\n\n"));
         assert!(sync_ini_keys(&synced.text, &["legacy_option"]).is_none());
+    }
+
+    #[test]
+    fn parse_bobbing_clamps_to_0_to_100() {
+        assert_eq!(parse_bobbing("0"), (0, false));
+        assert_eq!(parse_bobbing("50"), (50, false));
+        assert_eq!(parse_bobbing("100"), (100, false));
+        assert_eq!(parse_bobbing("default"), (DEFAULT_BOBBING, false));
+        assert_eq!(parse_bobbing("150"), (100, true));
+        assert_eq!(parse_bobbing("-5"), (0, true));
+        assert_eq!(parse_bobbing("abc"), (DEFAULT_BOBBING, true));
+        assert_eq!(parse_bobbing("NaN"), (DEFAULT_BOBBING, true));
+    }
+
+    #[test]
+    fn bobbing_intensity_loads_persists_and_survives_other_writes() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("bobbing");
+        let ini = dir.join("NativeFirstPerson.ini");
+        std::fs::write(&ini, "bobbing_intensity = 250\n").unwrap();
+
+        load_native_ini(&ini);
+        assert_eq!(bobbing_intensity(), 100);
+        let text = std::fs::read_to_string(&ini).unwrap();
+        assert!(text.contains("bobbing_intensity = 100"));
+
+        *NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(WatchedFile {
+            path: ini.clone(),
+            mtime: file_mtime(&ini),
+        });
+        set_bobbing_intensity(35);
+        set_fov_slots(100, 95, 0);
+        let text = std::fs::read_to_string(&ini).unwrap();
+        assert!(text.contains("bobbing_intensity = 35"));
+        assert!(text.contains("fov_on_foot = 100"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

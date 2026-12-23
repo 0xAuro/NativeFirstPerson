@@ -5,26 +5,30 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::fov_sync::{self, DEFAULT_IN_VEHICLE, DEFAULT_ON_FOOT, FOV_MAX, FOV_MIN};
+use crate::fov_sync::{
+    self, BOBBING_MAX, DEFAULT_BOBBING, DEFAULT_IN_VEHICLE, DEFAULT_ON_FOOT, FOV_MAX, FOV_MIN,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuRow {
     OnFootFov = 0,
     InVehicleFov = 1,
     ThirdPersonFov = 2,
-    UpdateAlerts = 3,
-    ResetDefaults = 4,
+    HeadBobbing = 3,
+    UpdateAlerts = 4,
+    ResetDefaults = 5,
 }
 
 impl MenuRow {
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
     pub fn from_index(idx: usize) -> Self {
         match idx % Self::COUNT {
             0 => Self::OnFootFov,
             1 => Self::InVehicleFov,
             2 => Self::ThirdPersonFov,
-            3 => Self::UpdateAlerts,
+            3 => Self::HeadBobbing,
+            4 => Self::UpdateAlerts,
             _ => Self::ResetDefaults,
         }
     }
@@ -47,8 +51,10 @@ pub struct PausePageState {
     pub foot_slot: u8,
     pub vehicle_slot: u8,
     pub third_person_slot: u8,
+    pub bobbing: u8,
     pub check_updates: bool,
     pub dirty_fov: bool,
+    pub dirty_bobbing: bool,
     pub dirty_updates: bool,
     pub close_requested: bool,
 }
@@ -61,8 +67,10 @@ impl PausePageState {
             foot_slot: 0,
             vehicle_slot: 0,
             third_person_slot: 0,
+            bobbing: DEFAULT_BOBBING,
             check_updates: true,
             dirty_fov: false,
+            dirty_bobbing: false,
             dirty_updates: false,
             close_requested: false,
         }
@@ -73,6 +81,7 @@ impl PausePageState {
         foot_slot: u8,
         vehicle_slot: u8,
         third_person_slot: u8,
+        bobbing: u8,
         check_updates: bool,
     ) {
         self.open = true;
@@ -80,8 +89,10 @@ impl PausePageState {
         self.foot_slot = foot_slot;
         self.vehicle_slot = vehicle_slot;
         self.third_person_slot = third_person_slot;
+        self.bobbing = bobbing;
         self.check_updates = check_updates;
         self.dirty_fov = false;
+        self.dirty_bobbing = false;
         self.dirty_updates = false;
         self.close_requested = false;
     }
@@ -128,6 +139,9 @@ impl PausePageState {
                         self.dirty_fov = true;
                     }
                 }
+                MenuRow::HeadBobbing => {
+                    self.set_bobbing(step_bobbing_down(self.bobbing, step));
+                }
                 MenuRow::UpdateAlerts => {
                     self.check_updates = !self.check_updates;
                     self.dirty_updates = true;
@@ -156,6 +170,9 @@ impl PausePageState {
                         self.dirty_fov = true;
                     }
                 }
+                MenuRow::HeadBobbing => {
+                    self.set_bobbing(step_bobbing_up(self.bobbing, step));
+                }
                 MenuRow::UpdateAlerts => {
                     self.check_updates = !self.check_updates;
                     self.dirty_updates = true;
@@ -175,8 +192,12 @@ impl PausePageState {
                         self.third_person_slot = 0;
                         self.dirty_fov = true;
                     }
+                    self.set_bobbing(DEFAULT_BOBBING);
                 }
-                MenuRow::OnFootFov | MenuRow::InVehicleFov | MenuRow::ThirdPersonFov => {}
+                MenuRow::OnFootFov
+                | MenuRow::InVehicleFov
+                | MenuRow::ThirdPersonFov
+                | MenuRow::HeadBobbing => {}
             },
             MenuAction::Back => {
                 self.close_requested = true;
@@ -184,10 +205,40 @@ impl PausePageState {
         }
     }
 
+    fn set_bobbing(&mut self, next: u8) {
+        if next != self.bobbing {
+            self.bobbing = next;
+            self.dirty_bobbing = true;
+        }
+    }
+
+    /// Applies a mouse click or drag on a slider row's track (`0.0..=1.0`).
+    pub fn set_slider_from_fraction(&mut self, row: MenuRow, frac: f32) {
+        let slot = slot_from_fraction(frac);
+        let current = match row {
+            MenuRow::OnFootFov => &mut self.foot_slot,
+            MenuRow::InVehicleFov => &mut self.vehicle_slot,
+            MenuRow::ThirdPersonFov => &mut self.third_person_slot,
+            MenuRow::HeadBobbing => {
+                self.set_bobbing(bobbing_from_fraction(frac));
+                return;
+            }
+            MenuRow::UpdateAlerts | MenuRow::ResetDefaults => return,
+        };
+        if *current != slot {
+            *current = slot;
+            self.dirty_fov = true;
+        }
+    }
+
     pub fn flush_to_config(&mut self) {
         if self.dirty_fov {
             fov_sync::set_fov_slots(self.foot_slot, self.vehicle_slot, self.third_person_slot);
             self.dirty_fov = false;
+        }
+        if self.dirty_bobbing {
+            fov_sync::set_bobbing_intensity(self.bobbing);
+            self.dirty_bobbing = false;
         }
         if self.dirty_updates {
             fov_sync::set_check_updates(self.check_updates);
@@ -240,6 +291,32 @@ pub fn slot_from_fraction(frac: f32) -> u8 {
         0
     } else {
         (u32::from(FOV_MIN) + idx - 1).min(u32::from(FOV_MAX)) as u8
+    }
+}
+
+pub fn step_bobbing_down(value: u8, step: u8) -> u8 {
+    value.saturating_sub(step.max(1))
+}
+
+pub fn step_bobbing_up(value: u8, step: u8) -> u8 {
+    value.saturating_add(step.max(1)).min(BOBBING_MAX)
+}
+
+/// Slider fill `0.0..=1.0` for a bobbing intensity.
+pub fn bobbing_fraction(value: u8) -> f32 {
+    f32::from(value.min(BOBBING_MAX)) / f32::from(BOBBING_MAX)
+}
+
+/// Inverse of [`bobbing_fraction`].
+pub fn bobbing_from_fraction(frac: f32) -> u8 {
+    (frac.clamp(0.0, 1.0) * f32::from(BOBBING_MAX)).round() as u8
+}
+
+pub fn bobbing_label(value: u8) -> String {
+    if value == 0 {
+        "Off".to_string()
+    } else {
+        format!("{value}%")
     }
 }
 
@@ -1025,7 +1102,7 @@ mod tests {
     #[test]
     fn pause_page_navigation_adjust_and_reset() {
         let mut st = PausePageState::new();
-        st.open_with(90, 100, 0, true);
+        st.open_with(90, 100, 0, 0, true);
         assert_eq!(st.selected_row(), MenuRow::OnFootFov);
 
         st.apply(MenuAction::Right(5));
@@ -1043,6 +1120,12 @@ mod tests {
         assert_eq!(st.third_person_slot, FOV_MIN);
 
         st.apply(MenuAction::Down);
+        assert_eq!(st.selected_row(), MenuRow::HeadBobbing);
+        st.apply(MenuAction::Right(5));
+        assert_eq!(st.bobbing, 5);
+        assert!(st.dirty_bobbing);
+
+        st.apply(MenuAction::Down);
         assert_eq!(st.selected_row(), MenuRow::UpdateAlerts);
         st.apply(MenuAction::Accept);
         assert!(!st.check_updates);
@@ -1054,6 +1137,7 @@ mod tests {
         assert_eq!(st.foot_slot, 0);
         assert_eq!(st.vehicle_slot, 0);
         assert_eq!(st.third_person_slot, 0);
+        assert_eq!(st.bobbing, DEFAULT_BOBBING);
 
         st.apply(MenuAction::Back);
         assert!(st.close_requested);
@@ -1088,7 +1172,7 @@ mod tests {
     #[test]
     fn pause_page_clamps_bounds_and_keeps_unrelated_settings_isolated() {
         let mut st = PausePageState::new();
-        st.open_with(FOV_MAX, FOV_MIN, 0, true);
+        st.open_with(FOV_MAX, FOV_MIN, 0, 0, true);
 
         // Stepping past max clamps at FOV_MAX without affecting other rows.
         st.apply(MenuAction::Right(5));
@@ -1107,6 +1191,7 @@ mod tests {
         // Toggling UpdateAlerts does not alter any FOV slot.
         st.apply(MenuAction::Down);
         st.apply(MenuAction::Down);
+        st.apply(MenuAction::Down);
         assert_eq!(st.selected_row(), MenuRow::UpdateAlerts);
         st.apply(MenuAction::Accept);
         assert!(!st.check_updates);
@@ -1121,6 +1206,37 @@ mod tests {
         assert_eq!(st.vehicle_slot, 0);
         assert_eq!(st.third_person_slot, 0);
         assert!(!st.check_updates);
+    }
+
+    #[test]
+    fn head_bobbing_row_steps_clamps_and_labels() {
+        let mut st = PausePageState::new();
+        st.open_with(0, 0, 0, 0, true);
+        st.selected = MenuRow::HeadBobbing as usize;
+
+        st.apply(MenuAction::Left(5));
+        st.apply(MenuAction::Accept);
+        assert_eq!(st.bobbing, 0);
+        assert!(!st.dirty_bobbing);
+
+        st.apply(MenuAction::Right(1));
+        assert_eq!(st.bobbing, 1);
+        assert!(st.dirty_bobbing);
+        assert!(!st.dirty_fov);
+
+        st.bobbing = 98;
+        st.apply(MenuAction::Right(5));
+        assert_eq!(st.bobbing, BOBBING_MAX);
+        st.apply(MenuAction::Left(5));
+        assert_eq!(st.bobbing, 95);
+
+        st.set_slider_from_fraction(MenuRow::HeadBobbing, 0.5);
+        assert_eq!(st.bobbing, 50);
+        assert!(!st.dirty_fov);
+
+        assert_eq!(bobbing_label(0), "Off");
+        assert_eq!(bobbing_label(50), "50%");
+        assert_eq!(bobbing_from_fraction(bobbing_fraction(37)), 37);
     }
 
     #[test]

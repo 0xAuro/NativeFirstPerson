@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
+use crate::bobbing;
 use crate::callhook::{self, Regs};
 use crate::fov_sync;
 use crate::hooks::{ptr_ok, rel32_call_target, CLASS_IN_VEHICLE, CLASS_ON_FOOT, HOOKS};
@@ -189,6 +190,9 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
     else {
         return;
     };
+    if is_first_person && !in_vehicle {
+        unsafe { bobbing::on_foot_tick(regs.rcx as *mut u8) };
+    }
     let horizontal = if is_first_person {
         fov_sync::horizontal_fov(in_vehicle)
     } else {
