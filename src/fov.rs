@@ -1,6 +1,6 @@
 //! First-person FOV at the title's final camera handoff (from `apps/larp/first_person_fov.rs`).
 
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use crate::callhook::{self, Regs};
 use crate::fov_sync;
@@ -20,7 +20,9 @@ const CAMERA: usize = 0x098c_1580;
 const CAMERA_CLASS: usize = 0x098c_1590;
 const CAMERAS: usize = 0x098c_15b4;
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static LAST_APPLY_LOG: AtomicU64 = AtomicU64::new(0);
+/// Per-mode (`0 = foot`, `1 = vehicle`, `2 = third_person`) last logged horizontal FOV bits,
+/// avoiding synchronous log-file disk I/O inside the camera thread on routine vehicle/1P/3P switches.
+static LAST_APPLY_LOG: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 static LAST_SKIP_LOG: AtomicUsize = AtomicUsize::new(0);
 /// Cached player vehicle state from VISE script natives: `0` = unknown, `1` = on foot, `2` = in vehicle.
 static NATIVE_IN_VEHICLE: AtomicU8 = AtomicU8::new(0);
@@ -75,7 +77,7 @@ impl Selection {
             && self.gameplay != 0
             && self.director == self.gameplay
             && self.cameras == 1
-            && self.camera != 0
+            && ptr_ok(self.camera as u64)
             && matches!(self.class, CLASS_ON_FOOT | CLASS_IN_VEHICLE)
     }
 
@@ -89,21 +91,21 @@ impl Selection {
             return None;
         }
         unsafe {
-            if (director as *const usize).read() != base + GAMEPLAY_VTABLE
-                || ((director + 0x258) as *const u32).read() != 1
+            if (director as *const usize).read_unaligned() != base + GAMEPLAY_VTABLE
+                || ((director + 0x258) as *const u32).read_unaligned() != 1
                 || ((director + 0x25e) as *const u8).read() != 0
-                || ((director + 0x238) as *const usize).read() != self.camera
-                || ((director + 0x910) as *const usize).read() != self.camera
+                || ((director + 0x238) as *const usize).read_unaligned() != self.camera
+                || ((director + 0x910) as *const usize).read_unaligned() != self.camera
             {
                 return None;
             }
         }
         unsafe {
-            if (view as *const usize).read() != base + VIEW_VTABLE {
+            if (view as *const usize).read_unaligned() != base + VIEW_VTABLE {
                 return None;
             }
-            let mode = ((view + HOOKS.view_state_layout.mode_at) as *const u32).read();
-            let native = ((director + 0x180 + FOV) as *const f32).read();
+            let mode = ((view + HOOKS.view_state_layout.mode_at) as *const u32).read_unaligned();
+            let native = ((director + 0x180 + FOV) as *const f32).read_unaligned();
             Some((native, mode == 2))
         }
     }
@@ -112,12 +114,12 @@ impl Selection {
 unsafe fn gameplay_lens(base: usize) -> Option<(f32, bool, u32, bool)> {
     let selected = unsafe {
         Selection {
-            gameplay: ((base + HOOKS.gameplay_director) as *const usize).read(),
-            director: ((base + HOOKS.dominant_director) as *const usize).read(),
-            directors: ((base + DIRECTORS) as *const u32).read(),
-            camera: ((base + CAMERA) as *const usize).read(),
-            cameras: ((base + CAMERAS) as *const u32).read(),
-            class: ((base + CAMERA_CLASS) as *const u32).read(),
+            gameplay: ((base + HOOKS.gameplay_director) as *const usize).read_unaligned(),
+            director: ((base + HOOKS.dominant_director) as *const usize).read_unaligned(),
+            directors: ((base + DIRECTORS) as *const u32).read_unaligned(),
+            camera: ((base + CAMERA) as *const usize).read_unaligned(),
+            cameras: ((base + CAMERAS) as *const u32).read_unaligned(),
+            class: ((base + CAMERA_CLASS) as *const u32).read_unaligned(),
         }
     };
     if !selected.gameplay_only() {
@@ -158,15 +160,15 @@ fn apply(
         return;
     }
     *lens = value;
-    let mode_tag = if !is_first_person {
-        2u64 << 32
+    let mode_idx = if !is_first_person {
+        2
     } else if in_vehicle {
-        1u64 << 32
+        1
     } else {
         0
     };
-    let key = mode_tag | u64::from(horizontal.to_bits());
-    if LAST_APPLY_LOG.swap(key, Ordering::Relaxed) != key {
+    let bits = horizontal.to_bits();
+    if LAST_APPLY_LOG[mode_idx].swap(bits, Ordering::Relaxed) != bits {
         log::line(&format!(
             "NativeFirstPerson: fov apply {}={} (class={class:#x})",
             apply_label(is_first_person, in_vehicle),
@@ -242,11 +244,13 @@ pub unsafe fn precheck(base: usize) -> Option<usize> {
 
 /// Installs the FOV hook after [`precheck`] succeeds.
 ///
+/// Performs zero heap allocations so it is safe to call inside `with_other_threads_paused`.
+///
 /// # Safety
 /// Mapped title image at `base`, other threads paused, and `publish` returned by [`precheck`].
-pub unsafe fn install_checked(base: usize, publish: usize) -> Result<(), String> {
+pub unsafe fn install_checked(base: usize, publish: usize) -> Result<(), callhook::HookError> {
     let site = base + PUBLISH_CALL;
-    unsafe { callhook::redirect_call(site, publish, before_publish) }.map_err(|e| e.to_string())?;
+    unsafe { callhook::redirect_call(site, publish, before_publish) }?;
     BASE.store(base, Ordering::Release);
     Ok(())
 }

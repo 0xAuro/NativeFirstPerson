@@ -24,24 +24,41 @@ use std::sync::Once;
 pub(crate) static INSTALLED: AtomicBool = AtomicBool::new(false);
 static MODULE: AtomicUsize = AtomicUsize::new(0);
 
+pub(crate) fn module_file_path(module: usize) -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    if module == 0 {
+        return None;
+    }
+    let mut cap = 1024usize;
+    loop {
+        let mut buf = vec![0u16; cap];
+        let len = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(
+                module as *mut std::ffi::c_void,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            return Some(std::path::PathBuf::from(OsString::from_wide(&buf[..len])));
+        }
+        if cap >= 32_768 {
+            return None;
+        }
+        cap *= 2;
+    }
+}
+
 fn module_dir() -> Option<std::path::PathBuf> {
-    let h = MODULE.load(Ordering::Relaxed);
-    if h == 0 {
-        return None;
-    }
-    let mut buf = [0u16; 1024];
-    let len = unsafe {
-        windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(
-            h as _,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-        )
-    };
-    if len == 0 {
-        return None;
-    }
-    let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
-    path.parent().map(std::path::Path::to_path_buf)
+    let h = MODULE.load(Ordering::Acquire);
+    module_file_path(h)?
+        .parent()
+        .map(std::path::Path::to_path_buf)
 }
 
 /// Initializes sidecar logging and FOV configuration once outside the DLL loader lock.

@@ -30,13 +30,18 @@ static LATEST: AtomicU16 = AtomicU16::new(0);
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 static WANTED: Mutex<Option<Instant>> = Mutex::new(None);
 static STOP: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 /// Returns `(buttons_mask, any_sony_connected)` for PlayStation pads read via shared HID.
 pub fn buttons() -> (u16, bool) {
+    if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
+        return (0, false);
+    }
     *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
-    if thread.is_none() && !STOP.load(Ordering::Acquire) {
+    if thread.is_none() && !ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
+        STOP.store(false, Ordering::Release);
         *thread = std::thread::Builder::new()
             .name("nfp-sony-hid".into())
             .spawn(reader::run)
@@ -48,12 +53,18 @@ pub fn buttons() -> (u16, bool) {
     )
 }
 
-/// Stops the reader thread cleanly on plugin shutdown.
+/// Stops the reader thread cleanly on plugin shutdown and clears cached pad state.
 pub fn stop() {
+    ACTIVE_SHUTDOWN.store(true, Ordering::Release);
     STOP.store(true, Ordering::Release);
-    if let Some(thread) = THREAD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    let handle = THREAD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(thread) = handle {
         let _ = thread.join();
     }
+    *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    CONNECTED.store(false, Ordering::Release);
+    LATEST.store(0, Ordering::Release);
+    ACTIVE_SHUTDOWN.store(false, Ordering::Release);
 }
 
 fn wanted() -> bool {
@@ -233,6 +244,7 @@ mod reader {
         while !STOP.load(Ordering::Acquire) {
             if !wanted() {
                 pads.clear();
+                logged = false;
                 CONNECTED.store(false, Ordering::Release);
                 LATEST.store(0, Ordering::Release);
                 next_scan = None;
@@ -258,6 +270,9 @@ mod reader {
                 }
             }
             pads.retain_mut(Pad::drain);
+            if pads.is_empty() {
+                logged = false;
+            }
             CONNECTED.store(!pads.is_empty(), Ordering::Release);
             LATEST.store(
                 pads.iter().fold(0, |all, p| all | p.state),
@@ -411,5 +426,39 @@ mod tests {
         r[8] = 0;
         r[5] = 0x06 | 0x40;
         assert_eq!(parse(Sony::DualShock4, &r, false), Some(PAD_LEFT | PAD_B));
+    }
+
+    #[test]
+    fn vendor_matching_truncated_packets_and_short_bt_reports() {
+        assert_eq!(Sony::of(0x054C, 0x0CE6), Some(Sony::DualSense));
+        assert_eq!(Sony::of(0x054C, 0x0DF2), Some(Sony::DualSense));
+        assert_eq!(Sony::of(0x054C, 0x09CC), Some(Sony::DualShock4));
+        assert_eq!(Sony::of(0x045E, 0x028E), None);
+
+        assert_eq!(parse(Sony::DualSense, &[], false), None);
+        assert_eq!(parse(Sony::DualSense, &[0x31; 8], true), None);
+        assert_eq!(parse(Sony::DualShock4, &[0x99; 64], false), None);
+
+        // Short Bluetooth 0x01 DualSense report + stick deflection.
+        let mut bt_short = [0u8; 10];
+        bt_short[0] = 0x01;
+        bt_short[1] = 10; // left stick X < 64
+        bt_short[2] = 240; // left stick Y > 192
+        bt_short[5] = 0x08 | 0x20; // neutral d-pad + cross
+        bt_short[6] = 0x03; // L1 + R1
+        assert_eq!(
+            parse(Sony::DualSense, &bt_short, true),
+            Some(PAD_LEFT | PAD_DOWN | PAD_A | PAD_LB | PAD_RB)
+        );
+    }
+
+    #[test]
+    fn stop_resets_cached_state_and_permits_restart() {
+        CONNECTED.store(true, Ordering::Release);
+        LATEST.store(PAD_A, Ordering::Release);
+        stop();
+        assert!(!CONNECTED.load(Ordering::Acquire));
+        assert_eq!(LATEST.load(Ordering::Acquire), 0);
+        assert!(!ACTIVE_SHUTDOWN.load(Ordering::Acquire));
     }
 }

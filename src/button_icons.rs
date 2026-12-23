@@ -1344,14 +1344,58 @@ impl IconId {
     }
 }
 
-static CACHE: Mutex<([bool; ICON_COUNT], [u32; ICON_COUNT])> =
-    Mutex::new(([false; ICON_COUNT], [0; ICON_COUNT]));
+struct IconCache {
+    ctx_key: usize,
+    ids: [u32; ICON_COUNT],
+}
+
+impl IconCache {
+    const fn new() -> Self {
+        Self {
+            ctx_key: 0,
+            ids: [0; ICON_COUNT],
+        }
+    }
+
+    fn slot(&mut self, ctx_key: usize, idx: usize) -> u32 {
+        if self.ctx_key != ctx_key {
+            self.ctx_key = ctx_key;
+            self.ids = [0; ICON_COUNT];
+        }
+        self.ids[idx]
+    }
+
+    fn insert(&mut self, ctx_key: usize, idx: usize, canvas_id: u32) {
+        if self.ctx_key != ctx_key {
+            self.ctx_key = ctx_key;
+            self.ids = [0; ICON_COUNT];
+        }
+        self.ids[idx] = canvas_id;
+    }
+}
+
+static CACHE: Mutex<IconCache> = Mutex::new(IconCache::new());
 
 pub type CreateCanvasFn = unsafe extern "C" fn(*mut c_void, u32, u32) -> u32;
 pub type UpdateCanvasFn = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, u32) -> i32;
 pub type DrawCanvasFn =
     unsafe extern "C" fn(*mut c_void, u32, f32, f32, f32, f32, f32, f32, f32, f32) -> i32;
 pub type DestroyCanvasFn = unsafe extern "C" fn(*mut c_void, u32);
+
+fn decode_icon_rgba(id: IconId) -> Vec<u8> {
+    let total_px = (ICON_SIZE as usize) * (ICON_SIZE as usize);
+    let mut rgba = vec![0u8; total_px * 4];
+    let mut dst_pixels = rgba.as_chunks_mut::<4>().0.iter_mut();
+    for &[run, alpha] in id.rle().as_chunks::<2>().0.iter() {
+        for _ in 0..(run as usize) {
+            let Some(px) = dst_pixels.next() else {
+                return rgba;
+            };
+            *px = [255, 255, 255, alpha];
+        }
+    }
+    rgba
+}
 
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_icon(
@@ -1374,46 +1418,95 @@ pub unsafe fn draw_icon(
     else {
         return false;
     };
+    let ctx_key = ctx as usize;
     let idx = id as usize;
-    let cid = {
-        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.0[idx] {
-            guard.0[idx] = true;
-            let new_id = unsafe { create_fn(ctx, ICON_SIZE, ICON_SIZE) };
-            if new_id != 0 {
-                let total_px = (ICON_SIZE as usize) * (ICON_SIZE as usize);
-                let mut rgba = vec![0u8; total_px * 4];
-                let src = id.rle();
-                let mut px = 0usize;
-                let mut i = 0usize;
-                while i + 1 < src.len() && px < total_px {
-                    let run = src[i] as usize;
-                    let val = src[i + 1];
-                    for _ in 0..run {
-                        if px >= total_px {
-                            break;
-                        }
-                        rgba[px * 4] = 255;
-                        rgba[px * 4 + 1] = 255;
-                        rgba[px * 4 + 2] = 255;
-                        rgba[px * 4 + 3] = val;
-                        px += 1;
-                    }
-                    i += 2;
-                }
-                if unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), ICON_SIZE * 4) } != 0
-                {
-                    guard.1[idx] = new_id;
-                } else if let Some(destroy_fn) = destroy_canvas {
-                    unsafe { destroy_fn(ctx, new_id) };
-                }
+    let mut cid = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .slot(ctx_key, idx);
+    if cid == 0 {
+        let new_id = unsafe { create_fn(ctx, ICON_SIZE, ICON_SIZE) };
+        if new_id != 0 {
+            let rgba = decode_icon_rgba(id);
+            if unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), ICON_SIZE * 4) } != 0 {
+                CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(ctx_key, idx, new_id);
+                cid = new_id;
+            } else if let Some(destroy_fn) = destroy_canvas {
+                unsafe { destroy_fn(ctx, new_id) };
             }
         }
-        guard.1[idx]
-    };
+    }
     if cid == 0 {
         return false;
     }
     let s = size.round();
     unsafe { draw_fn(ctx, cid, x.round(), y.round(), s, s, r, g, b, a) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_ICONS: [IconId; ICON_COUNT] = [
+        IconId::XboxA,
+        IconId::XboxB,
+        IconId::XboxLb,
+        IconId::XboxRb,
+        IconId::XboxDpadLr,
+        IconId::PsCross,
+        IconId::PsCircle,
+        IconId::PsL1,
+        IconId::PsR1,
+        IconId::PsDpadLr,
+        IconId::SwitchA,
+        IconId::SwitchB,
+        IconId::SwitchL,
+        IconId::SwitchR,
+        IconId::SwitchDpadLr,
+        IconId::KeyEsc,
+        IconId::KeyEnter,
+        IconId::KeyShift,
+        IconId::KeyArrows,
+        IconId::KeyArrowsLr,
+    ];
+
+    #[test]
+    fn all_embedded_rle_icons_decode_to_exact_48x48_masks() {
+        let expected_px = (ICON_SIZE as usize) * (ICON_SIZE as usize);
+        for id in ALL_ICONS {
+            let rle = id.rle();
+            assert_eq!(rle.len() % 2, 0, "{id:?} RLE must have even byte length");
+            let run_sum: usize = rle
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[run, _]| run as usize)
+                .sum();
+            assert_eq!(run_sum, expected_px, "{id:?} run sum mismatch");
+
+            let rgba = decode_icon_rgba(id);
+            assert_eq!(rgba.len(), expected_px * 4);
+            assert!(
+                rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+                "{id:?} decoded completely transparent"
+            );
+        }
+    }
+
+    #[test]
+    fn icon_cache_recovers_after_failure_and_resets_on_context_change() {
+        let mut cache = IconCache::new();
+        assert_eq!(cache.slot(0x1000, IconId::KeyEnter as usize), 0);
+        // Transient create/update failure leaves slot at 0 so future frames retry.
+        assert_eq!(cache.slot(0x1000, IconId::KeyEnter as usize), 0);
+
+        cache.insert(0x1000, IconId::KeyEnter as usize, 7);
+        assert_eq!(cache.slot(0x1000, IconId::KeyEnter as usize), 7);
+
+        // New overlay context invalidates stale canvas IDs.
+        assert_eq!(cache.slot(0x2000, IconId::KeyEnter as usize), 0);
+    }
 }
