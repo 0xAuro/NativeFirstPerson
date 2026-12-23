@@ -2,8 +2,9 @@
 
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
 
 use crate::log;
 
@@ -104,7 +105,7 @@ impl UpdateNotice {
     }
 
     pub fn hint_body(&self) -> String {
-        match self {
+        let raw = match self {
             UpdateNotice::ModUpdate { current, latest } => format!(
                 "v{latest} is available (installed: v{current}). Download the latest release on GitHub."
             ),
@@ -122,15 +123,127 @@ impl UpdateNotice {
             } => format!(
                 "Installed VISE v{installed} is below recommended v{target}. Update VISE for new features and fixes. Set warn_outdated_vise = false in NativeFirstPerson.ini to hide."
             ),
-            UpdateNotice::FeatureAlert { line1, line2, .. } => format!("{line1}. {line2}."),
-        }
+            UpdateNotice::FeatureAlert { line1, line2, .. } => {
+                let l1 = line1.trim().trim_end_matches('.');
+                let l2 = line2.trim().trim_end_matches('.');
+                if l2.is_empty() {
+                    format!("{l1}.")
+                } else {
+                    format!("{l1}. {l2}.")
+                }
+            }
+        };
+        clamp_utf8_bytes(&raw, 255)
     }
 }
 
+fn clamp_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+static MOD_CHECK_STARTED: AtomicBool = AtomicBool::new(false);
 static PENDING_MOD: Mutex<Option<UpdateNotice>> = Mutex::new(None);
 static HAS_PENDING_MOD: AtomicBool = AtomicBool::new(false);
 static PENDING_VISE: Mutex<Option<UpdateNotice>> = Mutex::new(None);
 static HAS_PENDING_VISE: AtomicBool = AtomicBool::new(false);
+static MOD_WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static VISE_WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static REQ_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static CLAIM_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+struct HttpCancelToken {
+    aborted: AtomicBool,
+    req_handle: Mutex<usize>,
+}
+
+impl HttpCancelToken {
+    const fn new() -> Self {
+        Self {
+            aborted: AtomicBool::new(false),
+            req_handle: Mutex::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.aborted.store(false, Ordering::Release);
+        *self.req_handle.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    }
+
+    fn register(&self, req: *mut c_void) -> bool {
+        let mut guard = self.req_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        *guard = req as usize;
+        true
+    }
+
+    fn close_if_owned(&self, req: *mut c_void) {
+        let should_close = {
+            let mut guard = self.req_handle.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == req as usize {
+                *guard = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if should_close && !req.is_null() {
+            unsafe {
+                windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(req);
+            }
+        }
+    }
+
+    fn cancel(&self) {
+        self.aborted.store(true, Ordering::Release);
+        let handle = {
+            let mut guard = self.req_handle.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, 0)
+        };
+        if handle != 0 {
+            unsafe {
+                windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(handle as *mut c_void);
+            }
+        }
+    }
+}
+
+static MOD_CANCEL: HttpCancelToken = HttpCancelToken::new();
+static VISE_CANCEL: HttpCancelToken = HttpCancelToken::new();
+
+struct TrackedRequest<'a> {
+    raw: *mut c_void,
+    token: &'a HttpCancelToken,
+}
+
+impl<'a> TrackedRequest<'a> {
+    fn register(raw: *mut c_void, token: &'a HttpCancelToken) -> Option<Self> {
+        if raw.is_null() {
+            return None;
+        }
+        if !token.register(raw) {
+            unsafe {
+                windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(raw);
+            }
+            return None;
+        }
+        Some(Self { raw, token })
+    }
+}
+
+impl Drop for TrackedRequest<'_> {
+    fn drop(&mut self) {
+        self.token.close_if_owned(self.raw);
+    }
+}
 
 pub fn has_pending_mod() -> bool {
     HAS_PENDING_MOD.load(Ordering::Acquire)
@@ -212,19 +325,28 @@ pub(crate) fn extract_json_string(json: &str, key: &str) -> Option<String> {
             return None;
         }
         *idx += 1;
-        let mut out = String::new();
+        let mut out = Vec::new();
         while *idx < bytes.len() {
             let b = bytes[*idx];
             *idx += 1;
             if b == b'\\' {
                 if *idx < bytes.len() {
-                    out.push(bytes[*idx] as char);
+                    let esc = bytes[*idx];
                     *idx += 1;
+                    let mapped = match esc {
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'b' => 0x08,
+                        b'f' => 0x0C,
+                        other => other,
+                    };
+                    out.push(mapped);
                 }
             } else if b == b'"' {
-                return Some(out);
+                return String::from_utf8(out).ok();
             } else {
-                out.push(b as char);
+                out.push(b);
             }
         }
         None
@@ -286,9 +408,6 @@ const VISE_REQ_EVENTS: &[(&str, &str)] = &[
 ];
 
 fn register_vise_requester(short_id: &str) {
-    use std::sync::atomic::AtomicUsize;
-    static REQ_HANDLE: AtomicUsize = AtomicUsize::new(0);
-
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateEventW(
@@ -297,15 +416,21 @@ fn register_vise_requester(short_id: &str) {
             initial_state: i32,
             name: *const u16,
         ) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetCurrentProcessId() -> u32;
     }
 
     let pid = unsafe { GetCurrentProcessId() };
     let name = wide_nul(&format!("Local\\0xAuro_VISE_Req_{short_id}_{pid}"));
-    // SAFETY: valid null-terminated UTF-16 name; kept open for process lifetime.
+    // SAFETY: valid null-terminated UTF-16 name; closed cleanly on `shutdown()`.
     let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
     if !handle.is_null() {
-        REQ_HANDLE.store(handle as usize, Ordering::Relaxed);
+        let prev = REQ_HANDLE.swap(handle as usize, Ordering::AcqRel);
+        if prev != 0 {
+            unsafe {
+                CloseHandle(prev as *mut c_void);
+            }
+        }
     }
 }
 
@@ -334,8 +459,6 @@ pub fn vise_requesters_line() -> String {
 }
 
 fn claim_vise_warning_once() -> bool {
-    use std::sync::atomic::AtomicUsize;
-    static CLAIM_HANDLE: AtomicUsize = AtomicUsize::new(0);
     const ERROR_ALREADY_EXISTS: u32 = 183;
 
     #[link(name = "kernel32")]
@@ -353,7 +476,7 @@ fn claim_vise_warning_once() -> bool {
 
     let pid = unsafe { GetCurrentProcessId() };
     let name = wide_nul(&format!("Local\\0xAuro_VISE_Outdated_Warned_{pid}"));
-    // SAFETY: valid null-terminated UTF-16 name; winning handle stays open for process lifetime.
+    // SAFETY: valid null-terminated UTF-16 name; closed cleanly on `shutdown()`.
     let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
     if handle.is_null() {
         return true;
@@ -363,7 +486,12 @@ fn claim_vise_warning_once() -> bool {
         unsafe { CloseHandle(handle) };
         return false;
     }
-    CLAIM_HANDLE.store(handle as usize, Ordering::Relaxed);
+    let prev = CLAIM_HANDLE.swap(handle as usize, Ordering::AcqRel);
+    if prev != 0 {
+        unsafe {
+            CloseHandle(prev as *mut c_void);
+        }
+    }
     true
 }
 
@@ -446,7 +574,7 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
 
     let verb = wide_nul("GET");
     let path = wide_nul(VISE_COMPAT_PATH);
-    let req = unsafe {
+    let raw_req = unsafe {
         WinHttpOpenRequest(
             conn,
             verb.as_ptr(),
@@ -457,10 +585,8 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
             WINHTTP_FLAG_SECURE,
         )
     };
-    if req.is_null() {
-        return None;
-    }
-    let _req = WinHttpHandle(req);
+    let tracked = TrackedRequest::register(raw_req, &VISE_CANCEL)?;
+    let req = tracked.raw;
 
     if unsafe { WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } == 0 {
         return None;
@@ -525,17 +651,26 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
         return;
     };
 
-    let _ = std::thread::Builder::new()
+    VISE_CANCEL.reset();
+    let handle = std::thread::Builder::new()
         .name("NativeFirstPerson-ViseCompat".into())
         .spawn(move || {
             let (min_ver, rec_ver, source) = match fetch_remote_vise_compat() {
                 Some((min_v, rec_v)) => (min_v, rec_v, "remote"),
-                None => (
-                    MIN_VISE_VERSION.to_string(),
-                    RECOMMENDED_VISE_VERSION.to_string(),
-                    "fallback",
-                ),
+                None => {
+                    if VISE_CANCEL.aborted.load(Ordering::Acquire) {
+                        return;
+                    }
+                    (
+                        MIN_VISE_VERSION.to_string(),
+                        RECOMMENDED_VISE_VERSION.to_string(),
+                        "fallback",
+                    )
+                }
             };
+            if VISE_CANCEL.aborted.load(Ordering::Acquire) {
+                return;
+            }
             if let Some(notice) = evaluate_vise_compat(&installed, &min_ver, &rec_ver) {
                 register_vise_requester("NFP");
                 if claim_vise_warning_once() {
@@ -555,7 +690,9 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
                     "NativeFirstPerson: installed VISE v{installed} meets {source} pins (min v{min_ver}, rec v{rec_ver})"
                 ));
             }
-        });
+        })
+        .ok();
+    *VISE_WORKER.lock().unwrap_or_else(|e| e.into_inner()) = handle;
 }
 
 /// Parses `vX.Y.Z` or `X.Y.Z` (ignoring optional `-prerelease`/`+build` suffixes).
@@ -656,7 +793,7 @@ fn fetch_latest_redirect_location() -> Option<String> {
 
     let verb = wide_nul("HEAD");
     let path = wide_nul(LATEST_RELEASE_PATH);
-    let req = unsafe {
+    let raw_req = unsafe {
         WinHttpOpenRequest(
             conn,
             verb.as_ptr(),
@@ -667,10 +804,8 @@ fn fetch_latest_redirect_location() -> Option<String> {
             WINHTTP_FLAG_SECURE,
         )
     };
-    if req.is_null() {
-        return None;
-    }
-    let _req = WinHttpHandle(req);
+    let tracked = TrackedRequest::register(raw_req, &MOD_CANCEL)?;
+    let req = tracked.raw;
 
     // Disable redirects so we read the 302 Location header directly (no JSON / API rate limit).
     let disable_redirects = WINHTTP_DISABLE_REDIRECTS;
@@ -714,39 +849,81 @@ fn fetch_latest_redirect_location() -> Option<String> {
 
 /// Spawns a single non-blocking background update check if enabled in `NativeFirstPerson.ini`.
 pub fn start_async_if_enabled() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        if !crate::fov_sync::check_updates_enabled() {
-            log::line("NativeFirstPerson: update check disabled in NativeFirstPerson.ini");
-            return;
-        }
-        let _ = std::thread::Builder::new()
-            .name("NativeFirstPerson-Update".into())
-            .spawn(|| {
-                let current = env!("CARGO_PKG_VERSION");
-                let Some(location) = fetch_latest_redirect_location() else {
+    if MOD_CHECK_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if !crate::fov_sync::check_updates_enabled() {
+        log::line("NativeFirstPerson: update check disabled in NativeFirstPerson.ini");
+        return;
+    }
+    MOD_CANCEL.reset();
+    let handle = std::thread::Builder::new()
+        .name("NativeFirstPerson-Update".into())
+        .spawn(|| {
+            let current = env!("CARGO_PKG_VERSION");
+            let Some(location) = fetch_latest_redirect_location() else {
+                if !MOD_CANCEL.aborted.load(Ordering::Acquire) {
                     log::line("NativeFirstPerson: update check skipped (offline or unavailable)");
-                    return;
-                };
-                let Some(latest) = version_from_redirect_location(&location) else {
-                    log::line("NativeFirstPerson: update check returned no release tag");
-                    return;
-                };
-                if is_newer(&latest, current) {
-                    log::line(&format!(
-                        "NativeFirstPerson: update available: v{latest} (installed: v{current})"
-                    ));
-                    set_pending_mod(UpdateNotice::ModUpdate {
-                        current: current.to_string(),
-                        latest,
-                    });
-                } else {
-                    log::line(&format!(
-                        "NativeFirstPerson: up to date (v{current}, latest v{latest})"
-                    ));
                 }
-            });
-    });
+                return;
+            };
+            if MOD_CANCEL.aborted.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(latest) = version_from_redirect_location(&location) else {
+                log::line("NativeFirstPerson: update check returned no release tag");
+                return;
+            };
+            if is_newer(&latest, current) {
+                log::line(&format!(
+                    "NativeFirstPerson: update available: v{latest} (installed: v{current})"
+                ));
+                set_pending_mod(UpdateNotice::ModUpdate {
+                    current: current.to_string(),
+                    latest,
+                });
+            } else {
+                log::line(&format!(
+                    "NativeFirstPerson: up to date (v{current}, latest v{latest})"
+                ));
+            }
+        })
+        .ok();
+    *MOD_WORKER.lock().unwrap_or_else(|e| e.into_inner()) = handle;
+}
+
+/// Aborts any in-flight WinHTTP requests, joins worker threads, and releases Win32 Event handles.
+pub fn shutdown() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    MOD_CANCEL.cancel();
+    VISE_CANCEL.cancel();
+
+    let mod_handle = MOD_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = mod_handle {
+        let _ = h.join();
+    }
+    let vise_handle = VISE_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = vise_handle {
+        let _ = h.join();
+    }
+
+    let req = REQ_HANDLE.swap(0, Ordering::AcqRel);
+    if req != 0 {
+        unsafe {
+            CloseHandle(req as *mut c_void);
+        }
+    }
+    let claim = CLAIM_HANDLE.swap(0, Ordering::AcqRel);
+    if claim != 0 {
+        unsafe {
+            CloseHandle(claim as *mut c_void);
+        }
+    }
+    MOD_CHECK_STARTED.store(false, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -860,5 +1037,77 @@ mod tests {
             })
         );
         assert_eq!(evaluate_vise_compat("0.9.2", "0.9.1", "0.9.2"), None);
+    }
+
+    #[test]
+    fn extract_json_string_preserves_multibyte_utf8_and_clamps_hint_body() {
+        let json = r#"{ "author": "0xAuro / カメラ", "version": "0.9.8", "note": "line1\nline2" }"#;
+        assert_eq!(
+            extract_json_string(json, "author").as_deref(),
+            Some("0xAuro / カメラ")
+        );
+        assert_eq!(
+            extract_json_string(json, "note").as_deref(),
+            Some("line1\nline2")
+        );
+
+        let feat = UpdateNotice::FeatureAlert {
+            title: "New".to_string(),
+            line1: "Third-person FOV override is ready.".to_string(),
+            line2: "".to_string(),
+        };
+        assert_eq!(feat.hint_body(), "Third-person FOV override is ready.");
+
+        let long_feat = UpdateNotice::FeatureAlert {
+            title: "New".to_string(),
+            line1: "あ".repeat(120),
+            line2: "い".repeat(120),
+        };
+        assert!(long_feat.hint_body().len() <= 255);
+    }
+
+    #[test]
+    fn cancel_token_notice_presentation_and_idle_shutdown() {
+        let tok = HttpCancelToken::new();
+        assert!(tok.register(std::ptr::null_mut()));
+        tok.cancel();
+        assert!(!tok.register(std::ptr::null_mut()));
+        tok.reset();
+        assert!(tok.register(std::ptr::null_mut()));
+        tok.close_if_owned(std::ptr::null_mut());
+
+        for notice in [
+            UpdateNotice::ModUpdate {
+                current: "0.5.0".to_string(),
+                latest: "0.5.1".to_string(),
+            },
+            UpdateNotice::OutdatedVise {
+                installed: "0.9.6".to_string(),
+                target: "0.9.8".to_string(),
+                required: true,
+            },
+            UpdateNotice::OutdatedVise {
+                installed: "0.9.7".to_string(),
+                target: "0.9.8".to_string(),
+                required: false,
+            },
+            UpdateNotice::FeatureAlert {
+                title: "Camera Update".to_string(),
+                line1: "Line one".to_string(),
+                line2: "Line two".to_string(),
+            },
+        ] {
+            let (l1, l2) = notice.toast_lines();
+            assert!(!l1.is_empty());
+            assert!(!l2.is_empty());
+            let (r, g, b) = notice.toast_accent();
+            assert!(r > 0.0 && g > 0.0 && b > 0.0);
+            assert!(!notice.log_summary().is_empty());
+        }
+
+        shutdown();
+        clear_pending_mod();
+        clear_pending_vise();
+        assert!(!has_pending());
     }
 }
