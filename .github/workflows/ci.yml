@@ -15,6 +15,70 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      scripts: ${{ steps.filter.outputs.scripts }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" != "pull_request" ]]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "scripts=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          RANGE="${BASE_SHA}...${HEAD_SHA}"
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "scripts=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-only "$RANGE" || true)"
+          CODE=false
+          SCRIPTS=false
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|.github/workflows/ci.yml)
+                CODE=true
+                ;;
+            esac
+            case "$path" in
+              .github/scripts/*|.github/workflows/ci.yml)
+                SCRIPTS=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+          echo "code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "scripts=${SCRIPTS}" >> "$GITHUB_OUTPUT"
+          echo "Detected code=${CODE}, scripts=${SCRIPTS}"
+
+  scripts:
+    name: Test release scripts
+    needs: changes
+    if: needs.changes.outputs.scripts == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Test release scripts
+        run: python3 -m unittest discover -s .github/scripts -p "test_*.py"
+
   hygiene:
     name: Hygiene (no PII or game-title refs)
     runs-on: ubuntu-latest
@@ -79,6 +143,8 @@ jobs:
 
   ci:
     name: CI
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -99,11 +165,10 @@ jobs:
       - name: Test Rust
         run: cargo test --locked
 
-      - name: Test release scripts
-        run: python -m unittest discover -s .github/scripts -p "test_*.py"
-
   coverage:
     name: Coverage
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout
