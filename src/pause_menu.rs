@@ -1,6 +1,7 @@
 //! Native Pause Menu settings page state and gamepad/keyboard navigation.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -400,14 +401,12 @@ impl KeyboardPoller {
     }
 }
 
-fn resolve_xinput_get_states() -> &'static [XInputGetStateFn] {
-    static FNS: OnceLock<Vec<XInputGetStateFn>> = OnceLock::new();
-    FNS.get_or_init(|| {
+fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
+    static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
+    *FN.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{
             GetModuleHandleA, GetProcAddress, LoadLibraryA,
         };
-        let mut out = Vec::new();
-        let mut seen = Vec::new();
         for dll in [
             b"xinput1_4.dll\0".as_slice(),
             b"C:\\Windows\\System32\\xinput1_4.dll\0".as_slice(),
@@ -422,18 +421,12 @@ fn resolve_xinput_get_states() -> &'static [XInputGetStateFn] {
                 continue;
             }
             if let Some(f) = unsafe { GetProcAddress(h, c"XInputGetState".as_ptr().cast()) } {
-                let addr = f as usize;
-                if !seen.contains(&addr) {
-                    seen.push(addr);
-                    out.push(unsafe {
-                        std::mem::transmute::<unsafe extern "system" fn() -> isize, XInputGetStateFn>(
-                            f,
-                        )
-                    });
-                }
+                return Some(unsafe {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, XInputGetStateFn>(f)
+                });
             }
         }
-        out
+        None
     })
 }
 
@@ -728,29 +721,57 @@ fn poll_sdl3_mask() -> (u16, bool) {
     (mask, true)
 }
 
+const XINPUT_EMPTY_RETRY_MS: i64 = 2_000;
+static XINPUT_NEXT_PROBE_MS: [AtomicI64; 4] = [
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+];
+static XINPUT_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn xinput_now_ms() -> i64 {
+    XINPUT_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64
+}
+
+fn should_probe_xinput_slot(now_ms: i64, next_probe_ms: i64) -> bool {
+    next_probe_ms == 0 || now_ms >= next_probe_ms
+}
+
 fn poll_xinput_mask() -> (u16, bool) {
+    let Some(get_state) = resolve_xinput_get_state() else {
+        return (0, false);
+    };
+    let now_ms = xinput_now_ms();
     let mut mask = 0u16;
     let mut any_connected = false;
-    for &get_state in resolve_xinput_get_states() {
-        for user in 0..4u32 {
-            let mut st = XInputState::default();
-            if unsafe { get_state(user, &mut st) } != 0 {
-                continue;
-            }
-            any_connected = true;
-            let g = st.gamepad;
-            mask |= g.buttons
-                & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_LB | PAD_RB | PAD_A | PAD_B);
-            if g.thumb_ly > STICK_DEADZONE {
-                mask |= PAD_UP;
-            } else if g.thumb_ly < -STICK_DEADZONE {
-                mask |= PAD_DOWN;
-            }
-            if g.thumb_lx < -STICK_DEADZONE {
-                mask |= PAD_LEFT;
-            } else if g.thumb_lx > STICK_DEADZONE {
-                mask |= PAD_RIGHT;
-            }
+    for user in 0..4u32 {
+        let next = XINPUT_NEXT_PROBE_MS[user as usize].load(Ordering::Relaxed);
+        if !should_probe_xinput_slot(now_ms, next) {
+            continue;
+        }
+        let mut st = XInputState::default();
+        if unsafe { get_state(user, &mut st) } != 0 {
+            XINPUT_NEXT_PROBE_MS[user as usize].store(
+                now_ms.saturating_add(XINPUT_EMPTY_RETRY_MS),
+                Ordering::Relaxed,
+            );
+            continue;
+        }
+        XINPUT_NEXT_PROBE_MS[user as usize].store(0, Ordering::Relaxed);
+        any_connected = true;
+        let g = st.gamepad;
+        mask |= g.buttons
+            & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_LB | PAD_RB | PAD_A | PAD_B);
+        if g.thumb_ly > STICK_DEADZONE {
+            mask |= PAD_UP;
+        } else if g.thumb_ly < -STICK_DEADZONE {
+            mask |= PAD_DOWN;
+        }
+        if g.thumb_lx < -STICK_DEADZONE {
+            mask |= PAD_LEFT;
+        } else if g.thumb_lx > STICK_DEADZONE {
+            mask |= PAD_RIGHT;
         }
     }
     (mask, any_connected)
@@ -762,30 +783,25 @@ pub fn any_gamepad_connected() -> bool {
     }
     let (_, sony_connected) = crate::sony_hid::buttons();
     if sony_connected {
-        LAST_GAMEPAD_KIND.store(
-            GamepadKind::PlayStation as u8,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
         return true;
     }
     if poll_xinput_mask().1 {
-        LAST_GAMEPAD_KIND.store(
-            GamepadKind::Xbox as u8,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
         return true;
     }
     false
 }
 
 pub fn is_back_input_held() -> bool {
-    if (poll_sdl3_mask().0 & PAD_B) != 0 {
+    let (sdl_mask, sdl_connected) = poll_sdl3_mask();
+    if (sdl_mask & PAD_B) != 0 {
         return true;
     }
     if (crate::sony_hid::buttons().0 & PAD_B) != 0 {
         return true;
     }
-    if (poll_xinput_mask().0 & PAD_B) != 0 {
+    if !sdl_connected && (poll_xinput_mask().0 & PAD_B) != 0 {
         return true;
     }
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -824,18 +840,18 @@ impl GamepadPoller {
 
     pub fn poll(&mut self) -> Option<MenuAction> {
         let (sdl_mask, sdl_connected) = poll_sdl3_mask();
-        let (xi_mask, xi_connected) = poll_xinput_mask();
+        // Skip XInput probing whenever SDL3 already sees a controller: empty XInput slots can
+        // stall 30-67 ms each on Windows and cause a noticeable hitch on the pause page.
+        let (xi_mask, xi_connected) = if sdl_connected {
+            (0, false)
+        } else {
+            poll_xinput_mask()
+        };
         let (sony_mask, sony_connected) = crate::sony_hid::buttons();
         if sony_mask != 0 || (sony_connected && !sdl_connected && !xi_connected) {
-            LAST_GAMEPAD_KIND.store(
-                GamepadKind::PlayStation as u8,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
         } else if xi_mask != 0 && sdl_mask == 0 {
-            LAST_GAMEPAD_KIND.store(
-                GamepadKind::Xbox as u8,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
         }
         let mut mask = sdl_mask | xi_mask | sony_mask;
         if !sdl_connected && !xi_connected && !sony_connected {
@@ -1105,5 +1121,14 @@ mod tests {
         assert_eq!(st.vehicle_slot, 0);
         assert_eq!(st.third_person_slot, 0);
         assert!(!st.check_updates);
+    }
+
+    #[test]
+    fn xinput_empty_slot_cooldown_gates_reprobes() {
+        assert!(should_probe_xinput_slot(0, 0));
+        assert!(should_probe_xinput_slot(500, 0));
+        assert!(!should_probe_xinput_slot(1_999, 2_000));
+        assert!(should_probe_xinput_slot(2_000, 2_000));
+        assert!(should_probe_xinput_slot(2_500, 2_000));
     }
 }
