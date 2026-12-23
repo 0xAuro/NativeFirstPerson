@@ -259,10 +259,17 @@ pub fn vehicle_label(slot: u8) -> String {
     slot_label(slot, DEFAULT_IN_VEHICLE)
 }
 
+pub const KEY_MOD_SHIFT: u32 = 1 << 0;
+pub const KEY_MOD_CTRL: u32 = 1 << 1;
+pub const KEY_MOD_ALT: u32 = 1 << 2;
+
 /// Maps Win32 virtual key codes from VISE `register_key` to pause-page actions.
+/// Rejects `Ctrl` / `Alt` modifier chords (e.g. `Alt+Enter` fullscreen toggle).
 pub fn action_from_vk(vk_code: u32, modifiers: u32) -> Option<MenuAction> {
-    const MOD_SHIFT: u32 = 1 << 0;
-    let step = if modifiers & MOD_SHIFT != 0 { 5 } else { 1 };
+    if (modifiers & (KEY_MOD_CTRL | KEY_MOD_ALT)) != 0 {
+        return None;
+    }
+    let step = if modifiers & KEY_MOD_SHIFT != 0 { 5 } else { 1 };
     match vk_code {
         0x26 | 0x57 => Some(MenuAction::Up),          // Up / W
         0x28 | 0x53 => Some(MenuAction::Down),        // Down / S
@@ -271,6 +278,22 @@ pub fn action_from_vk(vk_code: u32, modifiers: u32) -> Option<MenuAction> {
         0x0D | 0x20 => Some(MenuAction::Accept),      // Enter / Space
         0x1B | 0x08 => Some(MenuAction::Back),        // Escape / Backspace
         _ => None,
+    }
+}
+
+/// Returns `true` strictly when a non-null foreground window belongs to the current game process.
+pub fn is_current_process_foreground() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    let mut win_pid = 0u32;
+    unsafe {
+        let fg = GetForegroundWindow();
+        !fg.is_null()
+            && GetWindowThreadProcessId(fg, &mut win_pid) != 0
+            && win_pid == GetCurrentProcessId()
     }
 }
 
@@ -300,6 +323,7 @@ type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 /// never double-fire.
 pub struct KeyboardPoller {
     prev_mask: u16,
+    was_focused: bool,
     ignore_until: Option<Instant>,
     last_polled: [Option<Instant>; 12],
 }
@@ -317,6 +341,7 @@ impl KeyboardPoller {
     pub const fn new() -> Self {
         Self {
             prev_mask: 0,
+            was_focused: true,
             ignore_until: None,
             last_polled: [None; 12],
         }
@@ -326,19 +351,12 @@ impl KeyboardPoller {
         POLLED_VKS.iter().position(|&k| k == vk)
     }
 
-    fn sample_mask() -> (u16, u32) {
-        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId,
+    fn sample_mask() -> (u16, u32, bool) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
         };
-        let mut win_pid = 0u32;
-        let fg = unsafe { GetForegroundWindow() };
-        if !fg.is_null() {
-            unsafe { GetWindowThreadProcessId(fg, &mut win_pid) };
-            if win_pid != unsafe { GetCurrentProcessId() } {
-                return (0, 0);
-            }
+        if !is_current_process_foreground() {
+            return (0, 0, false);
         }
         let mut mask = 0u16;
         for (i, &vk) in POLLED_VKS.iter().enumerate() {
@@ -346,17 +364,23 @@ impl KeyboardPoller {
                 mask |= 1u16 << i;
             }
         }
-        let shift = if unsafe { (GetAsyncKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000) != 0 } {
-            1
-        } else {
-            0
-        };
-        (mask, shift)
+        let mut mods = 0u32;
+        if unsafe { (GetAsyncKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000) != 0 } {
+            mods |= KEY_MOD_SHIFT;
+        }
+        if unsafe { (GetAsyncKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0 } {
+            mods |= KEY_MOD_CTRL;
+        }
+        if unsafe { (GetAsyncKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0 } {
+            mods |= KEY_MOD_ALT;
+        }
+        (mask, mods, true)
     }
 
     pub fn reset_on_open(&mut self) {
-        let (mask, _) = Self::sample_mask();
+        let (mask, _, focused) = Self::sample_mask();
         self.prev_mask = mask;
+        self.was_focused = focused;
         self.ignore_until = Some(Instant::now() + std::time::Duration::from_millis(160));
         self.last_polled = [None; 12];
     }
@@ -378,13 +402,28 @@ impl KeyboardPoller {
     }
 
     pub fn poll(&mut self) -> Vec<MenuAction> {
-        let (mask, mods) = Self::sample_mask();
+        let (mask, mods, focused) = Self::sample_mask();
+        if !focused {
+            self.was_focused = false;
+            self.prev_mask = 0;
+            return Vec::new();
+        }
+        if !self.was_focused {
+            self.was_focused = true;
+            self.prev_mask = mask;
+            return Vec::new();
+        }
         let now = Instant::now();
         if self.ignore_until.is_some_and(|t| now < t) {
             self.prev_mask = mask;
             return Vec::new();
         }
         self.ignore_until = None;
+        if (mods & (KEY_MOD_CTRL | KEY_MOD_ALT)) != 0 {
+            // Latch keys held during a Ctrl/Alt chord so releasing the modifier first cannot misfire.
+            self.prev_mask |= mask;
+            return Vec::new();
+        }
         let pressed = mask & !self.prev_mask;
         self.prev_mask = mask;
 
@@ -793,7 +832,51 @@ pub fn any_gamepad_connected() -> bool {
     false
 }
 
+/// Detects which input device opened the Pause Menu entry (`Some(false)` for keyboard/mouse,
+/// `Some(true)` for gamepad, or `None` when already initialized with no active button held).
+pub fn detect_opening_device_is_gamepad(already_initialized: bool) -> Option<bool> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+
+    if is_current_process_foreground() {
+        let kb_or_mouse_held = unsafe {
+            (GetAsyncKeyState(0x0D) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(0x20) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(i32::from(VK_LBUTTON)) as u16 & 0x8000) != 0
+        };
+        if kb_or_mouse_held {
+            return Some(false);
+        }
+        let (sdl_mask, sdl_conn) = poll_sdl3_mask();
+        if sdl_mask != 0 {
+            return Some(true);
+        }
+        let (sony_mask, sony_conn) = crate::sony_hid::buttons();
+        if sony_mask != 0 {
+            LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
+            return Some(true);
+        }
+        if !sdl_conn {
+            let (xi_mask, xi_conn) = poll_xinput_mask();
+            if xi_mask != 0 {
+                LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
+                return Some(true);
+            }
+            if !sony_conn && !xi_conn && poll_winmm_mask() != 0 {
+                return Some(true);
+            }
+        }
+    }
+    if !already_initialized {
+        Some(any_gamepad_connected())
+    } else {
+        None
+    }
+}
+
 pub fn is_back_input_held() -> bool {
+    if !is_current_process_foreground() {
+        return false;
+    }
     let (sdl_mask, sdl_connected) = poll_sdl3_mask();
     if (sdl_mask & PAD_B) != 0 {
         return true;
@@ -818,6 +901,7 @@ pub fn is_back_input_held() -> bool {
 /// Edge-triggered + auto-repeat SDL3/XInput poller used while the pause settings page is open.
 pub struct GamepadPoller {
     prev_mask: u16,
+    was_focused: bool,
     repeat_dir: u16,
     next_repeat: Option<Instant>,
 }
@@ -826,6 +910,7 @@ impl GamepadPoller {
     pub const fn new() -> Self {
         Self {
             prev_mask: 0,
+            was_focused: true,
             repeat_dir: 0,
             next_repeat: None,
         }
@@ -834,11 +919,18 @@ impl GamepadPoller {
     pub fn reset_on_open(&mut self) {
         // Mask A/B on the opening frame so the A press that selected the entry doesn't re-trigger.
         self.prev_mask = PAD_A | PAD_B;
+        self.was_focused = is_current_process_foreground();
         self.repeat_dir = 0;
         self.next_repeat = None;
     }
 
     pub fn poll(&mut self) -> Option<MenuAction> {
+        if !is_current_process_foreground() {
+            self.was_focused = false;
+            self.repeat_dir = 0;
+            self.next_repeat = None;
+            return None;
+        }
         let (sdl_mask, sdl_connected) = poll_sdl3_mask();
         // Skip XInput probing whenever SDL3 already sees a controller: empty XInput slots can
         // stall 30-67 ms each on Windows and cause a noticeable hitch on the pause page.
@@ -850,12 +942,19 @@ impl GamepadPoller {
         let (sony_mask, sony_connected) = crate::sony_hid::buttons();
         if sony_mask != 0 || (sony_connected && !sdl_connected && !xi_connected) {
             LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
-        } else if xi_mask != 0 && sdl_mask == 0 {
+        } else if (xi_mask != 0 && sdl_mask == 0)
+            || (xi_connected && !sdl_connected && !sony_connected)
+        {
             LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
         }
         let mut mask = sdl_mask | xi_mask | sony_mask;
         if !sdl_connected && !xi_connected && !sony_connected {
             mask |= poll_winmm_mask();
+        }
+        if !self.was_focused {
+            self.was_focused = true;
+            self.prev_mask = mask;
+            return None;
         }
 
         let pressed = mask & !self.prev_mask;
@@ -970,6 +1069,12 @@ impl MouseTracker {
         self.last_pos = None;
     }
 
+    /// Suppresses window-activation clicks when the game window regains foreground focus.
+    pub fn on_unfocused(&mut self) {
+        self.prev_down = true;
+        self.dragging_row = None;
+    }
+
     /// Returns `(just_pressed, down, moved)` so stationary cursor never fights D-Pad/keyboard focus.
     pub fn update(&mut self, x: f32, y: f32, down: bool) -> (bool, bool, bool) {
         let just_pressed = down && !self.prev_down;
@@ -1064,10 +1169,17 @@ mod tests {
         assert_eq!(action_from_vk(0x26, 0), Some(MenuAction::Up));
         assert_eq!(action_from_vk(0x28, 0), Some(MenuAction::Down));
         assert_eq!(action_from_vk(0x25, 0), Some(MenuAction::Left(1)));
-        assert_eq!(action_from_vk(0x27, 1), Some(MenuAction::Right(5)));
+        assert_eq!(
+            action_from_vk(0x27, KEY_MOD_SHIFT),
+            Some(MenuAction::Right(5))
+        );
         assert_eq!(action_from_vk(0x0D, 0), Some(MenuAction::Accept));
         assert_eq!(action_from_vk(0x1B, 0), Some(MenuAction::Back));
         assert_eq!(action_from_vk(0x70, 0), None);
+        // Ctrl and Alt modifier chords (e.g. Alt+Enter fullscreen toggle) must never trigger actions.
+        assert_eq!(action_from_vk(0x0D, KEY_MOD_ALT), None);
+        assert_eq!(action_from_vk(0x57, KEY_MOD_CTRL), None);
+        assert_eq!(action_from_vk(0x27, KEY_MOD_SHIFT | KEY_MOD_ALT), None);
     }
 
     #[test]
@@ -1083,6 +1195,16 @@ mod tests {
         // Deliberate movement reports moved=true.
         let (_, _, moved2) = mt.update(120.0, 200.0, false);
         assert!(moved2);
+
+        // Losing focus latches LMB so the window-activation click does not fire `just_pressed`.
+        mt.set_dragging_row(Some(1));
+        mt.on_unfocused();
+        assert_eq!(mt.dragging_row(), None);
+        let (just_pressed_activate, _, _) = mt.update(125.0, 200.0, true);
+        assert!(!just_pressed_activate);
+        let _ = mt.update(125.0, 200.0, false);
+        let (just_pressed_next, _, _) = mt.update(125.0, 200.0, true);
+        assert!(just_pressed_next);
     }
 
     #[test]
@@ -1130,5 +1252,26 @@ mod tests {
         assert!(!should_probe_xinput_slot(1_999, 2_000));
         assert!(should_probe_xinput_slot(2_000, 2_000));
         assert!(should_probe_xinput_slot(2_500, 2_000));
+    }
+
+    #[test]
+    fn labels_gamepad_kinds_and_key_deduplication_behave_consistently() {
+        assert_eq!(foot_label(0), "Default (90)");
+        assert_eq!(foot_label(105), "105");
+        assert_eq!(vehicle_label(0), "Default (90)");
+        assert_eq!(vehicle_label(85), "85");
+
+        assert_eq!(GamepadKind::from_sdl_type(4), GamepadKind::PlayStation);
+        assert_eq!(GamepadKind::from_sdl_type(8), GamepadKind::Nintendo);
+        assert_eq!(GamepadKind::from_sdl_type(1), GamepadKind::Xbox);
+        assert_eq!(GamepadKind::from_u8(1), GamepadKind::PlayStation);
+        assert_eq!(GamepadKind::from_u8(2), GamepadKind::Nintendo);
+        assert_eq!(GamepadKind::from_u8(0), GamepadKind::Xbox);
+
+        let mut kp = KeyboardPoller::new();
+        assert!(kp.accept_from_vise_key(0x26)); // Up
+        assert!(kp.accept_from_vise_key(0x70)); // Unpolled VK
+        kp.last_polled[0] = Some(Instant::now());
+        assert!(!kp.accept_from_vise_key(0x26)); // Suppressed duplicate within 80 ms
     }
 }

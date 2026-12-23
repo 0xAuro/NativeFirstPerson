@@ -2,7 +2,7 @@
 
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -32,6 +32,7 @@ extern "system" {
         offset_low: u32,
         bytes_to_map: usize,
     ) -> *mut c_void;
+    fn UnmapViewOfFile(base_address: *const c_void) -> i32;
     fn GetTickCount64() -> u64;
 }
 
@@ -169,14 +170,29 @@ struct ViseDrawApi {
         Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32)>,
     // ABI 1.10: present when size >= offset_of!(ViseDrawApi, destroy_canvas) + 8.
     draw_rect_gradient: Option<ViseDrawRectGradientFn>,
-    #[allow(dead_code)]
     push_clip_rect: Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32)>,
-    #[allow(dead_code)]
     pop_clip_rect: Option<unsafe extern "C" fn(*mut c_void)>,
     create_canvas: Option<button_icons::CreateCanvasFn>,
     update_canvas: Option<button_icons::UpdateCanvasFn>,
     draw_canvas: Option<button_icons::DrawCanvasFn>,
     destroy_canvas: Option<button_icons::DestroyCanvasFn>,
+}
+
+fn has_abi_110_clip(draw: &ViseDrawApi) -> bool {
+    let min_size = std::mem::offset_of!(ViseDrawApi, pop_clip_rect) + std::mem::size_of::<usize>();
+    (draw.size as usize) >= min_size
+}
+
+unsafe fn with_clip_rect(draw: &ViseDrawApi, x: f32, y: f32, w: f32, h: f32, f: impl FnOnce()) {
+    if w > 0.0 && h > 0.0 && has_abi_110_clip(draw) {
+        if let (Some(push), Some(pop)) = (draw.push_clip_rect, draw.pop_clip_rect) {
+            unsafe { push(draw.ctx, x.round(), y.round(), w.round(), h.round()) };
+            f();
+            unsafe { pop(draw.ctx) };
+            return;
+        }
+    }
+    f();
 }
 
 fn has_abi_110_canvas(draw: &ViseDrawApi) -> bool {
@@ -479,60 +495,72 @@ struct ToastBoard {
 
 struct ToastBoardHandle {
     mutex: usize,
-    _mapping: usize,
+    mapping: usize,
     board: usize,
 }
 
-static TOAST_BOARD: OnceLock<Option<ToastBoardHandle>> = OnceLock::new();
-static HUD_FIRST_SEEN: OnceLock<Instant> = OnceLock::new();
+static TOAST_BOARD: Mutex<Option<ToastBoardHandle>> = Mutex::new(None);
+static HUD_FIRST_SEEN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-fn toast_board() -> Option<&'static ToastBoardHandle> {
-    TOAST_BOARD
-        .get_or_init(|| {
-            const PAGE_READWRITE: u32 = 0x04;
-            const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
-            let pid = unsafe { GetCurrentProcessId() };
-            let lock_name: Vec<u16> = format!("Local\\AuroViseToastBoardLock_{pid}\0")
-                .encode_utf16()
-                .collect();
-            let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, lock_name.as_ptr()) };
-            if mutex.is_null() {
-                return None;
+fn open_toast_board() -> Option<ToastBoardHandle> {
+    const PAGE_READWRITE: u32 = 0x04;
+    const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+    let pid = unsafe { GetCurrentProcessId() };
+    let lock_name: Vec<u16> = format!("Local\\AuroViseToastBoardLock_{pid}\0")
+        .encode_utf16()
+        .collect();
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, lock_name.as_ptr()) };
+    if mutex.is_null() {
+        return None;
+    }
+    let map_name: Vec<u16> = format!("Local\\AuroViseToastBoard_{pid}\0")
+        .encode_utf16()
+        .collect();
+    let size = std::mem::size_of::<ToastBoard>() as u32;
+    let invalid = -1isize as HANDLE;
+    let mapping = unsafe {
+        CreateFileMappingW(
+            invalid,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            size,
+            map_name.as_ptr(),
+        )
+    };
+    if mapping.is_null() {
+        unsafe { CloseHandle(mutex) };
+        return None;
+    }
+    let ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size as usize) };
+    if ptr.is_null() {
+        unsafe {
+            CloseHandle(mapping);
+            CloseHandle(mutex);
+        }
+        return None;
+    }
+    Some(ToastBoardHandle {
+        mutex: mutex as usize,
+        mapping: mapping as usize,
+        board: ptr as usize,
+    })
+}
+
+fn close_toast_board() {
+    if let Some(h) = TOAST_BOARD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        unsafe {
+            if h.board != 0 {
+                UnmapViewOfFile(h.board as *const c_void);
             }
-            let map_name: Vec<u16> = format!("Local\\AuroViseToastBoard_{pid}\0")
-                .encode_utf16()
-                .collect();
-            let size = std::mem::size_of::<ToastBoard>() as u32;
-            let invalid = -1isize as HANDLE;
-            let mapping = unsafe {
-                CreateFileMappingW(
-                    invalid,
-                    std::ptr::null(),
-                    PAGE_READWRITE,
-                    0,
-                    size,
-                    map_name.as_ptr(),
-                )
-            };
-            if mapping.is_null() {
-                unsafe { CloseHandle(mutex) };
-                return None;
+            if h.mapping != 0 {
+                CloseHandle(h.mapping as HANDLE);
             }
-            let ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size as usize) };
-            if ptr.is_null() {
-                unsafe {
-                    CloseHandle(mapping);
-                    CloseHandle(mutex);
-                }
-                return None;
+            if h.mutex != 0 {
+                CloseHandle(h.mutex as HANDLE);
             }
-            Some(ToastBoardHandle {
-                mutex: mutex as usize,
-                _mapping: mapping as usize,
-                board: ptr as usize,
-            })
-        })
-        .as_ref()
+        }
+    }
 }
 
 fn board_expire_stale(board: &mut ToastBoard, now_ms: u64) {
@@ -625,7 +653,11 @@ fn board_release_in(board: &mut ToastBoard, owner_key: u64) {
 fn with_toast_board<R>(f: impl FnOnce(&mut ToastBoard, u64) -> R) -> Option<R> {
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_ABANDONED: u32 = 0x0000_0080;
-    let h = toast_board()?;
+    let mut guard = TOAST_BOARD.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = open_toast_board();
+    }
+    let h = guard.as_ref()?;
     let wait = unsafe { WaitForSingleObject(h.mutex as HANDLE, 50) };
     if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
         return None;
@@ -890,8 +922,9 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset_on_open();
-    if !INPUT_DEVICE_INIT.swap(true, Ordering::AcqRel) {
-        INPUT_IS_GAMEPAD.store(pause_menu::any_gamepad_connected(), Ordering::Release);
+    let already_init = INPUT_DEVICE_INIT.swap(true, Ordering::AcqRel);
+    if let Some(is_pad) = pause_menu::detect_opening_device_is_gamepad(already_init) {
+        INPUT_IS_GAMEPAD.store(is_pad, Ordering::Release);
     }
     *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::FadingIn(Instant::now());
     PAUSE_PAGE_VISIBLE.store(true, Ordering::Release);
@@ -927,6 +960,9 @@ unsafe extern "C" fn on_pause_command(
 
 unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifiers: u32) {
     if down == 0 || !PAUSE_PAGE_OPEN.load(Ordering::Acquire) {
+        return;
+    }
+    if (modifiers & (pause_menu::KEY_MOD_CTRL | pause_menu::KEY_MOD_ALT)) != 0 {
         return;
     }
     INPUT_IS_GAMEPAD.store(false, Ordering::Release);
@@ -1824,11 +1860,19 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     let track_w = (left_w * 0.21).clamp(155.0 * s, 200.0 * s);
     let track_x = left_x + left_w - val_col_w - track_w;
 
-    // Bottom-right clickable BACK prompt rect
+    // Bottom-right clickable BACK prompt rect (matched to actual drawn BACK label + icon width)
     let footer_h = 34.0 * s;
     let footer_y = vh - 52.0 * s;
     let back_right_x = vw - margin_x;
-    let back_hit_w = 136.0 * s;
+    let back_label_w = unsafe { measure_crisp_text_w(d, "BACK", 15.0 * s, VISE_FONT_BOLD) };
+    let back_icon_w = if has_abi_110_canvas(d) {
+        (28.0 * s).round()
+    } else if INPUT_IS_GAMEPAD.load(Ordering::Acquire) {
+        (24.0 * s).round()
+    } else {
+        (44.0 * s).round()
+    };
+    let back_hit_w = back_label_w + 8.0 * s + back_icon_w + 6.0 * s;
     let back_hit_x = back_right_x - back_hit_w;
 
     let mut back_hovered = false;
@@ -1920,6 +1964,11 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                         }
                     }
                 }
+            } else {
+                MOUSE_TRACKER
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_unfocused();
             }
 
             st.flush_to_config();
@@ -2762,20 +2811,24 @@ unsafe fn draw_toast_card(
         );
 
         let tx = x + accent_w + pad_x;
+        let inner_w = (card_w - accent_w - pad_x * 2.0).max(0.0);
+        let title_clip_w = (inner_w - tmw - 12.0 * s).max(0.0);
         let mut ty = y + pad_y;
-        draw_crisp_text(
-            d,
-            tx,
-            ty,
-            view_of(title),
-            19.5 * s,
-            VISE_FONT_BOLD,
-            0.98,
-            0.98,
-            1.0,
-            alpha,
-            VISE_TEXT_ALIGN_LEFT,
-        );
+        with_clip_rect(d, tx, ty, title_clip_w, th + 6.0 * s, || {
+            draw_crisp_text(
+                d,
+                tx,
+                ty,
+                view_of(title),
+                19.5 * s,
+                VISE_FONT_BOLD,
+                0.98,
+                0.98,
+                1.0,
+                alpha,
+                VISE_TEXT_ALIGN_LEFT,
+            );
+        });
         draw_crisp_text(
             d,
             x + card_w - pad_x,
@@ -2790,49 +2843,52 @@ unsafe fn draw_toast_card(
             VISE_TEXT_ALIGN_RIGHT,
         );
         ty += th + gap;
-        draw_crisp_text(
-            d,
-            tx,
-            ty,
-            view_of(&line1),
-            17.0 * s,
-            VISE_FONT_REGULAR,
-            0.86,
-            0.89,
-            0.94,
-            alpha,
-            VISE_TEXT_ALIGN_LEFT,
-        );
-        ty += l1h + gap * 0.7;
-        draw_crisp_text(
-            d,
-            tx,
-            ty,
-            view_of(line2),
-            15.0 * s,
-            VISE_FONT_REGULAR,
-            0.66,
-            0.73,
-            0.84,
-            0.92 * alpha,
-            VISE_TEXT_ALIGN_LEFT,
-        );
-        if let Some(ref text) = line3 {
-            ty += l2h + gap * 0.7;
+        with_clip_rect(d, tx, ty, inner_w, (y + card_h - ty).max(0.0), || {
+            let mut body_y = ty;
             draw_crisp_text(
                 d,
                 tx,
-                ty,
-                view_of(text),
-                13.5 * s,
+                body_y,
+                view_of(&line1),
+                17.0 * s,
                 VISE_FONT_REGULAR,
-                0.88,
-                0.76,
-                0.52,
-                0.88 * alpha,
+                0.86,
+                0.89,
+                0.94,
+                alpha,
                 VISE_TEXT_ALIGN_LEFT,
             );
-        }
+            body_y += l1h + gap * 0.7;
+            draw_crisp_text(
+                d,
+                tx,
+                body_y,
+                view_of(line2),
+                15.0 * s,
+                VISE_FONT_REGULAR,
+                0.66,
+                0.73,
+                0.84,
+                0.92 * alpha,
+                VISE_TEXT_ALIGN_LEFT,
+            );
+            if let Some(ref text) = line3 {
+                body_y += l2h + gap * 0.7;
+                draw_crisp_text(
+                    d,
+                    tx,
+                    body_y,
+                    view_of(text),
+                    13.5 * s,
+                    VISE_FONT_REGULAR,
+                    0.88,
+                    0.76,
+                    0.52,
+                    0.88 * alpha,
+                    VISE_TEXT_ALIGN_LEFT,
+                );
+            }
+        });
     }
 }
 
@@ -3262,16 +3318,25 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
         *guard = Some(session);
         return;
     }
+    let was_page_visible = PAUSE_PAGE_VISIBLE.swap(false, Ordering::AcqRel);
     PAUSE_PAGE_OPEN.store(false, Ordering::Release);
+    INPUT_DEVICE_INIT.store(false, Ordering::Release);
+    LAST_TICK_MS.store(0, Ordering::Release);
+    *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
     crate::sony_hid::stop();
+    crate::update_check::shutdown();
     *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *VISE_TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *FEATURE_TOAST_STATE
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
-    PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
-    *PAUSE_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = PauseAnim::Hidden;
+    close_toast_board();
     if let Some(pause_handle) = session.pause_entry {
+        if was_page_visible {
+            if let Some(set_active) = session.set_pause_page_active {
+                let _ = set_active((*host).ctx, pause_handle, 0);
+            }
+        }
         if let Some(unreg_pause) = host_ptr::<ViseUnregisterPauseEntryFn>(host, 192) {
             let _ = unreg_pause((*host).ctx, pause_handle);
         }
