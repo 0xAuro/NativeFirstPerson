@@ -108,6 +108,72 @@ fn ini_header() -> &'static str {
      ; default = mod default (90 deg).\n"
 }
 
+fn format_canonical_ini(
+    foot: u8,
+    vehicle: u8,
+    third_person: u8,
+    check_updates: bool,
+    warn_outdated_vise: bool,
+    pause_menu: bool,
+) -> String {
+    let f = format_slot(foot);
+    let v = format_slot(vehicle);
+    let tp = format_slot(third_person);
+    let check = if check_updates { "true" } else { "false" };
+    let warn_vise = if warn_outdated_vise { "true" } else { "false" };
+    let pm = if pause_menu { "true" } else { "false" };
+    format!(
+        "{}fov_on_foot = {f}\n\
+         fov_in_vehicle = {v}\n\
+         ; Optional third-person horizontal FOV override (70-120 or default to leave untouched).\n\
+         fov_third_person = {tp}\n\n\
+         ; Check GitHub Releases once on startup and show an in-game alert if a newer version is available.\n\
+         check_updates = {check}\n\n\
+         ; Show an in-game warning on startup if the installed VISE version is below this release's minimum.\n\
+         warn_outdated_vise = {warn_vise}\n\n\
+         ; Show the \"Native First Person\" settings page inside the in-game Pause Menu (true/false).\n\
+         pause_menu = {pm}\n",
+        ini_header()
+    )
+}
+
+fn write_text_file_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("NativeFirstPerson.ini");
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let write_tmp = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(contents.as_bytes())?;
+        let _ = f.sync_all();
+        Ok(())
+    })();
+
+    if write_tmp.is_ok() {
+        if std::fs::rename(&tmp_path, path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    std::fs::write(path, contents)
+}
+
 const INI_TEMPLATE: &[(&str, &str)] = &[
     (
         "fov_on_foot",
@@ -235,20 +301,34 @@ fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<Ini
             continue;
         }
 
-        let anchor_line = INI_TEMPLATE[tmpl_idx + 1..]
+        let anchor_info = INI_TEMPLATE[tmpl_idx + 1..]
             .iter()
-            .find_map(|(next_key, _)| {
+            .find_map(|(next_key, next_block)| {
                 lines
                     .iter()
                     .position(|l| key_on_line(l).as_deref() == Some(*next_key))
+                    .map(|pos| (pos, *next_block))
             });
 
         let block_lines: Vec<String> = block.lines().map(str::to_string).collect();
 
-        if let Some(mut insert_at) = anchor_line {
+        if let Some((mut insert_at, anchor_block)) = anchor_info {
+            let anchor_comments: Vec<&str> = anchor_block
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with(';') || l.starts_with('#'))
+                .collect();
             while insert_at > 0 {
                 let prev = lines[insert_at - 1].trim();
-                if prev.starts_with(';') || prev.starts_with('#') {
+                if (prev.starts_with(';') || prev.starts_with('#'))
+                    && !is_section_divider_comment(prev)
+                {
+                    let has_earlier_key = lines[..insert_at - 1]
+                        .iter()
+                        .any(|l| key_on_line(l).is_some());
+                    if !has_earlier_key && !anchor_comments.contains(&prev) {
+                        break;
+                    }
                     insert_at -= 1;
                 } else {
                     break;
@@ -369,43 +449,105 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
-fn write_ini(path: &Path, foot: u8, vehicle: u8, third_person: u8) {
+fn rewrite_ini_line_value(raw_line: &str, new_val: &str) -> String {
+    let lead_len = raw_line.len() - raw_line.trim_start().len();
+    let leading = &raw_line[..lead_len];
+    let rest = &raw_line[lead_len..];
+    let Some(eq_idx) = rest.find('=') else {
+        return raw_line.to_string();
+    };
+    let key_part = rest[..eq_idx].trim_end();
+    let after_eq = &rest[eq_idx + 1..];
+    let trailing_comment = after_eq
+        .find([';', '#'])
+        .map(|idx| {
+            let before = &after_eq[..idx];
+            let ws_start = before.trim_end().len();
+            let ws = &before[ws_start..];
+            let sep = if ws.is_empty() { " " } else { ws };
+            format!("{sep}{}", &after_eq[idx..])
+        })
+        .unwrap_or_default();
+    format!("{leading}{key_part} = {new_val}{trailing_comment}")
+}
+
+/// Updates known INI keys in-place inside `existing` while preserving user comments,
+/// custom keys, UTF-8 BOM, and CRLF/LF line endings (inserting any missing template keys).
+fn update_existing_ini_text(
+    existing: &str,
+    foot: u8,
+    vehicle: u8,
+    third_person: u8,
+    check_updates: bool,
+    warn_outdated_vise: bool,
+    pause_menu: bool,
+) -> String {
+    let synced = sync_ini_keys(existing, DEPRECATED_KEYS)
+        .map(|s| s.text)
+        .unwrap_or_else(|| existing.to_string());
+    let has_bom = synced.starts_with('\u{FEFF}');
+    let body = synced.trim_start_matches('\u{FEFF}');
+    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
+
     let f = format_slot(foot);
     let v = format_slot(vehicle);
     let tp = format_slot(third_person);
-    let check = if CHECK_UPDATES.load(Ordering::Relaxed) {
-        "true"
-    } else {
-        "false"
-    };
-    let warn_vise = if WARN_OUTDATED_VISE.load(Ordering::Relaxed) {
-        "true"
-    } else {
-        "false"
-    };
-    let pause_menu = if PAUSE_MENU.load(Ordering::Relaxed) {
-        "true"
-    } else {
-        "false"
-    };
-    let body = format!(
-        "{}fov_on_foot = {f}\nfov_in_vehicle = {v}\nfov_third_person = {tp}\n\n\
-         ; Check GitHub Releases once on startup and show an in-game alert if a newer version is available.\n\
-         check_updates = {check}\n\n\
-         ; Show an in-game warning on startup if the installed VISE version is below this release's minimum.\n\
-         warn_outdated_vise = {warn_vise}\n\n\
-         ; Show the \"Native First Person\" settings page inside the in-game Pause Menu (true/false).\n\
-         pause_menu = {pause_menu}\n",
-        ini_header()
-    );
-    let _ = std::fs::write(path, body);
+    let check = if check_updates { "true" } else { "false" };
+    let warn_vise = if warn_outdated_vise { "true" } else { "false" };
+    let pm = if pause_menu { "true" } else { "false" };
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for raw in body.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let replacement = entry(line).and_then(|(k, _)| match k.to_ascii_lowercase().as_str() {
+            "fov_on_foot" => Some(f.as_ref()),
+            "fov_in_vehicle" => Some(v.as_ref()),
+            "fov_third_person" => Some(tp.as_ref()),
+            "check_updates" => Some(check),
+            "warn_outdated_vise" => Some(warn_vise),
+            "pause_menu" => Some(pm),
+            _ => None,
+        });
+        if let Some(val) = replacement {
+            out_lines.push(rewrite_ini_line_value(line, val));
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+
+    let mut out = String::new();
+    if has_bom {
+        out.push('\u{FEFF}');
+    }
+    out.push_str(&out_lines.join(eol));
+    out.push_str(eol);
+    out
 }
 
-fn load_native_ini(path: &Path) {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+fn write_ini(path: &Path, foot: u8, vehicle: u8, third_person: u8) {
+    let check = CHECK_UPDATES.load(Ordering::Relaxed);
+    let warn_vise = WARN_OUTDATED_VISE.load(Ordering::Relaxed);
+    let pm = PAUSE_MENU.load(Ordering::Relaxed);
+
+    let body = match std::fs::read_to_string(path) {
+        Ok(existing) if !existing.trim().is_empty() => {
+            update_existing_ini_text(&existing, foot, vehicle, third_person, check, warn_vise, pm)
+        }
+        _ => format_canonical_ini(foot, vehicle, third_person, check, warn_vise, pm),
+    };
+    let _ = write_text_file_atomic(path, &body);
+}
+
+fn load_native_ini(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
     let mut foot = Parsed::Default;
     let mut vehicle = Parsed::Default;
     let mut third_person = Parsed::Default;
+    let mut check_updates = true;
+    let mut warn_outdated_vise = true;
+    let mut pause_menu = true;
     let mut invalid = false;
 
     for line in text.trim_start_matches('\u{FEFF}').lines() {
@@ -436,17 +578,17 @@ fn load_native_ini(path: &Path) {
             }
             "check_updates" => {
                 if let Some(enabled) = parse_bool(value) {
-                    CHECK_UPDATES.store(enabled, Ordering::Relaxed);
+                    check_updates = enabled;
                 }
             }
             "warn_outdated_vise" => {
                 if let Some(enabled) = parse_bool(value) {
-                    WARN_OUTDATED_VISE.store(enabled, Ordering::Relaxed);
+                    warn_outdated_vise = enabled;
                 }
             }
             "pause_menu" => {
                 if let Some(enabled) = parse_bool(value) {
-                    PAUSE_MENU.store(enabled, Ordering::Relaxed);
+                    pause_menu = enabled;
                 }
             }
             _ => {}
@@ -469,11 +611,15 @@ fn load_native_ini(path: &Path) {
     ON_FOOT.store(foot_deg, Ordering::Relaxed);
     IN_VEHICLE.store(veh_deg, Ordering::Relaxed);
     THIRD_PERSON.store(tp_deg, Ordering::Relaxed);
+    CHECK_UPDATES.store(check_updates, Ordering::Relaxed);
+    WARN_OUTDATED_VISE.store(warn_outdated_vise, Ordering::Relaxed);
+    PAUSE_MENU.store(pause_menu, Ordering::Relaxed);
 
     if invalid {
         log::line("NativeFirstPerson: invalid FOV in ini reset to default");
         write_ini(path, foot_deg, veh_deg, tp_deg);
     }
+    true
 }
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {
@@ -486,11 +632,12 @@ fn reload_native_if_changed(force: bool) {
         return;
     };
     let mtime = file_mtime(&watch.path);
-    if !force && watch.mtime == mtime {
+    if !force && (mtime.is_none() || watch.mtime == mtime) {
         return;
     }
-    load_native_ini(&watch.path);
-    watch.mtime = file_mtime(&watch.path);
+    if load_native_ini(&watch.path) {
+        watch.mtime = file_mtime(&watch.path);
+    }
 }
 
 fn resolve_settings_ini() -> Option<PathBuf> {
@@ -562,40 +709,52 @@ fn mirror_settings_to_native(foot: u8, vehicle: u8) {
     watch.mtime = file_mtime(&watch.path);
 }
 
-fn load_settings_ini(path: &Path) -> Option<u8> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+fn load_settings_ini(path: &Path, allow_empty: bool) -> Result<Option<u8>, ()> {
+    let text = std::fs::read_to_string(path).map_err(|_| ())?;
+    if !allow_empty && text.trim().is_empty() {
+        return Err(());
+    }
     match parse_settings_fov(&text) {
         Parsed::Default => {
             SETTINGS_FOV.store(0, Ordering::Relaxed);
-            Some(0)
+            Ok(Some(0))
         }
         Parsed::Degrees(d) => {
             SETTINGS_FOV.store(d, Ordering::Relaxed);
-            Some(d)
+            Ok(Some(d))
         }
         Parsed::Invalid => {
             log::line("NativeFirstPerson: invalid first_person_fov in settings.ini ignored");
             SETTINGS_FOV.store(0, Ordering::Relaxed);
-            None
+            Ok(None)
         }
     }
 }
 
 fn reload_settings_if_changed(force: bool, apply_mirror: bool) {
-    let path = {
-        let mut guard = SETTINGS_WATCH.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(watch) = guard.as_mut() else {
+    let (path, observed_mtime) = {
+        let guard = SETTINGS_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(watch) = guard.as_ref() else {
             return;
         };
         let mtime = file_mtime(&watch.path);
-        if !force && watch.mtime == mtime {
+        if !force && (mtime.is_none() || watch.mtime == mtime) {
             return;
         }
-        watch.mtime = mtime;
-        watch.path.clone()
+        (watch.path.clone(), mtime)
     };
     let before = SETTINGS_FOV.load(Ordering::Relaxed);
-    let Some(after) = load_settings_ini(&path) else {
+    let Ok(parsed) = load_settings_ini(&path, force) else {
+        // Leave `watch.mtime` unchanged so transient lock/truncation retries on the next poll.
+        return;
+    };
+    {
+        let mut guard = SETTINGS_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(watch) = guard.as_mut() {
+            watch.mtime = observed_mtime;
+        }
+    }
+    let Some(after) = parsed else {
         return;
     };
     if apply_mirror && after != before {
@@ -621,10 +780,12 @@ fn reload_settings_if_changed(force: bool, apply_mirror: bool) {
 pub fn init(native_ini: PathBuf) {
     let created_native = !native_ini.exists();
     if created_native {
-        write_ini(&native_ini, DEFAULT_ON_FOOT, DEFAULT_IN_VEHICLE, 0);
+        let initial =
+            format_canonical_ini(DEFAULT_ON_FOOT, DEFAULT_IN_VEHICLE, 0, true, true, true);
+        let _ = write_text_file_atomic(&native_ini, &initial);
     } else if let Ok(existing) = std::fs::read_to_string(&native_ini) {
         if let Some(synced) = sync_ini_keys(&existing, DEPRECATED_KEYS) {
-            if std::fs::write(&native_ini, synced.text).is_ok() {
+            if write_text_file_atomic(&native_ini, &synced.text).is_ok() {
                 if !synced.added.is_empty() {
                     log::line(&format!(
                         "NativeFirstPerson: appended missing NativeFirstPerson.ini setting(s): {}",
@@ -896,5 +1057,93 @@ mod tests {
         assert!(synced.text.contains("custom_note = keep"));
         assert!(!synced.text.contains("\n\n\n"));
         assert!(sync_ini_keys(&synced.text, &["legacy_option"]).is_none());
+    }
+
+    #[test]
+    fn canonical_default_ini_matches_example_file_verbatim() {
+        let example = include_str!("../NativeFirstPerson.ini.example")
+            .trim_start_matches('\u{FEFF}')
+            .replace("\r\n", "\n");
+        let generated =
+            format_canonical_ini(DEFAULT_ON_FOOT, DEFAULT_IN_VEHICLE, 0, true, true, true);
+        assert_eq!(generated.trim_end(), example.trim_end());
+    }
+
+    #[test]
+    fn write_ini_updates_in_place_preserving_custom_comments_and_keys() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("in_place_write");
+        let ini = dir.join("NativeFirstPerson.ini");
+        let initial = "\u{FEFF}; My personal camera notes\r\n\
+                       fov_on_foot = 90 ; keep inline note\r\n\
+                       fov_in_vehicle = 95\r\n\
+                       fov_third_person = default\r\n\
+                       check_updates = true\r\n\
+                       warn_outdated_vise = false\r\n\
+                       pause_menu = true\r\n\
+                       custom_user_key = 42\r\n";
+        std::fs::write(&ini, initial).unwrap();
+        assert!(load_native_ini(&ini));
+        assert!(!WARN_OUTDATED_VISE.load(Ordering::Relaxed));
+
+        write_ini(&ini, 108, 0, 82);
+        let rewritten = std::fs::read_to_string(&ini).unwrap();
+        assert!(rewritten.starts_with("\u{FEFF}; My personal camera notes\r\n"));
+        assert!(rewritten.contains("fov_on_foot = 108 ; keep inline note\r\n"));
+        assert!(rewritten.contains("fov_in_vehicle = default\r\n"));
+        assert!(rewritten.contains("fov_third_person = 82\r\n"));
+        assert!(rewritten.contains("warn_outdated_vise = false\r\n"));
+        assert!(rewritten.contains("custom_user_key = 42\r\n"));
+
+        // Removing boolean keys on hot-reload restores their true defaults.
+        std::fs::write(&ini, "fov_on_foot = 100\n").unwrap();
+        assert!(load_native_ini(&ini));
+        assert!(WARN_OUTDATED_VISE.load(Ordering::Relaxed));
+        assert!(CHECK_UPDATES.load(Ordering::Relaxed));
+        assert!(PAUSE_MENU.load(Ordering::Relaxed));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_read_failure_or_truncated_settings_preserves_active_fov() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("transient_fail");
+        let missing_native = dir.join("MissingNative.ini");
+        let settings = dir.join("settings.ini");
+
+        ON_FOOT.store(110, Ordering::Relaxed);
+        IN_VEHICLE.store(96, Ordering::Relaxed);
+        assert!(!load_native_ini(&missing_native));
+        assert_eq!(ON_FOOT.load(Ordering::Relaxed), 110);
+        assert_eq!(IN_VEHICLE.load(Ordering::Relaxed), 96);
+
+        // Empty truncated settings.ini during live reload is rejected without resetting native INI.
+        std::fs::write(&settings, "").unwrap();
+        assert!(load_settings_ini(&settings, false).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_ini_keys_respects_section_dividers_and_file_header() {
+        let old = "; First-person horizontal FOV at 16:9.\n\
+                   ; default = mod default (90 deg).\n\
+                   ; --- Camera ---\n\
+                   fov_in_vehicle = 95\n\
+                   fov_third_person = default\n\
+                   check_updates = true\n\
+                   warn_outdated_vise = true\n\
+                   pause_menu = true\n";
+        let synced = sync_ini_keys(old, DEPRECATED_KEYS).expect("fov_on_foot should be inserted");
+        assert_eq!(synced.added, vec!["fov_on_foot"]);
+        let pos_hdr = synced.text.find("; --- Camera ---").unwrap();
+        let pos_foot = synced.text.find("fov_on_foot = default").unwrap();
+        let pos_veh = synced.text.find("fov_in_vehicle = 95").unwrap();
+        assert!(
+            pos_hdr < pos_foot && pos_foot < pos_veh,
+            "fov_on_foot must stay below section divider, got:\n{}",
+            synced.text
+        );
     }
 }
