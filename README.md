@@ -38,7 +38,7 @@ GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships 
 
 - Windows 10 or 11 x64
 - A supported title build on any VISE-compatible host runtime that does not already ship a native first-person toggle (if already present, byte prechecks safely disable the plugin instead of conflicting)
-- [VISE loader](https://github.com/letilav0/VISE) (`v0.9.7+` recommended) installed with a working `plugins/` folder
+- [VISE loader](https://github.com/letilav0/VISE) (`v0.9.8+` recommended) installed with a working `plugins/` folder
 
 ## Quick start
 
