@@ -41,6 +41,48 @@ class ReleaseContributorsTests(unittest.TestCase):
         }
         self.assertEqual(rc.collect_contributors(compare, "0xAuro"), ["JGtm", "SomeDev"])
 
+    def test_collects_coauthors_from_commit_messages(self) -> None:
+        compare = {
+            "commits": [
+                {
+                    "author": {"login": "0xAuro", "type": "User"},
+                    "commit": {
+                        "message": (
+                            "fix(quit): save and close without a host overlay (#62)\n\n"
+                            "Co-authored-by: Smiles <174334180+Smiiiles@users.noreply.github.com>\n"
+                            "Co-authored-by: 0xAuro <370074974+0xAuro@users.noreply.github.com>\n"
+                            "Co-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>\n"
+                            "Co-authored-by: GitHub <noreply@github.com>\n"
+                        )
+                    },
+                },
+                {
+                    "author": {"login": "Smiiiles", "type": "User"},
+                    "commit": {"message": "follow-up fix"},
+                },
+            ]
+        }
+        self.assertEqual(rc.collect_contributors(compare, "0xAuro"), ["Smiiiles"])
+        self.assertEqual(
+            rc.format_thank_you(["Smiiiles"]),
+            "And a special thank you to @Smiiiles for contributing to this release.",
+        )
+
+    def test_coauthor_display_name_with_space_omits_at_prefix(self) -> None:
+        compare = {
+            "commits": [
+                {
+                    "author": {"login": "0xAuro", "type": "User"},
+                    "commit": {"message": "fix: tweak\n\nCo-Authored-By: Jane Doe <jane@example.com>"},
+                }
+            ]
+        }
+        self.assertEqual(rc.collect_contributors(compare, "0xAuro"), ["Jane Doe"])
+        self.assertEqual(
+            rc.format_thank_you(["Jane Doe"]),
+            "And a special thank you to Jane Doe for contributing to this release.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

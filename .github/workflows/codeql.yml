@@ -21,15 +21,63 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  analyze:
-    name: Analyze (${{ matrix.language }})
+  changes:
+    name: Detect changed paths (CodeQL)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        language:
-          - rust
-          - actions
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      actions: ${{ steps.filter.outputs.actions }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" != "pull_request" ]]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "actions=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          RANGE="${BASE_SHA}...${HEAD_SHA}"
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "actions=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED="$(git -c core.quotepath=false diff --name-only "$RANGE" || true)"
+          CODE=false
+          ACTIONS=false
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|.cargo/*|.github/workflows/codeql.yml)
+                CODE=true
+                ;;
+            esac
+            case "$path" in
+              .github/workflows/*|.github/actions/*)
+                ACTIONS=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+          echo "code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "actions=${ACTIONS}" >> "$GITHUB_OUTPUT"
+          echo "Detected code=${CODE}, actions=${ACTIONS}"
+
+  analyze-rust:
+    name: Analyze (rust)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -37,7 +85,7 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v3
         with:
-          languages: ${{ matrix.language }}
+          languages: rust
           build-mode: none
           threads: 0
           config: |
@@ -47,4 +95,28 @@ jobs:
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3
         with:
-          category: "/language:${{ matrix.language }}"
+          category: "/language:rust"
+
+  analyze-actions:
+    name: Analyze (actions)
+    needs: changes
+    if: needs.changes.outputs.actions == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: actions
+          build-mode: none
+          threads: 0
+          config: |
+            paths-ignore:
+              - .github/scripts
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:actions"
