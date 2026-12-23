@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1](https://github.com/0xAuro/NativeFirstPerson/compare/v0.5.0...v0.5.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **ui:** use cleaner rectangular Enter keycap icon ([#67](https://github.com/0xAuro/NativeFirstPerson/issues/67)) ([4e0334e](https://github.com/0xAuro/NativeFirstPerson/commit/4e0334e857ad2d0d6803be8bee1a89966cb848e809cd3a1ec7ec6cc88e6be8a8))
+
 ## [0.5.0](https://github.com/0xAuro/NativeFirstPerson/compare/v0.4.0...v0.5.0) (2026-12-23)
 
 
