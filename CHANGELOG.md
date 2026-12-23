@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0](https://github.com/0xAuro/NativeFirstPerson/compare/v0.4.0...v0.5.0) (2026-12-23)
+
+
+### Features
+
+* support pruning explicitly deprecated keys from NativeFirstPerson.ini ([#51](https://github.com/0xAuro/NativeFirstPerson/issues/51)) ([9e5cb70](https://github.com/0xAuro/NativeFirstPerson/commit/9e5cb70b5951770ce88aa75e56a23966e8bc3a602b32ca028903e8e5b97b9210))
+
+
+### Bug Fixes
+
+* **pause:** eliminate XInput polling stalls on settings page ([#65](https://github.com/0xAuro/NativeFirstPerson/issues/65)) ([946e7f2](https://github.com/0xAuro/NativeFirstPerson/commit/946e7f277f2bd05680fb3906488539ce018f4c362af552f45290e6417ebbfef6))
+
 ## [0.4.0](https://github.com/0xAuro/NativeFirstPerson/compare/v0.3.2...v0.4.0) (2026-12-21)
 
 
