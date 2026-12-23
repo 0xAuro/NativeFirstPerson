@@ -8,7 +8,10 @@
       "bump-minor-pre-major": true,
       "bump-patch-for-minor-pre-major": false,
       "include-component-in-tag": false,
-      "include-v-in-tag": true
+      "include-v-in-tag": true,
+      "exclude-paths": [
+        ".github"
+      ]
     }
   }
 }
