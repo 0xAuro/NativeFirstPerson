@@ -16,8 +16,9 @@ impl Drop for SuspendedThreads {
 /// Suspends all other threads in the current process for the duration of `f`,
 /// resuming them on return or unwind.
 ///
-/// Callers should pre-validate inputs and minimize allocations inside `f`
-/// (note that `crate::callhook::redirect_call` still allocates internally).
+/// Callers MUST NOT perform user-mode heap allocations (`Vec`, `String`, `Box`)
+/// or acquire locks that a suspended thread could hold while inside `f`
+/// (`crate::callhook::redirect_call` and `crate::callhook::patch_bytes` are allocation-free).
 pub fn with_other_threads_paused<R>(f: impl FnOnce() -> R) -> R {
     let _guard = SuspendedThreads(suspend_other_threads());
     f()

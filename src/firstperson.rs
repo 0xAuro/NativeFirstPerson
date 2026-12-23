@@ -88,7 +88,7 @@ fn title_is_gameplay_dominant() -> bool {
     unsafe {
         let dom = (rt.dominant_director as *const u64).read_unaligned();
         let gp = (rt.gameplay_director as *const u64).read_unaligned();
-        gp != 0 && dom == gp
+        ptr_ok(gp) && dom == gp
     }
 }
 
@@ -617,5 +617,57 @@ mod tests {
             0x30000
         ));
         assert!(!should_inject_native_fp_prompt(0, 0x1234, 0x30000));
+    }
+
+    #[test]
+    fn step_view_state_respects_director_override_and_suppression() {
+        reset_mocks();
+        let mut vs = [0u8; 0x100];
+        let on_flag = AtomicBool::new(false);
+        let applied_flag = AtomicBool::new(false);
+
+        // Prompt pressed while director_override != 0 is ignored.
+        vs[HOOKS.view_state_layout.director_override_at] = 1;
+        MOCK_PRESSED.with(|c| c.set(true));
+        unsafe {
+            step_view_state(
+                vs.as_mut_ptr(),
+                &HOOKS.view_state_layout,
+                &MOCK_OPS,
+                &on_flag,
+                &applied_flag,
+            )
+        };
+        assert!(!on_flag.load(Ordering::Acquire));
+
+        // Prompt pressed while ped_forbids_fp != 0 in 3P is blocked for entry.
+        vs[HOOKS.view_state_layout.director_override_at] = 0;
+        vs[HOOKS.view_state_layout.ped_forbids_fp_at] = 1;
+        unsafe {
+            step_view_state(
+                vs.as_mut_ptr(),
+                &HOOKS.view_state_layout,
+                &MOCK_OPS,
+                &on_flag,
+                &applied_flag,
+            )
+        };
+        assert!(!on_flag.load(Ordering::Acquire));
+
+        // When ON=true but suppressed (e.g. suspended_fp != 0), 1P is not forced mid-suppression.
+        MOCK_PRESSED.with(|c| c.set(false));
+        vs[HOOKS.view_state_layout.ped_forbids_fp_at] = 0;
+        vs[HOOKS.view_state_layout.suspended_fp_at] = 1;
+        on_flag.store(true, Ordering::Release);
+        unsafe {
+            step_view_state(
+                vs.as_mut_ptr(),
+                &HOOKS.view_state_layout,
+                &MOCK_OPS,
+                &on_flag,
+                &applied_flag,
+            )
+        };
+        assert!(MOCK_SET_CALLS.with(|c| c.borrow().is_empty()));
     }
 }

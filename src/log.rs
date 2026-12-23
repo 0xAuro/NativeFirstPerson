@@ -7,19 +7,9 @@ static PATH: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn init_beside_module(module: usize) {
     let _ = PATH.get_or_init(|| {
-        let mut buf = [0u16; 1024];
-        let len = unsafe {
-            windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(
-                module as *mut std::ffi::c_void,
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-            )
-        };
-        if len == 0 {
-            return PathBuf::from("NativeFirstPerson.log");
-        }
-        let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
-        path.with_file_name("NativeFirstPerson.log")
+        crate::module_file_path(module)
+            .map(|path| path.with_file_name("NativeFirstPerson.log"))
+            .unwrap_or_else(|| PathBuf::from("NativeFirstPerson.log"))
     });
 }
 
