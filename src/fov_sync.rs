@@ -519,6 +519,7 @@ fn rewrite_ini_line_value(raw_line: &str, new_val: &str) -> String {
 
 /// Updates known INI keys in-place inside `existing` while preserving user comments,
 /// custom keys, UTF-8 BOM, and CRLF/LF line endings (inserting any missing template keys).
+#[allow(clippy::too_many_arguments)]
 fn update_existing_ini_text(
     existing: &str,
     foot: u8,
@@ -860,8 +861,15 @@ fn reload_settings_if_changed(force: bool, apply_mirror: bool) {
 pub fn init(native_ini: PathBuf) {
     let created_native = !native_ini.exists();
     if created_native {
-        let initial =
-            format_canonical_ini(DEFAULT_ON_FOOT, DEFAULT_IN_VEHICLE, 0, false, true, true, true);
+        let initial = format_canonical_ini(
+            DEFAULT_ON_FOOT,
+            DEFAULT_IN_VEHICLE,
+            0,
+            false,
+            true,
+            true,
+            true,
+        );
         let _ = write_text_file_atomic(&native_ini, &initial);
     } else if let Ok(existing) = std::fs::read_to_string(&native_ini) {
         if let Some(synced) = sync_ini_keys(&existing, DEPRECATED_KEYS) {
@@ -1151,8 +1159,15 @@ mod tests {
         let example = include_str!("../NativeFirstPerson.ini.example")
             .trim_start_matches('\u{FEFF}')
             .replace("\r\n", "\n");
-        let generated =
-            format_canonical_ini(DEFAULT_ON_FOOT, DEFAULT_IN_VEHICLE, 0, false, true, true, true);
+        let generated = format_canonical_ini(
+            DEFAULT_ON_FOOT,
+            DEFAULT_IN_VEHICLE,
+            0,
+            false,
+            true,
+            true,
+            true,
+        );
         assert_eq!(generated.trim_end(), example.trim_end());
     }
 
