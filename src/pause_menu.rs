@@ -5,26 +5,30 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::fov_sync::{self, DEFAULT_IN_VEHICLE, DEFAULT_ON_FOOT, FOV_MAX, FOV_MIN};
+use crate::fov_sync::{
+    self, DEFAULT_IN_VEHICLE, DEFAULT_ON_FOOT, FOV_MAX, FOV_MAX_UNLOCKED, FOV_MIN,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuRow {
     OnFootFov = 0,
     InVehicleFov = 1,
     ThirdPersonFov = 2,
-    UpdateAlerts = 3,
-    ResetDefaults = 4,
+    UnlockFovCap = 3,
+    UpdateAlerts = 4,
+    ResetDefaults = 5,
 }
 
 impl MenuRow {
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
     pub fn from_index(idx: usize) -> Self {
         match idx % Self::COUNT {
             0 => Self::OnFootFov,
             1 => Self::InVehicleFov,
             2 => Self::ThirdPersonFov,
-            3 => Self::UpdateAlerts,
+            3 => Self::UnlockFovCap,
+            4 => Self::UpdateAlerts,
             _ => Self::ResetDefaults,
         }
     }
@@ -47,8 +51,10 @@ pub struct PausePageState {
     pub foot_slot: u8,
     pub vehicle_slot: u8,
     pub third_person_slot: u8,
+    pub unlock_fov_cap: bool,
     pub check_updates: bool,
     pub dirty_fov: bool,
+    pub dirty_unlock_cap: bool,
     pub dirty_updates: bool,
     pub close_requested: bool,
 }
@@ -61,8 +67,10 @@ impl PausePageState {
             foot_slot: 0,
             vehicle_slot: 0,
             third_person_slot: 0,
+            unlock_fov_cap: false,
             check_updates: true,
             dirty_fov: false,
+            dirty_unlock_cap: false,
             dirty_updates: false,
             close_requested: false,
         }
@@ -73,6 +81,7 @@ impl PausePageState {
         foot_slot: u8,
         vehicle_slot: u8,
         third_person_slot: u8,
+        unlock_fov_cap: bool,
         check_updates: bool,
     ) {
         self.open = true;
@@ -80,10 +89,43 @@ impl PausePageState {
         self.foot_slot = foot_slot;
         self.vehicle_slot = vehicle_slot;
         self.third_person_slot = third_person_slot;
+        self.unlock_fov_cap = unlock_fov_cap;
         self.check_updates = check_updates;
         self.dirty_fov = false;
+        self.dirty_unlock_cap = false;
         self.dirty_updates = false;
         self.close_requested = false;
+    }
+
+    pub fn max_fov(&self) -> u8 {
+        if self.unlock_fov_cap {
+            FOV_MAX_UNLOCKED
+        } else {
+            FOV_MAX
+        }
+    }
+
+    fn toggle_unlock_cap(&mut self) {
+        self.unlock_fov_cap = !self.unlock_fov_cap;
+        self.dirty_unlock_cap = true;
+        if !self.unlock_fov_cap {
+            let mut clamped = false;
+            if self.foot_slot > FOV_MAX {
+                self.foot_slot = FOV_MAX;
+                clamped = true;
+            }
+            if self.vehicle_slot > FOV_MAX {
+                self.vehicle_slot = FOV_MAX;
+                clamped = true;
+            }
+            if self.third_person_slot > FOV_MAX {
+                self.third_person_slot = FOV_MAX;
+                clamped = true;
+            }
+            if clamped {
+                self.dirty_fov = true;
+            }
+        }
     }
 
     pub fn close(&mut self) {
@@ -99,6 +141,7 @@ impl PausePageState {
         if !self.open {
             return;
         }
+        let max_fov = self.max_fov();
         match action {
             MenuAction::Up => {
                 self.selected = (self.selected + MenuRow::COUNT - 1) % MenuRow::COUNT;
@@ -128,6 +171,7 @@ impl PausePageState {
                         self.dirty_fov = true;
                     }
                 }
+                MenuRow::UnlockFovCap => self.toggle_unlock_cap(),
                 MenuRow::UpdateAlerts => {
                     self.check_updates = !self.check_updates;
                     self.dirty_updates = true;
@@ -136,26 +180,27 @@ impl PausePageState {
             },
             MenuAction::Right(step) => match self.selected_row() {
                 MenuRow::OnFootFov => {
-                    let next = step_slot_up(self.foot_slot, step);
+                    let next = step_slot_up(self.foot_slot, step, max_fov);
                     if next != self.foot_slot {
                         self.foot_slot = next;
                         self.dirty_fov = true;
                     }
                 }
                 MenuRow::InVehicleFov => {
-                    let next = step_slot_up(self.vehicle_slot, step);
+                    let next = step_slot_up(self.vehicle_slot, step, max_fov);
                     if next != self.vehicle_slot {
                         self.vehicle_slot = next;
                         self.dirty_fov = true;
                     }
                 }
                 MenuRow::ThirdPersonFov => {
-                    let next = step_slot_up(self.third_person_slot, step);
+                    let next = step_slot_up(self.third_person_slot, step, max_fov);
                     if next != self.third_person_slot {
                         self.third_person_slot = next;
                         self.dirty_fov = true;
                     }
                 }
+                MenuRow::UnlockFovCap => self.toggle_unlock_cap(),
                 MenuRow::UpdateAlerts => {
                     self.check_updates = !self.check_updates;
                     self.dirty_updates = true;
@@ -163,6 +208,7 @@ impl PausePageState {
                 MenuRow::ResetDefaults => {}
             },
             MenuAction::Accept => match self.selected_row() {
+                MenuRow::UnlockFovCap => self.toggle_unlock_cap(),
                 MenuRow::UpdateAlerts => {
                     self.check_updates = !self.check_updates;
                     self.dirty_updates = true;
@@ -185,6 +231,10 @@ impl PausePageState {
     }
 
     pub fn flush_to_config(&mut self) {
+        if self.dirty_unlock_cap {
+            fov_sync::set_unlock_fov_cap(self.unlock_fov_cap);
+            self.dirty_unlock_cap = false;
+        }
         if self.dirty_fov {
             fov_sync::set_fov_slots(self.foot_slot, self.vehicle_slot, self.third_person_slot);
             self.dirty_fov = false;
@@ -196,7 +246,7 @@ impl PausePageState {
     }
 }
 
-/// Steps a slider slot down: `70 -> 0 (Default)`, `71..=120 -> max(70, slot - step)`, `0 -> 0`.
+/// Steps a slider slot down: `70 -> 0 (Default)`, `71..=max -> max(70, slot - step)`, `0 -> 0`.
 pub fn step_slot_down(slot: u8, step: u8) -> u8 {
     let step = step.max(1);
     if slot == 0 {
@@ -213,33 +263,33 @@ pub fn step_slot_down(slot: u8, step: u8) -> u8 {
     }
 }
 
-/// Steps a slider slot up: `0 (Default) -> 70`, `70..=120 -> min(120, slot + step)`.
-pub fn step_slot_up(slot: u8, step: u8) -> u8 {
+/// Steps a slider slot up: `0 (Default) -> 70`, `70..=max -> min(max, slot + step)`.
+pub fn step_slot_up(slot: u8, step: u8, max_fov: u8) -> u8 {
     let step = step.max(1);
     if slot == 0 {
         return FOV_MIN;
     }
-    slot.saturating_add(step).min(FOV_MAX)
+    slot.saturating_add(step).min(max_fov)
 }
 
-/// Normalized slider fill `0.0..=1.0` (`0.0` at Default, `0.0..=1.0` across `70..=120`).
-pub fn slot_fraction(slot: u8) -> f32 {
+/// Normalized slider fill `0.0..=1.0` (`0.0` at Default, `0.0..=1.0` across `70..=max_fov`).
+pub fn slot_fraction(slot: u8, max_fov: u8) -> f32 {
     if slot == 0 {
         return 0.0;
     }
-    let clamped = slot.clamp(FOV_MIN, FOV_MAX);
-    f32::from(clamped - FOV_MIN + 1) / f32::from(FOV_MAX - FOV_MIN + 1)
+    let clamped = slot.clamp(FOV_MIN, max_fov);
+    f32::from(clamped - FOV_MIN + 1) / f32::from(max_fov - FOV_MIN + 1)
 }
 
-/// Inverse of [`slot_fraction`]: maps `0.0..=1.0` back to `0 (Default)` or `70..=120`.
-pub fn slot_from_fraction(frac: f32) -> u8 {
+/// Inverse of [`slot_fraction`]: maps `0.0..=1.0` back to `0 (Default)` or `70..=max_fov`.
+pub fn slot_from_fraction(frac: f32, max_fov: u8) -> u8 {
     let f = frac.clamp(0.0, 1.0);
-    let steps = u32::from(FOV_MAX - FOV_MIN + 1); // 51 steps: 0=Default, 1=70 .. 51=120
+    let steps = u32::from(max_fov - FOV_MIN + 1);
     let idx = (f * steps as f32).round() as u32;
     if idx == 0 {
         0
     } else {
-        (u32::from(FOV_MIN) + idx - 1).min(u32::from(FOV_MAX)) as u8
+        (u32::from(FOV_MIN) + idx - 1).min(u32::from(max_fov)) as u8
     }
 }
 
@@ -1110,16 +1160,25 @@ mod tests {
 
     #[test]
     fn slider_steps_and_fraction_roundtrip() {
-        assert_eq!(slot_from_fraction(0.0), 0);
-        assert_eq!(slot_from_fraction(1.0), 120);
-        assert_eq!(slot_from_fraction(slot_fraction(70)), 70);
-        assert_eq!(slot_from_fraction(slot_fraction(90)), 90);
-        assert_eq!(slot_from_fraction(slot_fraction(120)), 120);
+        assert_eq!(slot_from_fraction(0.0, FOV_MAX), 0);
+        assert_eq!(slot_from_fraction(1.0, FOV_MAX), 120);
+        assert_eq!(slot_from_fraction(slot_fraction(70, FOV_MAX), FOV_MAX), 70);
+        assert_eq!(slot_from_fraction(slot_fraction(90, FOV_MAX), FOV_MAX), 90);
+        assert_eq!(
+            slot_from_fraction(slot_fraction(120, FOV_MAX), FOV_MAX),
+            120
+        );
+        assert_eq!(
+            slot_from_fraction(slot_fraction(150, FOV_MAX_UNLOCKED), FOV_MAX_UNLOCKED),
+            150
+        );
 
-        assert_eq!(step_slot_up(0, 1), 70);
-        assert_eq!(step_slot_up(70, 5), 75);
-        assert_eq!(step_slot_up(118, 5), 120);
-        assert_eq!(step_slot_up(120, 1), 120);
+        assert_eq!(step_slot_up(0, 1, FOV_MAX), 70);
+        assert_eq!(step_slot_up(70, 5, FOV_MAX), 75);
+        assert_eq!(step_slot_up(118, 5, FOV_MAX), 120);
+        assert_eq!(step_slot_up(120, 1, FOV_MAX), 120);
+        assert_eq!(step_slot_up(120, 5, FOV_MAX_UNLOCKED), 125);
+        assert_eq!(step_slot_up(148, 5, FOV_MAX_UNLOCKED), 150);
 
         assert_eq!(step_slot_down(120, 5), 115);
         assert_eq!(step_slot_down(72, 5), 70);
@@ -1130,7 +1189,7 @@ mod tests {
     #[test]
     fn pause_page_navigation_adjust_and_reset() {
         let mut st = PausePageState::new();
-        st.open_with(90, 100, 0, true);
+        st.open_with(90, 100, 0, false, true);
         assert_eq!(st.selected_row(), MenuRow::OnFootFov);
 
         st.apply(MenuAction::Right(5));
@@ -1146,6 +1205,12 @@ mod tests {
         assert_eq!(st.selected_row(), MenuRow::ThirdPersonFov);
         st.apply(MenuAction::Right(1));
         assert_eq!(st.third_person_slot, FOV_MIN);
+
+        st.apply(MenuAction::Down);
+        assert_eq!(st.selected_row(), MenuRow::UnlockFovCap);
+        st.apply(MenuAction::Accept);
+        assert!(st.unlock_fov_cap);
+        assert!(st.dirty_unlock_cap);
 
         st.apply(MenuAction::Down);
         assert_eq!(st.selected_row(), MenuRow::UpdateAlerts);
@@ -1210,7 +1275,7 @@ mod tests {
     #[test]
     fn pause_page_clamps_bounds_and_keeps_unrelated_settings_isolated() {
         let mut st = PausePageState::new();
-        st.open_with(FOV_MAX, FOV_MIN, 0, true);
+        st.open_with(FOV_MAX, FOV_MIN, 0, false, true);
 
         // Stepping past max clamps at FOV_MAX without affecting other rows.
         st.apply(MenuAction::Right(5));
@@ -1226,8 +1291,21 @@ mod tests {
         st.apply(MenuAction::Left(5));
         assert_eq!(st.vehicle_slot, 0);
 
-        // Toggling UpdateAlerts does not alter any FOV slot.
+        // Unlocking the cap lets sliders go past 120; disabling clamps them back to FOV_MAX.
         st.apply(MenuAction::Down);
+        st.apply(MenuAction::Down);
+        assert_eq!(st.selected_row(), MenuRow::UnlockFovCap);
+        st.apply(MenuAction::Accept);
+        assert!(st.unlock_fov_cap);
+        st.selected = 0;
+        st.apply(MenuAction::Right(20));
+        assert_eq!(st.foot_slot, 140);
+        st.selected = MenuRow::UnlockFovCap as usize;
+        st.apply(MenuAction::Accept);
+        assert!(!st.unlock_fov_cap);
+        assert_eq!(st.foot_slot, FOV_MAX);
+
+        // Toggling UpdateAlerts does not alter any FOV slot.
         st.apply(MenuAction::Down);
         assert_eq!(st.selected_row(), MenuRow::UpdateAlerts);
         st.apply(MenuAction::Accept);

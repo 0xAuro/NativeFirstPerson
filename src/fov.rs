@@ -49,8 +49,8 @@ fn apply_label(is_first_person: bool, in_vehicle: bool) -> &'static str {
     }
 }
 
-fn adjusted(native: f32, horizontal: f32) -> Option<f32> {
-    if !(f32::from(fov_sync::FOV_MIN)..=f32::from(fov_sync::FOV_MAX)).contains(&horizontal)
+fn adjusted_with_max(native: f32, horizontal: f32, max_fov: f32) -> Option<f32> {
+    if !(f32::from(fov_sync::FOV_MIN)..=max_fov).contains(&horizontal)
         || !(1.0..=130.0).contains(&native)
     {
         return None;
@@ -59,6 +59,10 @@ fn adjusted(native: f32, horizontal: f32) -> Option<f32> {
     let scale = half_tan(horizontal) * (9.0 / 16.0) / half_tan(54.0);
     let vertical = (2.0 * (half_tan(native) * scale).atan()).to_degrees() as f32;
     (1.0..=130.0).contains(&vertical).then_some(vertical)
+}
+
+fn adjusted(native: f32, horizontal: f32) -> Option<f32> {
+    adjusted_with_max(native, horizontal, f32::from(fov_sync::max_fov()))
 }
 
 #[derive(Clone, Copy)]
@@ -310,5 +314,13 @@ mod tests {
         // Higher native vertical FOV (e.g. narrow/4:3 or wider lens) stays within valid bounds.
         let wide_lens = adjusted(75.0, 110.0).expect("75/110 valid");
         assert!(wide_lens.is_finite() && wide_lens > 0.0 && wide_lens < 130.0);
+    }
+
+    #[test]
+    fn adjusted_with_max_allows_unlocked_horizontal_fov_up_to_150() {
+        assert_eq!(super::adjusted_with_max(54.0, 135.0, 120.0), None);
+        let v140 = super::adjusted_with_max(54.0, 140.0, 150.0).expect("140 deg valid unlocked");
+        let v150 = super::adjusted_with_max(54.0, 150.0, 150.0).expect("150 deg valid unlocked");
+        assert!(v140 < v150 && v150 < 130.0, "got v140={v140}, v150={v150}");
     }
 }
