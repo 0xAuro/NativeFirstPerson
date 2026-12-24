@@ -908,6 +908,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
             fov_sync::in_vehicle_slot(),
             fov_sync::third_person_slot(),
             fov_sync::third_person_vehicle_slot(),
+            fov_sync::unlock_fov_cap_enabled(),
             fov_sync::check_updates_enabled(),
         );
     }
@@ -1911,7 +1912,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                 if let Some(drag_row) = mt.dragging_row() {
                     if down {
                         let frac = ((mx - track_x) / track_w).clamp(0.0, 1.0);
-                        let slot = pause_menu::slot_from_fraction(frac);
+                        let slot = pause_menu::slot_from_fraction(frac, st.max_fov());
                         st.selected = drag_row;
                         if drag_row == 0 && st.foot_slot != slot {
                             st.foot_slot = slot;
@@ -1947,7 +1948,8 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                                         {
                                             mt.set_dragging_row(Some(idx));
                                             let frac = ((mx - track_x) / track_w).clamp(0.0, 1.0);
-                                            let slot = pause_menu::slot_from_fraction(frac);
+                                            let slot =
+                                                pause_menu::slot_from_fraction(frac, st.max_fov());
                                             if idx == 0 && st.foot_slot != slot {
                                                 st.foot_slot = slot;
                                                 st.dirty_fov = true;
@@ -1965,7 +1967,9 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                                             }
                                         }
                                     }
-                                    MenuRow::UpdateAlerts | MenuRow::ResetDefaults => {
+                                    MenuRow::UnlockFovCap
+                                    | MenuRow::UpdateAlerts
+                                    | MenuRow::ResetDefaults => {
                                         st.apply(MenuAction::Accept);
                                     }
                                 }
@@ -2172,6 +2176,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         "In-Vehicle FOV",
         "Third-Person FOV",
         "Third-Person Vehicle FOV",
+        "Unlock Upper FOV Cap",
         "Startup Update Alerts",
         "Reset FOV to Default",
     ];
@@ -2246,7 +2251,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                         },
                     )
                 };
-                let frac = pause_menu::slot_fraction(slot);
+                let frac = pause_menu::slot_fraction(slot, st.max_fov());
                 let track_h = (8.0 * s).round();
                 let track_y = (ry + (row_h - track_h) * 0.5).round();
                 let tx = track_x.round();
@@ -2328,6 +2333,33 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                     lb,
                     la,
                     VISE_TEXT_ALIGN_CENTER,
+                );
+            }
+            MenuRow::UnlockFovCap => {
+                let text = if st.unlock_fov_cap { "On" } else { "Off" };
+                draw_toggle_pill(
+                    d,
+                    row_right_x,
+                    ry,
+                    row_h,
+                    st.unlock_fov_cap,
+                    selected,
+                    s,
+                    alpha,
+                );
+                let val_size = 17.5 * s;
+                draw_crisp_text(
+                    d,
+                    row_right_x - 62.0 * s,
+                    ry + (row_h - val_size) * 0.5 - 1.0 * s,
+                    view_of(text),
+                    val_size,
+                    VISE_FONT_REGULAR,
+                    lr,
+                    lg,
+                    lb,
+                    la,
+                    VISE_TEXT_ALIGN_RIGHT,
                 );
             }
             MenuRow::UpdateAlerts => {
@@ -2528,23 +2560,44 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     let (desc_title, desc_line1, desc_line2) = match MenuRow::from_index(st.selected) {
         MenuRow::OnFootFov => (
             "ON-FOOT FOV",
-            "Horizontal first-person field of view while walking or running (70-120 or Default).",
+            if st.unlock_fov_cap {
+                "Horizontal first-person field of view while walking or running (70-150 or Default)."
+            } else {
+                "Horizontal first-person field of view while walking or running (70-120 or Default)."
+            },
             "Use {dpad_lr} to adjust ({fast_step} for +/-5). Saves to NativeFirstPerson.ini.",
         ),
         MenuRow::InVehicleFov => (
             "IN-VEHICLE FOV",
-            "Independent first-person field of view while driving or riding (70-120 or Default).",
+            if st.unlock_fov_cap {
+                "Independent first-person field of view while driving or riding (70-150 or Default)."
+            } else {
+                "Independent first-person field of view while driving or riding (70-120 or Default)."
+            },
             "Use {dpad_lr} to adjust ({fast_step} for +/-5). Saves to NativeFirstPerson.ini.",
         ),
         MenuRow::ThirdPersonFov => (
             "THIRD-PERSON FOV",
-            "Optional horizontal third-person field of view (70-120 or Default untouched).",
+            if st.unlock_fov_cap {
+                "Optional horizontal third-person field of view (70-150 or Default untouched)."
+            } else {
+                "Optional horizontal third-person field of view (70-120 or Default untouched)."
+            },
             "Use {dpad_lr} to adjust ({fast_step} for +/-5). Saves to NativeFirstPerson.ini.",
         ),
         MenuRow::ThirdPersonVehicleFov => (
             "THIRD-PERSON VEHICLE FOV",
-            "Independent third-person vehicle FOV (70-120, or Inherit Third-Person FOV).",
+            if st.unlock_fov_cap {
+                "Independent third-person vehicle FOV (70-150, or Inherit Third-Person FOV)."
+            } else {
+                "Independent third-person vehicle FOV (70-120, or Inherit Third-Person FOV)."
+            },
             "Use {dpad_lr} to adjust ({fast_step} for +/-5). Saves to NativeFirstPerson.ini.",
+        ),
+        MenuRow::UnlockFovCap => (
+            "UNLOCK UPPER FOV CAP",
+            "Experimental: extends horizontal FOV up to 150. Higher values may look distorted or unexpected.",
+            "Off by default; turning Off clamps values back to 120. Saves to NativeFirstPerson.ini.",
         ),
         MenuRow::UpdateAlerts => (
             "STARTUP UPDATE ALERTS",

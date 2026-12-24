@@ -58,8 +58,8 @@ fn apply_label(is_first_person: bool, in_vehicle: bool) -> &'static str {
     }
 }
 
-fn adjusted(native: f32, horizontal: f32) -> Option<f32> {
-    if !(f32::from(fov_sync::FOV_MIN)..=f32::from(fov_sync::FOV_MAX)).contains(&horizontal)
+fn adjusted_with_max(native: f32, horizontal: f32, max_fov: f32) -> Option<f32> {
+    if !(f32::from(fov_sync::FOV_MIN)..=max_fov).contains(&horizontal)
         || !(1.0..=130.0).contains(&native)
     {
         return None;
@@ -67,7 +67,19 @@ fn adjusted(native: f32, horizontal: f32) -> Option<f32> {
     let half_tan = |degrees: f32| (f64::from(degrees).to_radians() * 0.5).tan();
     let scale = half_tan(horizontal) * (9.0 / 16.0) / half_tan(54.0);
     let vertical = (2.0 * (half_tan(native) * scale).atan()).to_degrees() as f32;
-    (1.0..=130.0).contains(&vertical).then_some(vertical)
+    if !vertical.is_finite() || vertical < 1.0 {
+        return None;
+    }
+    let max_vertical = if max_fov > f32::from(fov_sync::FOV_MAX) {
+        145.0
+    } else {
+        130.0
+    };
+    Some(vertical.min(max_vertical))
+}
+
+fn adjusted(native: f32, horizontal: f32) -> Option<f32> {
+    adjusted_with_max(native, horizontal, f32::from(fov_sync::max_fov()))
 }
 
 #[derive(Clone, Copy)]
@@ -328,5 +340,17 @@ mod tests {
         // Higher native vertical FOV (e.g. narrow/4:3 or wider lens) stays within valid bounds.
         let wide_lens = adjusted(75.0, 110.0).expect("75/110 valid");
         assert!(wide_lens.is_finite() && wide_lens > 0.0 && wide_lens < 130.0);
+    }
+
+    #[test]
+    fn adjusted_with_max_allows_unlocked_horizontal_fov_up_to_150() {
+        assert_eq!(super::adjusted_with_max(54.0, 135.0, 120.0), None);
+        let v140 = super::adjusted_with_max(54.0, 140.0, 150.0).expect("140 deg valid unlocked");
+        let v150 = super::adjusted_with_max(54.0, 150.0, 150.0).expect("150 deg valid unlocked");
+        assert!(v140 < v150 && v150 < 130.0, "got v140={v140}, v150={v150}");
+        // Wider native vertical FOV (e.g. sprint/vehicle camera) stays applied instead of snapping back.
+        let v_wide =
+            super::adjusted_with_max(65.0, 150.0, 150.0).expect("wide native stays applied");
+        assert!(v_wide > 130.0 && v_wide <= 145.0, "got {v_wide}");
     }
 }
