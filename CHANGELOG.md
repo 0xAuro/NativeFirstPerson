@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1](https://github.com/0xAuro/NativeFirstPerson/compare/v0.5.0...v0.5.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **config:** atomic in-place INI writes, transient-lock retry, and divider-safe sync ([#73](https://github.com/0xAuro/NativeFirstPerson/issues/73)) ([cbc7772](https://github.com/0xAuro/NativeFirstPerson/commit/cbc777247ecc4e3a08ccf9a5a30fb028bf06835798d31b68495e7b98ac1505ca))
+* **hooks:** zero-heap paused patching, context-safe icon canvases, and Sony HID restart ([#74](https://github.com/0xAuro/NativeFirstPerson/issues/74)) ([d5b4237](https://github.com/0xAuro/NativeFirstPerson/commit/d5b423722701f05572fcf691a9f1d94e4735c5b74ed641f8826751a0bd6abd33))
+* **ui:** guard unfocused/modifier input, clip toasts, and join update workers ([#75](https://github.com/0xAuro/NativeFirstPerson/issues/75)) ([b1221b4](https://github.com/0xAuro/NativeFirstPerson/commit/b1221b49488ab1a35bb40425e1c4815252728478609d066c9aece0a5d2b85b83))
+* **ui:** use cleaner rectangular Enter keycap icon ([#67](https://github.com/0xAuro/NativeFirstPerson/issues/67)) ([4e0334e](https://github.com/0xAuro/NativeFirstPerson/commit/4e0334e857ad2d0d6803be8bee1a89966cb848e809cd3a1ec7ec6cc88e6be8a8))
+
 ## [0.5.0](https://github.com/0xAuro/NativeFirstPerson/compare/v0.4.0...v0.5.0) (2026-12-23)
 
 
