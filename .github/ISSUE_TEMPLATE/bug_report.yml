@@ -18,7 +18,7 @@ body:
     attributes:
       label: Host runtime and VISE version
       description: Which VISE version and host environment you are using.
-      placeholder: e.g. VISE v0.9.8
+      placeholder: e.g. VISE v0.9.10
     validations:
       required: true
   - type: dropdown
