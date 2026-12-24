@@ -491,6 +491,7 @@ fn rewrite_ini_line_value(raw_line: &str, new_val: &str) -> String {
 
 /// Updates known INI keys in-place inside `existing` while preserving user comments,
 /// custom keys, UTF-8 BOM, and CRLF/LF line endings (inserting any missing template keys).
+#[allow(clippy::too_many_arguments)]
 fn update_existing_ini_text(
     existing: &str,
     foot: u8,
