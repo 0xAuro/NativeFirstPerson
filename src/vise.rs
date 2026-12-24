@@ -2564,7 +2564,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         ),
         MenuRow::UnlockFovCap => (
             "UNLOCK UPPER FOV CAP",
-            "Extends horizontal FOV up to 150. Values above 120 may look distorted in some situations.",
+            "Experimental: extends horizontal FOV up to 150. Higher values may look distorted or unexpected.",
             "Off by default; turning Off clamps values back to 120. Saves to NativeFirstPerson.ini.",
         ),
         MenuRow::UpdateAlerts => (

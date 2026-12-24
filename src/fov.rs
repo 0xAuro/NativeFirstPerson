@@ -58,7 +58,15 @@ fn adjusted_with_max(native: f32, horizontal: f32, max_fov: f32) -> Option<f32> 
     let half_tan = |degrees: f32| (f64::from(degrees).to_radians() * 0.5).tan();
     let scale = half_tan(horizontal) * (9.0 / 16.0) / half_tan(54.0);
     let vertical = (2.0 * (half_tan(native) * scale).atan()).to_degrees() as f32;
-    (1.0..=130.0).contains(&vertical).then_some(vertical)
+    if !vertical.is_finite() || vertical < 1.0 {
+        return None;
+    }
+    let max_vertical = if max_fov > f32::from(fov_sync::FOV_MAX) {
+        145.0
+    } else {
+        130.0
+    };
+    Some(vertical.min(max_vertical))
 }
 
 fn adjusted(native: f32, horizontal: f32) -> Option<f32> {
@@ -322,5 +330,9 @@ mod tests {
         let v140 = super::adjusted_with_max(54.0, 140.0, 150.0).expect("140 deg valid unlocked");
         let v150 = super::adjusted_with_max(54.0, 150.0, 150.0).expect("150 deg valid unlocked");
         assert!(v140 < v150 && v150 < 130.0, "got v140={v140}, v150={v150}");
+        // Wider native vertical FOV (e.g. sprint/vehicle camera) stays applied instead of snapping back.
+        let v_wide =
+            super::adjusted_with_max(65.0, 150.0, 150.0).expect("wide native stays applied");
+        assert!(v_wide > 130.0 && v_wide <= 145.0, "got {v_wide}");
     }
 }
