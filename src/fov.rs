@@ -20,9 +20,14 @@ const CAMERA: usize = 0x098c_1580;
 const CAMERA_CLASS: usize = 0x098c_1590;
 const CAMERAS: usize = 0x098c_15b4;
 static BASE: AtomicUsize = AtomicUsize::new(0);
-/// Per-mode (`0 = foot`, `1 = vehicle`, `2 = third_person`) last logged horizontal FOV bits,
-/// avoiding synchronous log-file disk I/O inside the camera thread on routine vehicle/1P/3P switches.
-static LAST_APPLY_LOG: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+/// Per-mode (`0 = foot`, `1 = vehicle`, `2 = third_person`, `3 = third_person_vehicle`) last logged
+/// horizontal FOV bits, avoiding synchronous log-file disk I/O inside the camera thread.
+static LAST_APPLY_LOG: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
 static LAST_SKIP_LOG: AtomicUsize = AtomicUsize::new(0);
 /// Cached player vehicle state from VISE script natives: `0` = unknown, `1` = on foot, `2` = in vehicle.
 static NATIVE_IN_VEHICLE: AtomicU8 = AtomicU8::new(0);
@@ -41,7 +46,11 @@ fn resolve_in_vehicle(native_state: u8, fallback: bool) -> bool {
 
 fn apply_label(is_first_person: bool, in_vehicle: bool) -> &'static str {
     if !is_first_person {
-        "third_person"
+        if in_vehicle {
+            "third_person_vehicle"
+        } else {
+            "third_person"
+        }
     } else if in_vehicle {
         "vehicle"
     } else {
@@ -173,7 +182,11 @@ fn apply(
     }
     *lens = value;
     let mode_idx = if !is_first_person {
-        2
+        if in_vehicle {
+            3
+        } else {
+            2
+        }
     } else if in_vehicle {
         1
     } else {
@@ -205,6 +218,11 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
     };
     let horizontal = if is_first_person {
         fov_sync::horizontal_fov(in_vehicle)
+    } else if in_vehicle {
+        let Some(tp_veh) = fov_sync::third_person_vehicle_horizontal_fov() else {
+            return;
+        };
+        tp_veh
     } else {
         let Some(tp) = fov_sync::third_person_horizontal_fov() else {
             return;

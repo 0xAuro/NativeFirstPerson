@@ -907,6 +907,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
             fov_sync::on_foot_slot(),
             fov_sync::in_vehicle_slot(),
             fov_sync::third_person_slot(),
+            fov_sync::third_person_vehicle_slot(),
             fov_sync::unlock_fov_cap_enabled(),
             fov_sync::check_updates_enabled(),
         );
@@ -1847,12 +1848,12 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     let row_h = 54.0 * s;
     let row_right_x = left_x + left_w - 22.0 * s;
 
-    // Row Y offsets for the two sections: FIELD OF VIEW (0..=2) and GENERAL (3..=4).
+    // Row Y offsets for the two sections: FIELD OF VIEW (0..=3) and GENERAL (4..=5).
     let row_y_rel = |idx: usize| -> f32 {
-        if idx < 3 {
+        if idx < 4 {
             header_h + (idx as f32) * row_h
         } else {
-            header_h + 3.0 * row_h + section_gap + header_h + ((idx - 3) as f32) * row_h
+            header_h + 4.0 * row_h + section_gap + header_h + ((idx - 4) as f32) * row_h
         }
     };
 
@@ -1922,6 +1923,9 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                         } else if drag_row == 2 && st.third_person_slot != slot {
                             st.third_person_slot = slot;
                             st.dirty_fov = true;
+                        } else if drag_row == 3 && st.third_person_vehicle_slot != slot {
+                            st.third_person_vehicle_slot = slot;
+                            st.dirty_fov = true;
                         }
                     }
                 } else if just_pressed && back_hovered {
@@ -1937,7 +1941,8 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                                 match MenuRow::from_index(idx) {
                                     MenuRow::OnFootFov
                                     | MenuRow::InVehicleFov
-                                    | MenuRow::ThirdPersonFov => {
+                                    | MenuRow::ThirdPersonFov
+                                    | MenuRow::ThirdPersonVehicleFov => {
                                         if mx >= track_x - 16.0 * s
                                             && mx <= track_x + track_w + 16.0 * s
                                         {
@@ -1953,6 +1958,11 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
                                                 st.dirty_fov = true;
                                             } else if idx == 2 && st.third_person_slot != slot {
                                                 st.third_person_slot = slot;
+                                                st.dirty_fov = true;
+                                            } else if idx == 3
+                                                && st.third_person_vehicle_slot != slot
+                                            {
+                                                st.third_person_vehicle_slot = slot;
                                                 st.dirty_fov = true;
                                             }
                                         }
@@ -2146,7 +2156,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         0.96 * alpha,
         VISE_TEXT_ALIGN_LEFT,
     );
-    let gen_hdr_y = (list_top + header_h + 3.0 * row_h + section_gap + y_offset + 6.0 * s).round();
+    let gen_hdr_y = (list_top + header_h + 4.0 * row_h + section_gap + y_offset + 6.0 * s).round();
     draw_crisp_text(
         d,
         left_x,
@@ -2165,6 +2175,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         "On-Foot FOV",
         "In-Vehicle FOV",
         "Third-Person FOV",
+        "Third-Person Vehicle FOV",
         "Unlock Upper FOV Cap",
         "Startup Update Alerts",
         "Reset FOV to Default",
@@ -2213,18 +2224,30 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         );
 
         match MenuRow::from_index(idx) {
-            MenuRow::OnFootFov | MenuRow::InVehicleFov | MenuRow::ThirdPersonFov => {
+            MenuRow::OnFootFov
+            | MenuRow::InVehicleFov
+            | MenuRow::ThirdPersonFov
+            | MenuRow::ThirdPersonVehicleFov => {
                 let (slot, val_text) = if idx == 0 {
                     (st.foot_slot, pause_menu::foot_label(st.foot_slot))
                 } else if idx == 1 {
                     (st.vehicle_slot, pause_menu::vehicle_label(st.vehicle_slot))
-                } else {
+                } else if idx == 2 {
                     (
                         st.third_person_slot,
                         if st.third_person_slot == 0 {
                             "Default".to_string()
                         } else {
                             st.third_person_slot.to_string()
+                        },
+                    )
+                } else {
+                    (
+                        st.third_person_vehicle_slot,
+                        if st.third_person_vehicle_slot == 0 {
+                            "Inherit".to_string()
+                        } else {
+                            st.third_person_vehicle_slot.to_string()
                         },
                     )
                 };
@@ -2562,6 +2585,15 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
             },
             "Use {dpad_lr} to adjust ({fast_step} for +/-5). Saves to NativeFirstPerson.ini.",
         ),
+        MenuRow::ThirdPersonVehicleFov => (
+            "THIRD-PERSON VEHICLE FOV",
+            if st.unlock_fov_cap {
+                "Independent third-person vehicle FOV (70-150, or Inherit Third-Person FOV)."
+            } else {
+                "Independent third-person vehicle FOV (70-120, or Inherit Third-Person FOV)."
+            },
+            "Use {dpad_lr} to adjust ({fast_step} for +/-5). Saves to NativeFirstPerson.ini.",
+        ),
         MenuRow::UnlockFovCap => (
             "UNLOCK UPPER FOV CAP",
             "Experimental: extends horizontal FOV up to 150. Higher values may look distorted or unexpected.",
@@ -2574,7 +2606,7 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
         ),
         MenuRow::ResetDefaults => (
             "RESET FOV TO DEFAULT",
-            "Restores On-Foot, In-Vehicle, and Third-Person FOV back to default.",
+            "Restores all On-Foot, In-Vehicle, and Third-Person FOV settings to default.",
             if is_pad {
                 "Press {accept} to reset immediately."
             } else {
@@ -2640,7 +2672,10 @@ unsafe fn draw_and_update_pause_page(d: &ViseDrawApi) {
     // 5. Bottom-right native prompt bar (auto-detects Xbox / PlayStation / Nintendo / Keyboard)
     let on_slider = matches!(
         MenuRow::from_index(st.selected),
-        MenuRow::OnFootFov | MenuRow::InVehicleFov | MenuRow::ThirdPersonFov
+        MenuRow::OnFootFov
+            | MenuRow::InVehicleFov
+            | MenuRow::ThirdPersonFov
+            | MenuRow::ThirdPersonVehicleFov
     );
     let (back_key, back_w, fast_key, fast_w, adj_label, adj_key, adj_w, adj_circle) = if is_pad {
         match pad_kind {

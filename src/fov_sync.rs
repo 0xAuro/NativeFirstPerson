@@ -29,6 +29,7 @@ static SETTINGS_WATCH: Mutex<Option<WatchedFile>> = Mutex::new(None);
 static ON_FOOT: AtomicU8 = AtomicU8::new(0);
 static IN_VEHICLE: AtomicU8 = AtomicU8::new(0);
 static THIRD_PERSON: AtomicU8 = AtomicU8::new(0);
+static THIRD_PERSON_VEHICLE: AtomicU8 = AtomicU8::new(0);
 static UNLOCK_FOV_CAP: AtomicBool = AtomicBool::new(false);
 static SETTINGS_FOV: AtomicU8 = AtomicU8::new(0);
 static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
@@ -79,6 +80,11 @@ pub fn third_person_slot() -> u8 {
     THIRD_PERSON.load(Ordering::Relaxed)
 }
 
+/// Raw stored third-person in-vehicle FOV (`0` = inherit `fov_third_person`, otherwise `70..=120`).
+pub fn third_person_vehicle_slot() -> u8 {
+    THIRD_PERSON_VEHICLE.load(Ordering::Relaxed)
+}
+
 fn sanitize_slot(slot: u8) -> u8 {
     if slot == 0 {
         0
@@ -88,16 +94,18 @@ fn sanitize_slot(slot: u8) -> u8 {
 }
 
 /// Updates all FOV slots in memory and persists them to `NativeFirstPerson.ini`.
-pub fn set_fov_slots(foot: u8, vehicle: u8, third_person: u8) {
+pub fn set_fov_slots(foot: u8, vehicle: u8, third_person: u8, third_person_vehicle: u8) {
     let f = sanitize_slot(foot);
     let v = sanitize_slot(vehicle);
     let tp = sanitize_slot(third_person);
+    let tp_v = sanitize_slot(third_person_vehicle);
     ON_FOOT.store(f, Ordering::Relaxed);
     IN_VEHICLE.store(v, Ordering::Relaxed);
     THIRD_PERSON.store(tp, Ordering::Relaxed);
+    THIRD_PERSON_VEHICLE.store(tp_v, Ordering::Relaxed);
     let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(watch) = guard.as_mut() {
-        write_ini(&watch.path, f, v, tp);
+        write_ini(&watch.path, f, v, tp, tp_v);
         watch.mtime = file_mtime(&watch.path);
     }
 }
@@ -109,12 +117,14 @@ pub fn set_unlock_fov_cap(enabled: bool) {
     let f = sanitize_slot(ON_FOOT.load(Ordering::Relaxed));
     let v = sanitize_slot(IN_VEHICLE.load(Ordering::Relaxed));
     let tp = sanitize_slot(THIRD_PERSON.load(Ordering::Relaxed));
+    let tp_v = sanitize_slot(THIRD_PERSON_VEHICLE.load(Ordering::Relaxed));
     ON_FOOT.store(f, Ordering::Relaxed);
     IN_VEHICLE.store(v, Ordering::Relaxed);
     THIRD_PERSON.store(tp, Ordering::Relaxed);
+    THIRD_PERSON_VEHICLE.store(tp_v, Ordering::Relaxed);
     let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(watch) = guard.as_mut() {
-        write_ini(&watch.path, f, v, tp);
+        write_ini(&watch.path, f, v, tp, tp_v);
         watch.mtime = file_mtime(&watch.path);
     }
 }
@@ -125,9 +135,10 @@ pub fn set_check_updates(enabled: bool) {
     let f = ON_FOOT.load(Ordering::Relaxed);
     let v = IN_VEHICLE.load(Ordering::Relaxed);
     let tp = THIRD_PERSON.load(Ordering::Relaxed);
+    let tp_v = THIRD_PERSON_VEHICLE.load(Ordering::Relaxed);
     let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(watch) = guard.as_mut() {
-        write_ini(&watch.path, f, v, tp);
+        write_ini(&watch.path, f, v, tp, tp_v);
         watch.mtime = file_mtime(&watch.path);
     }
 }
@@ -141,10 +152,12 @@ fn ini_header() -> &'static str {
      ; default = mod default (90 deg).\n"
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_canonical_ini(
     foot: u8,
     vehicle: u8,
     third_person: u8,
+    third_person_vehicle: u8,
     unlock_fov_cap: bool,
     check_updates: bool,
     warn_outdated_vise: bool,
@@ -153,6 +166,7 @@ fn format_canonical_ini(
     let f = format_slot(foot);
     let v = format_slot(vehicle);
     let tp = format_slot(third_person);
+    let tp_v = format_slot(third_person_vehicle);
     let unlock = if unlock_fov_cap { "true" } else { "false" };
     let check = if check_updates { "true" } else { "false" };
     let warn_vise = if warn_outdated_vise { "true" } else { "false" };
@@ -161,7 +175,9 @@ fn format_canonical_ini(
         "{}fov_on_foot = {f}\n\
          fov_in_vehicle = {v}\n\
          ; Optional third-person horizontal FOV override (70-120 or default to leave untouched).\n\
-         fov_third_person = {tp}\n\n\
+         fov_third_person = {tp}\n\
+         ; Optional third-person in-vehicle horizontal FOV override (70-120 or default to inherit fov_third_person).\n\
+         fov_third_person_vehicle = {tp_v}\n\n\
          ; Bypass the standard 120 deg horizontal FOV upper cap (extends range to 70-150).\n\
          unlock_fov_cap = {unlock}\n\n\
          ; Check GitHub Releases once on startup and show an in-game alert if a newer version is available.\n\
@@ -226,6 +242,11 @@ fov_in_vehicle = default",
         "fov_third_person",
         "; Third-person horizontal FOV override at 16:9 (70-120, or default = keep game camera).\n\
 fov_third_person = default",
+    ),
+    (
+        "fov_third_person_vehicle",
+        "; Third-person in-vehicle horizontal FOV override at 16:9 (70-120, or default = inherit fov_third_person).\n\
+fov_third_person_vehicle = default",
     ),
     (
         "unlock_fov_cap",
@@ -525,6 +546,7 @@ fn update_existing_ini_text(
     foot: u8,
     vehicle: u8,
     third_person: u8,
+    third_person_vehicle: u8,
     unlock_fov_cap: bool,
     check_updates: bool,
     warn_outdated_vise: bool,
@@ -540,6 +562,7 @@ fn update_existing_ini_text(
     let f = format_slot(foot);
     let v = format_slot(vehicle);
     let tp = format_slot(third_person);
+    let tp_v = format_slot(third_person_vehicle);
     let unlock = if unlock_fov_cap { "true" } else { "false" };
     let check = if check_updates { "true" } else { "false" };
     let warn_vise = if warn_outdated_vise { "true" } else { "false" };
@@ -552,6 +575,7 @@ fn update_existing_ini_text(
             "fov_on_foot" => Some(f.as_ref()),
             "fov_in_vehicle" => Some(v.as_ref()),
             "fov_third_person" => Some(tp.as_ref()),
+            "fov_third_person_vehicle" => Some(tp_v.as_ref()),
             "unlock_fov_cap" => Some(unlock),
             "check_updates" => Some(check),
             "warn_outdated_vise" => Some(warn_vise),
@@ -574,7 +598,7 @@ fn update_existing_ini_text(
     out
 }
 
-fn write_ini(path: &Path, foot: u8, vehicle: u8, third_person: u8) {
+fn write_ini(path: &Path, foot: u8, vehicle: u8, third_person: u8, third_person_vehicle: u8) {
     let unlock = UNLOCK_FOV_CAP.load(Ordering::Relaxed);
     let check = CHECK_UPDATES.load(Ordering::Relaxed);
     let warn_vise = WARN_OUTDATED_VISE.load(Ordering::Relaxed);
@@ -586,12 +610,22 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8, third_person: u8) {
             foot,
             vehicle,
             third_person,
+            third_person_vehicle,
             unlock,
             check,
             warn_vise,
             pm,
         ),
-        _ => format_canonical_ini(foot, vehicle, third_person, unlock, check, warn_vise, pm),
+        _ => format_canonical_ini(
+            foot,
+            vehicle,
+            third_person,
+            third_person_vehicle,
+            unlock,
+            check,
+            warn_vise,
+            pm,
+        ),
     };
     let _ = write_text_file_atomic(path, &body);
 }
@@ -643,6 +677,7 @@ fn load_native_ini(path: &Path) -> bool {
     let mut foot = Parsed::Default;
     let mut vehicle = Parsed::Default;
     let mut third_person = Parsed::Default;
+    let mut third_person_vehicle = Parsed::Default;
     let mut invalid = false;
 
     for line in text.trim_start_matches('\u{FEFF}').lines() {
@@ -671,6 +706,13 @@ fn load_native_ini(path: &Path) -> bool {
                     third_person = Parsed::Default;
                 }
             }
+            "fov_third_person_vehicle" => {
+                third_person_vehicle = parse_key_with_max(value, cap);
+                if matches!(third_person_vehicle, Parsed::Invalid) {
+                    invalid = true;
+                    third_person_vehicle = Parsed::Default;
+                }
+            }
             _ => {}
         }
     }
@@ -687,10 +729,15 @@ fn load_native_ini(path: &Path) -> bool {
         Parsed::Default | Parsed::Invalid => 0,
         Parsed::Degrees(d) => d,
     };
+    let tp_veh_deg = match third_person_vehicle {
+        Parsed::Default | Parsed::Invalid => 0,
+        Parsed::Degrees(d) => d,
+    };
 
     ON_FOOT.store(foot_deg, Ordering::Relaxed);
     IN_VEHICLE.store(veh_deg, Ordering::Relaxed);
     THIRD_PERSON.store(tp_deg, Ordering::Relaxed);
+    THIRD_PERSON_VEHICLE.store(tp_veh_deg, Ordering::Relaxed);
     UNLOCK_FOV_CAP.store(unlock_fov_cap, Ordering::Relaxed);
     CHECK_UPDATES.store(check_updates, Ordering::Relaxed);
     WARN_OUTDATED_VISE.store(warn_outdated_vise, Ordering::Relaxed);
@@ -698,7 +745,7 @@ fn load_native_ini(path: &Path) -> bool {
 
     if invalid {
         log::line("NativeFirstPerson: invalid FOV in ini reset to default");
-        write_ini(path, foot_deg, veh_deg, tp_deg);
+        write_ini(path, foot_deg, veh_deg, tp_deg, tp_veh_deg);
     }
     true
 }
@@ -784,6 +831,7 @@ fn mirror_settings_to_native(foot: u8, vehicle: u8) {
         foot,
         vehicle,
         THIRD_PERSON.load(Ordering::Relaxed),
+        THIRD_PERSON_VEHICLE.load(Ordering::Relaxed),
     );
     ON_FOOT.store(foot, Ordering::Relaxed);
     IN_VEHICLE.store(vehicle, Ordering::Relaxed);
@@ -864,6 +912,7 @@ pub fn init(native_ini: PathBuf) {
         let initial = format_canonical_ini(
             DEFAULT_ON_FOOT,
             DEFAULT_IN_VEHICLE,
+            0,
             0,
             false,
             true,
@@ -972,6 +1021,19 @@ pub fn third_person_horizontal_fov() -> Option<f32> {
     poll_if_due();
     let stored = THIRD_PERSON.load(Ordering::Relaxed);
     (stored != 0).then(|| f32::from(stored))
+}
+
+/// Optional third-person in-vehicle horizontal FOV override. Falls back to `fov_third_person`
+/// when left at `default` (`0`).
+pub fn third_person_vehicle_horizontal_fov() -> Option<f32> {
+    poll_if_due();
+    let stored = THIRD_PERSON_VEHICLE.load(Ordering::Relaxed);
+    if stored != 0 {
+        Some(f32::from(stored))
+    } else {
+        let fallback = THIRD_PERSON.load(Ordering::Relaxed);
+        (fallback != 0).then(|| f32::from(fallback))
+    }
 }
 
 #[cfg(test)]
@@ -1099,6 +1161,7 @@ mod tests {
             vec![
                 "fov_in_vehicle",
                 "fov_third_person",
+                "fov_third_person_vehicle",
                 "unlock_fov_cap",
                 "warn_outdated_vise"
             ]
@@ -1106,6 +1169,7 @@ mod tests {
         let pos_foot = updated.find("fov_on_foot = 105").unwrap();
         let pos_veh = updated.find("fov_in_vehicle = default").unwrap();
         let pos_tp = updated.find("fov_third_person = default").unwrap();
+        let pos_tp_v = updated.find("fov_third_person_vehicle = default").unwrap();
         let pos_unlock = updated.find("unlock_fov_cap = false").unwrap();
         let pos_chk = updated.find("check_updates = false").unwrap();
         let pos_warn = updated.find("warn_outdated_vise = true").unwrap();
@@ -1114,7 +1178,8 @@ mod tests {
         assert!(
             pos_foot < pos_veh
                 && pos_veh < pos_tp
-                && pos_tp < pos_unlock
+                && pos_tp < pos_tp_v
+                && pos_tp_v < pos_unlock
                 && pos_unlock < pos_chk
                 && pos_chk < pos_warn
                 && pos_warn < pos_pm
@@ -1125,7 +1190,7 @@ mod tests {
 
     #[test]
     fn append_missing_keys_handles_bom_case_insensitivity_crlf_and_trailing_blank_lines() {
-        let old = "\u{FEFF}FOV_On_Foot = 100\r\nFov_In_Vehicle = 95\r\nFov_Third_Person = default\r\nUnlock_Fov_Cap = false\r\nCheck_Updates = false\r\nWarn_Outdated_Vise = false\r\n\r\n\r\n";
+        let old = "\u{FEFF}FOV_On_Foot = 100\r\nFov_In_Vehicle = 95\r\nFov_Third_Person = default\r\nFov_Third_Person_Vehicle = default\r\nUnlock_Fov_Cap = false\r\nCheck_Updates = false\r\nWarn_Outdated_Vise = false\r\n\r\n\r\n";
         let (updated, added) =
             append_missing_keys(old).expect("only pause_menu should be appended");
         assert_eq!(added, vec!["pause_menu"]);
@@ -1140,7 +1205,7 @@ mod tests {
 
     #[test]
     fn sync_ini_keys_prunes_explicitly_deprecated_keys_and_preserves_custom_lines() {
-        let old = "; Header comment\nfov_on_foot = 90\nfov_in_vehicle = 95\nfov_third_person = default\nunlock_fov_cap = false\ncheck_updates = true\nwarn_outdated_vise = true\npause_menu = true\n\n; --- Legacy ---\n; Retired option comment\nlegacy_option = true\n\n; Keep my note\ncustom_note = keep\n";
+        let old = "; Header comment\nfov_on_foot = 90\nfov_in_vehicle = 95\nfov_third_person = default\nfov_third_person_vehicle = default\nunlock_fov_cap = false\ncheck_updates = true\nwarn_outdated_vise = true\npause_menu = true\n\n; --- Legacy ---\n; Retired option comment\nlegacy_option = true\n\n; Keep my note\ncustom_note = keep\n";
         let synced =
             sync_ini_keys(old, &["legacy_option"]).expect("deprecated key should be pruned");
         assert!(synced.added.is_empty());
@@ -1163,6 +1228,7 @@ mod tests {
             DEFAULT_ON_FOOT,
             DEFAULT_IN_VEHICLE,
             0,
+            0,
             false,
             true,
             true,
@@ -1180,6 +1246,7 @@ mod tests {
                        fov_on_foot = 90 ; keep inline note\r\n\
                        fov_in_vehicle = 95\r\n\
                        fov_third_person = default\r\n\
+                       fov_third_person_vehicle = default\r\n\
                        check_updates = true\r\n\
                        warn_outdated_vise = false\r\n\
                        pause_menu = true\r\n\
@@ -1188,12 +1255,13 @@ mod tests {
         assert!(load_native_ini(&ini));
         assert!(!WARN_OUTDATED_VISE.load(Ordering::Relaxed));
 
-        write_ini(&ini, 108, 0, 82);
+        write_ini(&ini, 108, 0, 82, 104);
         let rewritten = std::fs::read_to_string(&ini).unwrap();
         assert!(rewritten.starts_with("\u{FEFF}; My personal camera notes\r\n"));
         assert!(rewritten.contains("fov_on_foot = 108 ; keep inline note\r\n"));
         assert!(rewritten.contains("fov_in_vehicle = default\r\n"));
         assert!(rewritten.contains("fov_third_person = 82\r\n"));
+        assert!(rewritten.contains("fov_third_person_vehicle = 104\r\n"));
         assert!(rewritten.contains("warn_outdated_vise = false\r\n"));
         assert!(rewritten.contains("custom_user_key = 42\r\n"));
 
@@ -1234,6 +1302,7 @@ mod tests {
                    ; --- Camera ---\n\
                    fov_in_vehicle = 95\n\
                    fov_third_person = default\n\
+                   fov_third_person_vehicle = default\n\
                    unlock_fov_cap = false\n\
                    check_updates = true\n\
                    warn_outdated_vise = true\n\
@@ -1258,7 +1327,7 @@ mod tests {
         // Values above 120 succeed when `unlock_fov_cap = true` appears after the FOV keys.
         std::fs::write(
             &ini,
-            "fov_on_foot = 140\nfov_in_vehicle = 150\nfov_third_person = 135\nunlock_fov_cap = true\n",
+            "fov_on_foot = 140\nfov_in_vehicle = 150\nfov_third_person = 135\nfov_third_person_vehicle = 138\nunlock_fov_cap = true\n",
         )
         .unwrap();
         assert!(load_native_ini(&ini));
@@ -1266,6 +1335,7 @@ mod tests {
         assert_eq!(ON_FOOT.load(Ordering::Relaxed), 140);
         assert_eq!(IN_VEHICLE.load(Ordering::Relaxed), 150);
         assert_eq!(THIRD_PERSON.load(Ordering::Relaxed), 135);
+        assert_eq!(THIRD_PERSON_VEHICLE.load(Ordering::Relaxed), 138);
         assert_eq!(parse_key("150"), Parsed::Degrees(150));
         assert_eq!(parse_key("151"), Parsed::Invalid);
 
@@ -1275,8 +1345,24 @@ mod tests {
         assert_eq!(ON_FOOT.load(Ordering::Relaxed), 120);
         assert_eq!(IN_VEHICLE.load(Ordering::Relaxed), 120);
         assert_eq!(THIRD_PERSON.load(Ordering::Relaxed), 120);
+        assert_eq!(THIRD_PERSON_VEHICLE.load(Ordering::Relaxed), 120);
         assert_eq!(parse_key("121"), Parsed::Invalid);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn third_person_vehicle_fov_falls_back_to_third_person_when_default() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        THIRD_PERSON.store(0, Ordering::Relaxed);
+        THIRD_PERSON_VEHICLE.store(0, Ordering::Relaxed);
+        assert_eq!(third_person_vehicle_horizontal_fov(), None);
+
+        THIRD_PERSON.store(95, Ordering::Relaxed);
+        assert_eq!(third_person_vehicle_horizontal_fov(), Some(95.0));
+
+        THIRD_PERSON_VEHICLE.store(108, Ordering::Relaxed);
+        assert_eq!(third_person_vehicle_horizontal_fov(), Some(108.0));
+        assert_eq!(third_person_horizontal_fov(), Some(95.0));
     }
 }
