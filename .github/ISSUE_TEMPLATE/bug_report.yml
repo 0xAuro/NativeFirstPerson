@@ -16,8 +16,8 @@ body:
   - type: input
     id: port_and_vise
     attributes:
-      label: Host runtime and VISE version
-      description: Which VISE version and host environment you are using.
+      label: Host runtime / port and VISE version
+      description: Which VISE version and host runtime / port you are using.
       placeholder: e.g. VISE v0.9.10
     validations:
       required: true
@@ -38,8 +38,8 @@ body:
   - type: input
     id: system
     attributes:
-      label: Windows, GPU, and input device
-      placeholder: e.g. Windows 11, RTX 4070, Xbox Series / DualSense controller
+      label: Windows and input device
+      placeholder: e.g. Windows 11, Xbox Series / DualSense controller
     validations:
       required: true
   - type: textarea
@@ -80,4 +80,3 @@ body:
       label: Checklist
       options:
         - label: "`NativeFirstPerson.asi` is in the `plugins/` folder and I restarted the game after installing or updating it."
-        - label: "This issue is for offline single-player use (not online play or game files)."
