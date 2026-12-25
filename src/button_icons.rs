@@ -1386,7 +1386,7 @@ fn decode_icon_rgba(id: IconId) -> Vec<u8> {
     let total_px = (ICON_SIZE as usize) * (ICON_SIZE as usize);
     let mut rgba = vec![0u8; total_px * 4];
     let mut dst_pixels = rgba.as_chunks_mut::<4>().0.iter_mut();
-    for &[run, alpha] in id.rle().as_chunks::<2>().0.iter() {
+    for &[run, alpha] in id.rle().as_chunks::<2>().0 {
         for _ in 0..(run as usize) {
             let Some(px) = dst_pixels.next() else {
                 return rgba;
@@ -1397,7 +1397,10 @@ fn decode_icon_rgba(id: IconId) -> Vec<u8> {
     rgba
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors VISE canvas FFI callback parameters alongside icon geometry and RGBA tint"
+)]
 pub unsafe fn draw_icon(
     ctx: *mut c_void,
     create_canvas: Option<CreateCanvasFn>,
@@ -1422,19 +1425,24 @@ pub unsafe fn draw_icon(
     let idx = id as usize;
     let mut cid = CACHE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .slot(ctx_key, idx);
     if cid == 0 {
+        // SAFETY: `ctx` and `create_fn` are valid for the active VISE draw callback.
         let new_id = unsafe { create_fn(ctx, ICON_SIZE, ICON_SIZE) };
         if new_id != 0 {
             let rgba = decode_icon_rgba(id);
-            if unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), ICON_SIZE * 4) } != 0 {
+            // SAFETY: `rgba` holds `ICON_SIZE * ICON_SIZE * 4` bytes and `new_id` belongs to `ctx`.
+            let updated =
+                unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), ICON_SIZE * 4) };
+            if updated != 0 {
                 CACHE
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(ctx_key, idx, new_id);
                 cid = new_id;
             } else if let Some(destroy_fn) = destroy_canvas {
+                // SAFETY: `new_id` was created on `ctx` and failed upload.
                 unsafe { destroy_fn(ctx, new_id) };
             }
         }
@@ -1443,6 +1451,7 @@ pub unsafe fn draw_icon(
         return false;
     }
     let s = size.round();
+    // SAFETY: `ctx`, `draw_fn`, and `cid` are valid for the active VISE draw callback.
     unsafe { draw_fn(ctx, cid, x.round(), y.round(), s, s, r, g, b, a) != 0 }
 }
 

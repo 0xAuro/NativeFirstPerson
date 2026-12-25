@@ -53,7 +53,7 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|.cargo/*|.github/workflows/ci.yml)
+              src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|rustfmt.toml|clippy.toml|deny.toml|.cargo/*|scripts/*|.github/workflows/ci.yml)
                 CODE=true
                 ;;
             esac
@@ -92,7 +92,7 @@ jobs:
           set -euo pipefail
           P1="g""ta[[:space:]_-]*(vi|6|v)|grand[[:space:]]+theft|rock""star|take-two|vice[[:space:]_-]+city|leo""nida|cyber""leek"
           P2="[A-Za-z]:\\\\Users\\\\|/Users/[A-Za-z0-9._-]+/"
-          if git grep -inE "(${P1}|${P2})" -- ':!LICENSE' ':!assets/*' ':!.github/workflows/ci.yml'; then
+          if git grep -inE "(${P1}|${P2})" -- ':!LICENSE' ':!assets/*' ':!.github/workflows/ci.yml' ':!scripts/check.ps1'; then
             echo "::error::Found disallowed game-title/trademark reference or local user path (PII) above."
             exit 1
           fi
@@ -165,6 +165,21 @@ jobs:
       - name: Test Rust
         run: cargo test --locked
 
+  deny:
+    name: Cargo Deny
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Check dependencies
+        run: cargo deny check
+
   coverage:
     name: Coverage
     needs: changes
@@ -187,7 +202,7 @@ jobs:
         shell: pwsh
         run: |
           $ignore = '(^|[\\/])(lib|log|button_icons|vise|hooks|thread_pause|callhook)\.rs$'
-          $table = cargo llvm-cov --locked --ignore-filename-regex $ignore --fail-under-lines 40
+          $table = cargo llvm-cov --locked --ignore-filename-regex $ignore --fail-under-lines 52
           $code = $LASTEXITCODE
           $table | ForEach-Object { Write-Host $_ }
           @(

@@ -165,6 +165,8 @@ fn alloc_near_page(near_to: usize) -> Result<*mut u8, HookError> {
             if addr < GRANULARITY {
                 continue;
             }
+            // SAFETY: probes a single committed RW page near `near_to`; null indicates address
+            // unavailable and is retried on the next 64 KiB step.
             let ptr = unsafe {
                 VirtualAlloc(
                     addr as *const _,
@@ -174,7 +176,7 @@ fn alloc_near_page(near_to: usize) -> Result<*mut u8, HookError> {
                 )
             };
             if !ptr.is_null() {
-                return Ok(ptr as *mut u8);
+                return Ok(ptr.cast::<u8>());
             }
         }
         delta += GRANULARITY;
@@ -183,6 +185,7 @@ fn alloc_near_page(near_to: usize) -> Result<*mut u8, HookError> {
 }
 
 unsafe fn free_page(page: usize) {
+    // SAFETY: `page` was returned by `VirtualAlloc(..., MEM_RESERVE | MEM_COMMIT, ...)` above.
     unsafe {
         VirtualFree(page as *mut _, 0, MEM_RELEASE);
     }
@@ -193,28 +196,32 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize, HookError> {
         return Err(HookError::ThunkTooLarge);
     }
     let page = alloc_near_page(near_to)?;
-    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
     let mut old = 0;
-    if unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
-        let win32_err = unsafe { GetLastError() };
-        unsafe { free_page(page as usize) };
-        return Err(HookError::ProtectThunkFailed { win32_err });
-    }
+    // SAFETY: `page` is a freshly allocated 4096-byte RW page with `code.len() <= 4096`; we copy
+    // the thunk bytes, flip protection to RX, and flush the instruction cache (freeing on error).
     unsafe {
-        FlushInstructionCache(GetCurrentProcess(), page as _, code.len());
+        std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+        if VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &raw mut old) == 0 {
+            let win32_err = GetLastError();
+            free_page(page as usize);
+            return Err(HookError::ProtectThunkFailed { win32_err });
+        }
+        FlushInstructionCache(GetCurrentProcess(), page.cast(), code.len());
     }
     Ok(page as usize)
 }
 
 unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<(), HookError> {
     let mut old = 0;
-    if unsafe { VirtualProtect(at as _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
-        let win32_err = unsafe { GetLastError() };
-        return Err(HookError::ProtectCodeFailed { win32_err });
-    }
+    // SAFETY: caller guarantees `at` is mapped code while other threads are paused; we temporarily
+    // mark the range RWX, write `bytes`, restore original protection, and flush icache.
     unsafe {
+        if VirtualProtect(at as _, bytes.len(), PAGE_EXECUTE_READWRITE, &raw mut old) == 0 {
+            let win32_err = GetLastError();
+            return Err(HookError::ProtectCodeFailed { win32_err });
+        }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-        VirtualProtect(at as _, bytes.len(), old, &mut old);
+        VirtualProtect(at as _, bytes.len(), old, &raw mut old);
         FlushInstructionCache(GetCurrentProcess(), at as _, bytes.len());
     }
     Ok(())
@@ -234,6 +241,7 @@ fn rel32(from_end: usize, to: usize) -> Result<[u8; 4], HookError> {
 /// # Safety
 /// `site` must point to mapped executable code while no other thread executes it.
 pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Result<(), HookError> {
+    // SAFETY: caller guarantees `site` points to at least 5 bytes of mapped code.
     let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
     if !is_call_to(found, site, target) {
         return Err(HookError::CallTargetMismatch { site, target });
@@ -243,6 +251,7 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     let disp = match rel32(site + 5, thunk) {
         Ok(d) => d,
         Err(e) => {
+            // SAFETY: `thunk` was allocated by `place` above and has not been exposed yet.
             unsafe { free_page(thunk) };
             return Err(e);
         }
@@ -250,7 +259,9 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     let mut call = [0u8; 5];
     call[0] = 0xE8;
     call[1..5].copy_from_slice(&disp);
+    // SAFETY: caller guarantees `site` is mapped code while no other thread executes it.
     if let Err(e) = unsafe { write_code(site, &call) } {
+        // SAFETY: `write_code` failed, so `thunk` is unreachable and owned exclusively here.
         unsafe { free_page(thunk) };
         return Err(e);
     }
@@ -264,10 +275,12 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
 /// # Safety
 /// `at` must point to mapped code while no other thread executes it.
 pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<(), HookError> {
+    // SAFETY: caller guarantees `at` points to mapped code of at least `expected.len()` bytes.
     let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
     if found != expected {
         return Err(HookError::BytePatchMismatch { at });
     }
+    // SAFETY: caller guarantees `at` is mapped code while no other thread executes it.
     unsafe { write_code(at, new) }
 }
 
@@ -275,7 +288,9 @@ pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<(), 
 pub fn after_stub(after: After) -> Result<usize, HookError> {
     static MADE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
     static NEAR: AtomicUsize = AtomicUsize::new(0);
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = MADE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(&(_, stub)) = made.iter().find(|m| m.0 == after as usize) {
         return Ok(stub);
     }

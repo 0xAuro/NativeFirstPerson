@@ -5,6 +5,8 @@ struct SuspendedThreads(Vec<*mut std::ffi::c_void>);
 impl Drop for SuspendedThreads {
     fn drop(&mut self) {
         for h in self.0.drain(..) {
+            // SAFETY: every handle in `self.0` was opened with `THREAD_SUSPEND_RESUME` and
+            // successfully suspended in `suspend_other_threads`.
             unsafe {
                 windows_sys::Win32::System::Threading::ResumeThread(h);
                 windows_sys::Win32::Foundation::CloseHandle(h);
@@ -34,29 +36,31 @@ fn suspend_other_threads() -> Vec<*mut std::ffi::c_void> {
     };
 
     let mut out = Vec::new();
-    let pid = unsafe { GetCurrentProcessId() };
-    let self_tid = unsafe { GetCurrentThreadId() };
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snap == INVALID_HANDLE_VALUE {
-        return out;
-    }
-    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-    let mut ok = unsafe { Thread32First(snap, &mut entry) };
-    while ok != 0 {
-        if entry.th32OwnerProcessID == pid && entry.th32ThreadID != self_tid {
-            let h = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-            if !h.is_null() {
-                if unsafe { SuspendThread(h) } != u32::MAX {
-                    out.push(h);
-                } else {
-                    unsafe { CloseHandle(h) };
+    // SAFETY: Toolhelp snapshot enumerates threads of this process; every opened handle is either
+    // pushed into `out` (resumed/closed by `SuspendedThreads::drop`) or closed immediately.
+    unsafe {
+        let pid = GetCurrentProcessId();
+        let self_tid = GetCurrentThreadId();
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut ok = Thread32First(snap, &raw mut entry);
+        while ok != 0 {
+            if entry.th32OwnerProcessID == pid && entry.th32ThreadID != self_tid {
+                let h = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if !h.is_null() {
+                    if SuspendThread(h) == u32::MAX {
+                        CloseHandle(h);
+                    } else {
+                        out.push(h);
+                    }
                 }
             }
+            ok = Thread32Next(snap, &raw mut entry);
         }
-        ok = unsafe { Thread32Next(snap, &mut entry) };
-    }
-    unsafe {
         CloseHandle(snap);
     }
     out

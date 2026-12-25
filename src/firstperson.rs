@@ -60,6 +60,8 @@ fn title_native_fp_pressed() -> bool {
     let Some(rt) = VS_RT.get() else {
         return false;
     };
+    // SAFETY: `VS_RT` addresses were verified against the mapped title image before hooks were
+    // installed, and every dereferenced engine pointer is bounds-checked with `ptr_ok`.
     unsafe {
         let mgr = (rt.prompt_mgr as *const u64).read_unaligned();
         if !ptr_ok(mgr) {
@@ -85,6 +87,8 @@ fn title_is_gameplay_dominant() -> bool {
     let Some(rt) = VS_RT.get() else {
         return false;
     };
+    // SAFETY: `dominant_director` and `gameplay_director` are global pointers in the validated
+    // title image.
     unsafe {
         let dom = (rt.dominant_director as *const u64).read_unaligned();
         let gp = (rt.gameplay_director as *const u64).read_unaligned();
@@ -92,25 +96,30 @@ fn title_is_gameplay_dominant() -> bool {
     }
 }
 
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "pure truth-table predicate over independent gameplay camera transition flags"
+)]
 fn should_suppress_cam_blink(
     layer: u32,
     fx_hash: u32,
     fp_blink_hash: u32,
     gameplay_dominant: bool,
     gp_fp_active: bool,
-    gp_switched_to_tp: bool,
-    gp_switched_to_fp: bool,
+    entering_third_person: bool,
+    entering_first_person: bool,
 ) -> bool {
     layer == FP_BLINK_LAYER
         && fp_blink_hash != 0
         && fx_hash == fp_blink_hash
         && gameplay_dominant
         && gp_fp_active
-        && !gp_switched_to_tp
-        && !gp_switched_to_fp
+        && !entering_third_person
+        && !entering_first_person
 }
 
 unsafe extern "C" fn cam_postfx_start_entered(regs: *mut Regs) {
+    // SAFETY: call-hook thunk passes a valid pointer to saved registers on the active stack.
     let regs = unsafe { &mut *regs };
     let layer = regs.rdx as u32;
     if layer != FP_BLINK_LAYER {
@@ -119,6 +128,7 @@ unsafe extern "C" fn cam_postfx_start_entered(regs: *mut Regs) {
     let Some(rt) = VS_RT.get() else {
         return;
     };
+    // SAFETY: reads camera director metadata from the prechecked title globals after `ptr_ok`.
     let suppress = unsafe {
         let gp = (rt.gameplay_director as *const u64).read_unaligned();
         if !ptr_ok(gp) {
@@ -150,14 +160,16 @@ unsafe extern "C" fn cam_postfx_start_entered(regs: *mut Regs) {
 
 unsafe fn title_set_view_mode(vs: *mut u8, mode: u32) {
     if let Some(rt) = VS_RT.get() {
+        // SAFETY: `rt.set_view_mode` is the prechecked title method and `vs` is a live view_state.
         unsafe {
-            std::mem::transmute::<usize, extern "C" fn(*mut u8, u32)>(rt.set_view_mode)(vs, mode)
-        };
+            std::mem::transmute::<usize, extern "C" fn(*mut u8, u32)>(rt.set_view_mode)(vs, mode);
+        }
     }
 }
 
 unsafe fn title_get_pref_dist(vs: *mut u8) -> u32 {
     if let Some(rt) = VS_RT.get() {
+        // SAFETY: `rt.get_pref_dist` is the prechecked title method and `vs` is a live view_state.
         unsafe { std::mem::transmute::<usize, extern "C" fn(*mut u8) -> u32>(rt.get_pref_dist)(vs) }
     } else {
         DEFAULT_TP_DIST
@@ -166,21 +178,32 @@ unsafe fn title_get_pref_dist(vs: *mut u8) -> u32 {
 
 unsafe fn title_apply_dist_mode(vs: *mut u8, dist: u32, fallback_ac: u32) {
     if let Some(rt) = VS_RT.get() {
+        // SAFETY: `rt.apply_dist_mode` is the prechecked title method and `vs` is a live view_state.
         unsafe {
             std::mem::transmute::<usize, extern "C" fn(*mut u8, u32, u32)>(rt.apply_dist_mode)(
                 vs,
                 dist,
                 fallback_ac,
-            )
-        };
+            );
+        }
     }
 }
 
 unsafe fn title_update_presets(vs: *mut u8) {
     if let Some(rt) = VS_RT.get() {
+        // SAFETY: `rt.update_presets` is the prechecked title method and `vs` is a live view_state.
         unsafe { std::mem::transmute::<usize, extern "C" fn(*mut u8)>(rt.update_presets)(vs) };
     }
 }
+
+const TITLE_VIEW_STATE_OPS: ViewStateOps = ViewStateOps {
+    set_view_mode: title_set_view_mode,
+    get_pref_dist: title_get_pref_dist,
+    apply_dist_mode: title_apply_dist_mode,
+    update_presets: title_update_presets,
+    is_gameplay_dominant: title_is_gameplay_dominant,
+    native_fp_pressed: title_native_fp_pressed,
+};
 
 unsafe fn step_view_state(
     vs: *mut u8,
@@ -189,8 +212,10 @@ unsafe fn step_view_state(
     on_flag: &AtomicBool,
     applied_flag: &AtomicBool,
 ) {
+    // SAFETY: caller passes a valid `view_state` object pointer matching `layout` on the game
+    // camera thread (or a mock buffer of size >= 0x100 in unit tests).
     unsafe {
-        let mode_ptr = vs.add(layout.mode_at).cast::<u32>();
+        let mode = vs.add(layout.mode_at).cast::<u32>().read_unaligned();
         let override_target = vs
             .add(layout.override_target_at)
             .cast::<i32>()
@@ -216,7 +241,6 @@ unsafe fn step_view_state(
             owner != 0 && ptr_ok(flag_ptr) && (flag_ptr as *const u8).read_unaligned() != 0
         };
 
-        let mode = mode_ptr.read_unaligned();
         let suspended_fp = suspended_fp_ptr.read();
         let gameplay_dominant = (ops.is_gameplay_dominant)();
 
@@ -277,6 +301,7 @@ unsafe fn step_view_state(
 }
 
 unsafe extern "C" fn view_state_pre_toggle_entered(regs: *mut Regs) {
+    // SAFETY: call-hook thunk passes a valid pointer to saved registers on the active stack.
     let regs = unsafe { &mut *regs };
     let Some(rt) = VS_RT.get() else {
         return;
@@ -292,19 +317,21 @@ unsafe extern "C" fn view_state_pre_toggle_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, vs)) = VS_CALLS.with(|c| c.borrow_mut().pop()) else {
         std::process::abort();
     };
+    // SAFETY: `after_stub` passes a valid stack slot pointer for the saved return address.
     unsafe { *slot = ret };
     let Some(rt) = VS_RT.get() else {
         return;
     };
-    const OPS: ViewStateOps = ViewStateOps {
-        set_view_mode: title_set_view_mode,
-        get_pref_dist: title_get_pref_dist,
-        apply_dist_mode: title_apply_dist_mode,
-        update_presets: title_update_presets,
-        is_gameplay_dominant: title_is_gameplay_dominant,
-        native_fp_pressed: title_native_fp_pressed,
-    };
-    unsafe { step_view_state(vs as *mut u8, &rt.layout, &OPS, &ON, &APPLIED) };
+    // SAFETY: `vs` was captured from `rcx` on entry to the prechecked `view_state` method.
+    unsafe {
+        step_view_state(
+            vs as *mut u8,
+            &rt.layout,
+            &TITLE_VIEW_STATE_OPS,
+            &ON,
+            &APPLIED,
+        );
+    }
 }
 
 fn should_inject_native_fp_prompt(mgr: u64, existing_hash: u32, ctx: u64) -> bool {
@@ -315,10 +342,13 @@ unsafe extern "C" fn register_prompt_entered(regs: *mut Regs) {
     let Some(rt) = VS_RT.get() else {
         return;
     };
+    // SAFETY: call-hook thunk passes a valid pointer to saved registers on the active stack.
     let r = unsafe { &*regs };
     if !should_inject_native_fp_prompt(r.rcx, r.rdx as u32, r.r8) {
         return;
     }
+    // SAFETY: `rt.register_prompt` is the prechecked prompt registration function and `rcx`/`r8`
+    // are the caller's live prompt manager and context pointers.
     unsafe {
         std::mem::transmute::<usize, extern "C" fn(u64, u32, u64) -> u64>(rt.register_prompt)(
             r.rcx,
@@ -343,6 +373,7 @@ pub unsafe fn precheck_view_state(base: usize, p: &NativeFirstPersonHooks) -> Re
         ));
     }
     let patch_site = base + p.native_prompt_allow_patch;
+    // SAFETY: caller guarantees `base` points to the mapped title image.
     let found = unsafe { std::slice::from_raw_parts(patch_site as *const u8, PATCH_AT.len()) };
     if found != PATCH_AT && found != PATCH_TO {
         return Err(format!(
@@ -399,42 +430,32 @@ pub fn prepare_view_state(base: usize, p: &NativeFirstPersonHooks) -> Result<(),
 pub unsafe fn install_view_state_hooks(base: usize, p: &NativeFirstPersonHooks) -> bool {
     let site = base + p.view_state_pre_toggle_call;
     let target = base + p.view_state_pre_toggle_target;
-    if unsafe { callhook::redirect_call(site, target, view_state_pre_toggle_entered) }.is_err() {
-        return false;
-    }
-
     let patch_site = base + p.native_prompt_allow_patch;
-    let found = unsafe { std::slice::from_raw_parts(patch_site as *const u8, PATCH_AT.len()) };
-    if found != PATCH_TO
-        && unsafe { callhook::patch_bytes(patch_site, PATCH_AT, PATCH_TO) }.is_err()
-    {
-        return false;
-    }
-
-    if unsafe {
-        callhook::redirect_call(
+    // SAFETY: caller prechecked every hook/patch site and paused all other threads.
+    unsafe {
+        if callhook::redirect_call(site, target, view_state_pre_toggle_entered).is_err() {
+            return false;
+        }
+        let found = std::slice::from_raw_parts(patch_site as *const u8, PATCH_AT.len());
+        if found != PATCH_TO && callhook::patch_bytes(patch_site, PATCH_AT, PATCH_TO).is_err() {
+            return false;
+        }
+        if callhook::redirect_call(
             base + p.register_prompt_call,
             base + p.register_prompt_target,
             register_prompt_entered,
         )
-    }
-    .is_err()
-    {
-        return false;
-    }
-
-    if unsafe {
+        .is_err()
+        {
+            return false;
+        }
         callhook::redirect_call(
             base + p.cam_postfx_start_call,
             base + p.cam_postfx_start_target,
             cam_postfx_start_entered,
         )
+        .is_ok()
     }
-    .is_err()
-    {
-        return false;
-    }
-    true
 }
 
 #[cfg(test)]
@@ -454,11 +475,12 @@ mod tests {
 
     unsafe fn mock_set_view_mode(vs: *mut u8, mode: u32) {
         MOCK_SET_CALLS.with(|c| c.borrow_mut().push(mode));
+        // SAFETY: tests allocate a 0x100-byte `vs` buffer covering `mode_at`.
         unsafe {
             vs.add(HOOKS.view_state_layout.mode_at)
                 .cast::<u32>()
-                .write(mode)
-        };
+                .write_unaligned(mode);
+        }
     }
 
     unsafe fn mock_get_pref_dist(_vs: *mut u8) -> u32 {
@@ -499,6 +521,19 @@ mod tests {
         MOCK_PRESET_CALLS.with(|c| c.set(0));
     }
 
+    fn run_mock_step(vs: &mut [u8; 0x100], on_flag: &AtomicBool, applied_flag: &AtomicBool) {
+        // SAFETY: `vs` is a valid 0x100-byte mock view-state buffer matching `HOOKS.view_state_layout`.
+        unsafe {
+            step_view_state(
+                vs.as_mut_ptr(),
+                &HOOKS.view_state_layout,
+                &MOCK_OPS,
+                on_flag,
+                applied_flag,
+            );
+        }
+    }
+
     #[test]
     fn native_prompt_toggle_and_restore_cycle() {
         reset_mocks();
@@ -508,30 +543,14 @@ mod tests {
 
         // User presses native FP prompt in third-person -> marks ON & APPLIED.
         MOCK_PRESSED.with(|c| c.set(true));
-        unsafe {
-            step_view_state(
-                vs.as_mut_ptr(),
-                &HOOKS.view_state_layout,
-                &MOCK_OPS,
-                &on_flag,
-                &applied_flag,
-            )
-        };
+        run_mock_step(&mut vs, &on_flag, &applied_flag);
         assert!(on_flag.load(Ordering::Acquire));
         assert!(applied_flag.load(Ordering::Acquire));
         assert!(MOCK_SET_CALLS.with(|c| c.borrow().is_empty()));
 
         // Next tick with prompt no longer pressed and game still in 3P -> forces 1P.
         MOCK_PRESSED.with(|c| c.set(false));
-        unsafe {
-            step_view_state(
-                vs.as_mut_ptr(),
-                &HOOKS.view_state_layout,
-                &MOCK_OPS,
-                &on_flag,
-                &applied_flag,
-            )
-        };
+        run_mock_step(&mut vs, &on_flag, &applied_flag);
         assert_eq!(
             MOCK_SET_CALLS.with(|c| c.borrow().clone()),
             vec![FIRST_PERSON]
@@ -544,15 +563,7 @@ mod tests {
         on_flag.store(false, Ordering::Release);
         vs[HOOKS.view_state_layout.use_pref_dist_at] = 1;
         MOCK_PREF_DIST.with(|c| c.set(0));
-        unsafe {
-            step_view_state(
-                vs.as_mut_ptr(),
-                &HOOKS.view_state_layout,
-                &MOCK_OPS,
-                &on_flag,
-                &applied_flag,
-            )
-        };
+        run_mock_step(&mut vs, &on_flag, &applied_flag);
         assert!(!applied_flag.load(Ordering::Acquire));
         assert_eq!(
             MOCK_SET_CALLS.with(|c| c.borrow().clone()),
@@ -629,29 +640,13 @@ mod tests {
         // Prompt pressed while director_override != 0 is ignored.
         vs[HOOKS.view_state_layout.director_override_at] = 1;
         MOCK_PRESSED.with(|c| c.set(true));
-        unsafe {
-            step_view_state(
-                vs.as_mut_ptr(),
-                &HOOKS.view_state_layout,
-                &MOCK_OPS,
-                &on_flag,
-                &applied_flag,
-            )
-        };
+        run_mock_step(&mut vs, &on_flag, &applied_flag);
         assert!(!on_flag.load(Ordering::Acquire));
 
         // Prompt pressed while ped_forbids_fp != 0 in 3P is blocked for entry.
         vs[HOOKS.view_state_layout.director_override_at] = 0;
         vs[HOOKS.view_state_layout.ped_forbids_fp_at] = 1;
-        unsafe {
-            step_view_state(
-                vs.as_mut_ptr(),
-                &HOOKS.view_state_layout,
-                &MOCK_OPS,
-                &on_flag,
-                &applied_flag,
-            )
-        };
+        run_mock_step(&mut vs, &on_flag, &applied_flag);
         assert!(!on_flag.load(Ordering::Acquire));
 
         // When ON=true but suppressed (e.g. suspended_fp != 0), 1P is not forced mid-suppression.
@@ -659,15 +654,7 @@ mod tests {
         vs[HOOKS.view_state_layout.ped_forbids_fp_at] = 0;
         vs[HOOKS.view_state_layout.suspended_fp_at] = 1;
         on_flag.store(true, Ordering::Release);
-        unsafe {
-            step_view_state(
-                vs.as_mut_ptr(),
-                &HOOKS.view_state_layout,
-                &MOCK_OPS,
-                &on_flag,
-                &applied_flag,
-            )
-        };
+        run_mock_step(&mut vs, &on_flag, &applied_flag);
         assert!(MOCK_SET_CALLS.with(|c| c.borrow().is_empty()));
     }
 }
