@@ -1,7 +1,7 @@
 //! VISE plugin entry (ABI 1.x). Hooks install on script tick once `target_image` is ready.
 
 use std::ffi::{c_void, CString};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -485,6 +485,9 @@ static PAUSE_PAGE: Mutex<PausePageState> = Mutex::new(PausePageState::new());
 static PAD_POLLER: Mutex<GamepadPoller> = Mutex::new(GamepadPoller::new());
 static KEY_POLLER: Mutex<KeyboardPoller> = Mutex::new(KeyboardPoller::new());
 static MOUSE_TRACKER: Mutex<MouseTracker> = Mutex::new(MouseTracker::new());
+static CACHED_HOST: AtomicUsize = AtomicUsize::new(0);
+static CACHED_INVOKE_NATIVE: AtomicUsize = AtomicUsize::new(0);
+static PAUSE_ENTRY_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -643,15 +646,25 @@ fn board_target_y_in(
             e.height_px = height_px;
         }
     }
-    let mut active: Vec<ToastBoardEntry> = board
-        .entries
-        .iter()
-        .copied()
-        .filter(|e| e.active != 0)
-        .collect();
-    active.sort_by_key(|e| (e.priority, e.started_ms, e.owner_key));
+    let mut active = [ToastBoardEntry {
+        active: 0,
+        priority: 0,
+        owner_key: 0,
+        started_ms: 0,
+        heartbeat_ms: 0,
+        height_px: 0.0,
+        _pad: 0,
+    }; MAX_VISIBLE_TOASTS];
+    let mut count = 0usize;
+    for &e in &board.entries {
+        if e.active != 0 && count < MAX_VISIBLE_TOASTS {
+            active[count] = e;
+            count += 1;
+        }
+    }
+    active[..count].sort_by_key(|e| (e.priority, e.started_ms, e.owner_key));
     let mut y = base_y;
-    for e in active {
+    for e in &active[..count] {
         if e.owner_key == owner_key {
             break;
         }
@@ -1045,6 +1058,7 @@ fn release_pause_page_to_host() {
 }
 
 fn close_pause_page_now() {
+    fov_sync::flush_pending_ini_if_due(true);
     PAUSE_PAGE_OPEN.store(false, Ordering::Release);
     PAUSE_PAGE_VISIBLE.store(false, Ordering::Release);
     *PAUSE_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = PauseAnim::Hidden;
@@ -1054,6 +1068,10 @@ fn close_pause_page_now() {
 fn sync_pause_entry_registration() {
     fov_sync::poll_if_due();
     let want_entry = fov_sync::pause_menu_enabled();
+    let is_registered = PAUSE_ENTRY_REGISTERED.load(Ordering::Acquire);
+    if want_entry == is_registered || (want_entry && !HUD_ACTIVE.load(Ordering::Acquire)) {
+        return;
+    }
     let Some(lock) = SESSION.get() else {
         return;
     };
@@ -1069,9 +1087,11 @@ fn sync_pause_entry_registration() {
                 let _ = unsafe { unreg((*host).ctx, entry) };
             }
         }
+        PAUSE_ENTRY_REGISTERED.store(false, Ordering::Release);
         return;
     }
     if session.pause_entry.is_some() || session.hud.is_none() {
+        PAUSE_ENTRY_REGISTERED.store(session.pause_entry.is_some(), Ordering::Release);
         return;
     }
     let host = session.host as *const ViseHostHeader;
@@ -1098,6 +1118,7 @@ fn sync_pause_entry_registration() {
         && pause_handle.id != 0
     {
         session.pause_entry = Some(pause_handle);
+        PAUSE_ENTRY_REGISTERED.store(true, Ordering::Release);
     }
 }
 
@@ -2118,6 +2139,8 @@ fn advance_open_pause_page(layout: &PausePageLayout) -> (PausePageState, f32, f3
         }
         (snapshot, should_close, back_hovered)
     };
+
+    fov_sync::flush_pending_ini_if_due(should_close);
 
     if should_close {
         // Keep PAUSE_PAGE_VISIBLE true and hold pause-page ownership until fade-out finishes
@@ -3571,18 +3594,14 @@ fn maybe_show_update_hint(dt: f64) {
 }
 
 fn update_vehicle_state() {
-    let (host, invoke_native) = {
-        let guard = SESSION
-            .get()
-            .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
-        let Some(session) = guard.as_ref().and_then(|g| g.as_ref()) else {
-            return;
-        };
-        (session.host as *const ViseHostHeader, session.invoke_native)
-    };
-    let Some(invoke) = invoke_native else {
+    let host_addr = CACHED_HOST.load(Ordering::Acquire);
+    let invoke_addr = CACHED_INVOKE_NATIVE.load(Ordering::Acquire);
+    if host_addr == 0 || invoke_addr == 0 {
         return;
-    };
+    }
+    let host = host_addr as *const ViseHostHeader;
+    // SAFETY: `invoke_addr` was stored directly from a valid `ViseInvokeNativeFn` in `vise_plugin_init`.
+    let invoke = unsafe { std::mem::transmute::<usize, ViseInvokeNativeFn>(invoke_addr) };
     let mut ped_ctx = ViseNativeCtx {
         size: size_of::<ViseNativeCtx>() as u32,
         arg_count: 0,
@@ -3767,6 +3786,9 @@ pub unsafe extern "C" fn vise_plugin_init(
     let target_image = host_ptr::<ViseTargetImageFn>(host, 96);
     let set_pause_page_active = host_ptr::<ViseSetPausePageActiveFn>(host, 200);
     let return_to_pause_entry = host_ptr::<ViseReturnToPauseEntryFn>(host, 208);
+    CACHED_HOST.store(host as usize, Ordering::Release);
+    CACHED_INVOKE_NATIVE.store(invoke_native.map_or(0, |f| f as usize), Ordering::Release);
+    PAUSE_ENTRY_REGISTERED.store(false, Ordering::Release);
     // SAFETY: `host` is a valid VISE host table pointer for ABI 1.x.
     let (hud, key) = unsafe { register_optional_callbacks(host) };
     let pause_entry = None;
@@ -3821,6 +3843,10 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
         *guard = Some(session);
         return;
     }
+    fov_sync::flush_pending_ini_if_due(true);
+    CACHED_HOST.store(0, Ordering::Release);
+    CACHED_INVOKE_NATIVE.store(0, Ordering::Release);
+    PAUSE_ENTRY_REGISTERED.store(false, Ordering::Release);
     let was_page_visible = PAUSE_PAGE_VISIBLE.swap(false, Ordering::AcqRel);
     PAUSE_PAGE_OPEN.store(false, Ordering::Release);
     INPUT_DEVICE_INIT.store(false, Ordering::Release);

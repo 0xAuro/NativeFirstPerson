@@ -235,11 +235,11 @@ impl PausePageState {
 
     pub fn flush_to_config(&mut self) {
         if self.dirty_unlock_cap {
-            fov_sync::set_unlock_fov_cap(self.unlock_fov_cap);
+            fov_sync::set_unlock_fov_cap_live(self.unlock_fov_cap);
             self.dirty_unlock_cap = false;
         }
         if self.dirty_fov {
-            fov_sync::set_fov_slots(
+            fov_sync::set_fov_slots_live(
                 self.foot_slot,
                 self.vehicle_slot,
                 self.third_person_slot,
@@ -248,7 +248,7 @@ impl PausePageState {
             self.dirty_fov = false;
         }
         if self.dirty_updates {
-            fov_sync::set_check_updates(self.check_updates);
+            fov_sync::set_check_updates_live(self.check_updates);
             self.dirty_updates = false;
         }
     }
@@ -583,12 +583,24 @@ fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
     })
 }
 
+static WINMM_NEXT_PROBE_MS: [AtomicI64; 4] = [
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+];
+
 fn poll_winmm_mask() -> u16 {
     let Some(joy_get_pos_ex) = resolve_joy_get_pos_ex() else {
         return 0;
     };
+    let now_ms = xinput_now_ms();
     let mut mask = 0u16;
     for idx in 0..4u32 {
+        let next = WINMM_NEXT_PROBE_MS[idx as usize].load(Ordering::Relaxed);
+        if !should_probe_xinput_slot(now_ms, next) {
+            continue;
+        }
         let mut info = JoyInfoEx {
             dw_size: size_of::<JoyInfoEx>() as u32,
             dw_flags: 0x00FF,
@@ -596,8 +608,13 @@ fn poll_winmm_mask() -> u16 {
         };
         // SAFETY: `info.dw_size` equals `size_of::<JoyInfoEx>()` as required by `joyGetPosEx`.
         if unsafe { joy_get_pos_ex(idx, &raw mut info) } != 0 {
+            WINMM_NEXT_PROBE_MS[idx as usize].store(
+                now_ms.saturating_add(XINPUT_EMPTY_RETRY_MS),
+                Ordering::Relaxed,
+            );
             continue;
         }
+        WINMM_NEXT_PROBE_MS[idx as usize].store(0, Ordering::Relaxed);
         if info.dw_ypos < 18_000 {
             mask |= PAD_UP;
         } else if info.dw_ypos > 47_500 {
