@@ -20,6 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      lint_config: ${{ steps.filter.outputs.lint_config }}
+      deps: ${{ steps.filter.outputs.deps }}
       scripts: ${{ steps.filter.outputs.scripts }}
     steps:
       - name: Checkout
@@ -34,27 +36,53 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT" != "pull_request" ]]; then
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          run_all() {
             echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "lint_config=true" >> "$GITHUB_OUTPUT"
+            echo "deps=true" >> "$GITHUB_OUTPUT"
             echo "scripts=true" >> "$GITHUB_OUTPUT"
+            echo "Running all jobs (event=${EVENT})"
             exit 0
+          }
+          if [[ "$EVENT" == "pull_request" ]]; then
+            CHECK_A="$BASE_SHA"
+            CHECK_B="$HEAD_SHA"
+            RANGE="${BASE_SHA}...${HEAD_SHA}"
+          elif [[ "$EVENT" == "push" && -n "$BEFORE_SHA" && "$BEFORE_SHA" != "$ZERO_SHA" && -n "$AFTER_SHA" ]]; then
+            CHECK_A="$BEFORE_SHA"
+            CHECK_B="$AFTER_SHA"
+            RANGE="${BEFORE_SHA}..${AFTER_SHA}"
+          else
+            run_all
           fi
-          RANGE="${BASE_SHA}...${HEAD_SHA}"
-          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-            echo "scripts=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          if ! git cat-file -e "${CHECK_A}^{commit}" 2>/dev/null || ! git cat-file -e "${CHECK_B}^{commit}" 2>/dev/null; then
+            run_all
           fi
           CHANGED="$(git -c core.quotepath=false diff --name-only "$RANGE" || true)"
           CODE=false
+          LINT_CONFIG=false
+          DEPS=false
           SCRIPTS=false
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|rustfmt.toml|clippy.toml|deny.toml|.cargo/*|scripts/*|.github/workflows/ci.yml)
+              src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|.cargo/*|.github/workflows/ci.yml)
                 CODE=true
+                ;;
+            esac
+            case "$path" in
+              rustfmt.toml|clippy.toml)
+                LINT_CONFIG=true
+                ;;
+            esac
+            case "$path" in
+              Cargo.toml|Cargo.lock|deny.toml|.github/workflows/ci.yml)
+                DEPS=true
                 ;;
             esac
             case "$path" in
@@ -64,8 +92,10 @@ jobs:
             esac
           done <<< "$CHANGED"
           echo "code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "lint_config=${LINT_CONFIG}" >> "$GITHUB_OUTPUT"
+          echo "deps=${DEPS}" >> "$GITHUB_OUTPUT"
           echo "scripts=${SCRIPTS}" >> "$GITHUB_OUTPUT"
-          echo "Detected code=${CODE}, scripts=${SCRIPTS}"
+          echo "Detected code=${CODE}, lint_config=${LINT_CONFIG}, deps=${DEPS}, scripts=${SCRIPTS}"
 
   scripts:
     name: Test release scripts
@@ -144,7 +174,7 @@ jobs:
   ci:
     name: CI
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.lint_config == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -168,7 +198,7 @@ jobs:
   deny:
     name: Cargo Deny
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.deps == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
