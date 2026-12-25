@@ -40,18 +40,30 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT" != "pull_request" ]]; then
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          run_all() {
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "actions=true" >> "$GITHUB_OUTPUT"
+            echo "Running all CodeQL jobs (event=${EVENT})"
             exit 0
+          }
+          if [[ "$EVENT" == "pull_request" ]]; then
+            CHECK_A="$BASE_SHA"
+            CHECK_B="$HEAD_SHA"
+            RANGE="${BASE_SHA}...${HEAD_SHA}"
+          elif [[ "$EVENT" == "push" && -n "$BEFORE_SHA" && "$BEFORE_SHA" != "$ZERO_SHA" && -n "$AFTER_SHA" ]]; then
+            CHECK_A="$BEFORE_SHA"
+            CHECK_B="$AFTER_SHA"
+            RANGE="${BEFORE_SHA}..${AFTER_SHA}"
+          else
+            run_all
           fi
-          RANGE="${BASE_SHA}...${HEAD_SHA}"
-          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-            echo "actions=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          if ! git cat-file -e "${CHECK_A}^{commit}" 2>/dev/null || ! git cat-file -e "${CHECK_B}^{commit}" 2>/dev/null; then
+            run_all
           fi
           CHANGED="$(git -c core.quotepath=false diff --name-only "$RANGE" || true)"
           CODE=false
