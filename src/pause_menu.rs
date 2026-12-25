@@ -47,6 +47,10 @@ pub enum MenuAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "holds pause-page UI open/dirty/toggle flags"
+)]
 pub struct PausePageState {
     pub open: bool,
     pub selected: usize,
@@ -147,6 +151,25 @@ impl PausePageState {
         MenuRow::from_index(self.selected)
     }
 
+    fn adjust_selected_fov(&mut self, dir: i8, step: u8, max_fov: u8) {
+        let slot = match self.selected_row() {
+            MenuRow::OnFootFov => &mut self.foot_slot,
+            MenuRow::InVehicleFov => &mut self.vehicle_slot,
+            MenuRow::ThirdPersonFov => &mut self.third_person_slot,
+            MenuRow::ThirdPersonVehicleFov => &mut self.third_person_vehicle_slot,
+            _ => return,
+        };
+        let next = if dir < 0 {
+            step_slot_down(*slot, step)
+        } else {
+            step_slot_up(*slot, step, max_fov)
+        };
+        if next != *slot {
+            *slot = next;
+            self.dirty_fov = true;
+        }
+    }
+
     pub fn apply(&mut self, action: MenuAction) {
         if !self.open {
             return;
@@ -159,78 +182,27 @@ impl PausePageState {
             MenuAction::Down => {
                 self.selected = (self.selected + 1) % MenuRow::COUNT;
             }
-            MenuAction::Left(step) => match self.selected_row() {
-                MenuRow::OnFootFov => {
-                    let next = step_slot_down(self.foot_slot, step);
-                    if next != self.foot_slot {
-                        self.foot_slot = next;
-                        self.dirty_fov = true;
+            MenuAction::Left(step) | MenuAction::Right(step) => {
+                let dir = if matches!(action, MenuAction::Left(_)) {
+                    -1
+                } else {
+                    1
+                };
+                match self.selected_row() {
+                    MenuRow::OnFootFov
+                    | MenuRow::InVehicleFov
+                    | MenuRow::ThirdPersonFov
+                    | MenuRow::ThirdPersonVehicleFov => {
+                        self.adjust_selected_fov(dir, step, max_fov);
                     }
-                }
-                MenuRow::InVehicleFov => {
-                    let next = step_slot_down(self.vehicle_slot, step);
-                    if next != self.vehicle_slot {
-                        self.vehicle_slot = next;
-                        self.dirty_fov = true;
+                    MenuRow::UnlockFovCap => self.toggle_unlock_cap(),
+                    MenuRow::UpdateAlerts => {
+                        self.check_updates = !self.check_updates;
+                        self.dirty_updates = true;
                     }
+                    MenuRow::ResetDefaults => {}
                 }
-                MenuRow::ThirdPersonFov => {
-                    let next = step_slot_down(self.third_person_slot, step);
-                    if next != self.third_person_slot {
-                        self.third_person_slot = next;
-                        self.dirty_fov = true;
-                    }
-                }
-                MenuRow::ThirdPersonVehicleFov => {
-                    let next = step_slot_down(self.third_person_vehicle_slot, step);
-                    if next != self.third_person_vehicle_slot {
-                        self.third_person_vehicle_slot = next;
-                        self.dirty_fov = true;
-                    }
-                }
-                MenuRow::UnlockFovCap => self.toggle_unlock_cap(),
-                MenuRow::UpdateAlerts => {
-                    self.check_updates = !self.check_updates;
-                    self.dirty_updates = true;
-                }
-                MenuRow::ResetDefaults => {}
-            },
-            MenuAction::Right(step) => match self.selected_row() {
-                MenuRow::OnFootFov => {
-                    let next = step_slot_up(self.foot_slot, step, max_fov);
-                    if next != self.foot_slot {
-                        self.foot_slot = next;
-                        self.dirty_fov = true;
-                    }
-                }
-                MenuRow::InVehicleFov => {
-                    let next = step_slot_up(self.vehicle_slot, step, max_fov);
-                    if next != self.vehicle_slot {
-                        self.vehicle_slot = next;
-                        self.dirty_fov = true;
-                    }
-                }
-                MenuRow::ThirdPersonFov => {
-                    let next = step_slot_up(self.third_person_slot, step, max_fov);
-                    if next != self.third_person_slot {
-                        self.third_person_slot = next;
-                        self.dirty_fov = true;
-                    }
-                }
-                MenuRow::ThirdPersonVehicleFov => {
-                    let next = step_slot_up(self.third_person_vehicle_slot, step, max_fov);
-                    if next != self.third_person_vehicle_slot {
-                        self.third_person_vehicle_slot = next;
-                        self.dirty_fov = true;
-                    }
-                }
-                MenuRow::UnlockFovCap => self.toggle_unlock_cap(),
-                MenuRow::UpdateAlerts => {
-                    self.check_updates = !self.check_updates;
-                    self.dirty_updates = true;
-                }
-                MenuRow::ResetDefaults => {}
-            },
+            }
             MenuAction::Accept => match self.selected_row() {
                 MenuRow::UnlockFovCap => self.toggle_unlock_cap(),
                 MenuRow::UpdateAlerts => {
@@ -375,10 +347,11 @@ pub fn is_current_process_foreground() -> bool {
     };
 
     let mut win_pid = 0u32;
+    // SAFETY: queries foreground window PID against current process ID without taking ownership.
     unsafe {
         let fg = GetForegroundWindow();
         !fg.is_null()
-            && GetWindowThreadProcessId(fg, &mut win_pid) != 0
+            && GetWindowThreadProcessId(fg, &raw mut win_pid) != 0
             && win_pid == GetCurrentProcessId()
     }
 }
@@ -444,23 +417,26 @@ impl KeyboardPoller {
         if !is_current_process_foreground() {
             return (0, 0, false);
         }
-        let mut mask = 0u16;
-        for (i, &vk) in POLLED_VKS.iter().enumerate() {
-            if unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 } {
-                mask |= 1u16 << i;
+        // SAFETY: `GetAsyncKeyState` only reads instantaneous virtual-key state.
+        unsafe {
+            let mut mask = 0u16;
+            for (i, &vk) in POLLED_VKS.iter().enumerate() {
+                if (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 {
+                    mask |= 1u16 << i;
+                }
             }
+            let mut mods = 0u32;
+            if (GetAsyncKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000) != 0 {
+                mods |= KEY_MOD_SHIFT;
+            }
+            if (GetAsyncKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0 {
+                mods |= KEY_MOD_CTRL;
+            }
+            if (GetAsyncKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0 {
+                mods |= KEY_MOD_ALT;
+            }
+            (mask, mods, true)
         }
-        let mut mods = 0u32;
-        if unsafe { (GetAsyncKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000) != 0 } {
-            mods |= KEY_MOD_SHIFT;
-        }
-        if unsafe { (GetAsyncKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0 } {
-            mods |= KEY_MOD_CTRL;
-        }
-        if unsafe { (GetAsyncKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0 } {
-            mods |= KEY_MOD_ALT;
-        }
-        (mask, mods, true)
     }
 
     pub fn reset_on_open(&mut self) {
@@ -532,31 +508,39 @@ fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
         use windows_sys::Win32::System::LibraryLoader::{
             GetModuleHandleA, GetProcAddress, LoadLibraryA,
         };
-        for dll in [
-            b"xinput1_4.dll\0".as_slice(),
-            b"C:\\Windows\\System32\\xinput1_4.dll\0".as_slice(),
-            b"xinput1_3.dll\0".as_slice(),
-            b"xinput9_1_0.dll\0".as_slice(),
-        ] {
-            let mut h = unsafe { GetModuleHandleA(dll.as_ptr()) };
-            if h.is_null() {
-                h = unsafe { LoadLibraryA(dll.as_ptr()) };
+        // SAFETY: resolves standard `XInputGetState` export from Windows XInput DLLs.
+        unsafe {
+            for dll in [
+                b"xinput1_4.dll\0".as_slice(),
+                b"C:\\Windows\\System32\\xinput1_4.dll\0".as_slice(),
+                b"xinput1_3.dll\0".as_slice(),
+                b"xinput9_1_0.dll\0".as_slice(),
+            ] {
+                let mut h = GetModuleHandleA(dll.as_ptr());
+                if h.is_null() {
+                    h = LoadLibraryA(dll.as_ptr());
+                }
+                if h.is_null() {
+                    continue;
+                }
+                if let Some(f) = GetProcAddress(h, c"XInputGetState".as_ptr().cast()) {
+                    return Some(std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        XInputGetStateFn,
+                    >(f));
+                }
             }
-            if h.is_null() {
-                continue;
-            }
-            if let Some(f) = unsafe { GetProcAddress(h, c"XInputGetState".as_ptr().cast()) } {
-                return Some(unsafe {
-                    std::mem::transmute::<unsafe extern "system" fn() -> isize, XInputGetStateFn>(f)
-                });
-            }
+            None
         }
-        None
     })
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "matches Win32 JOYINFOEX C ABI field names"
+)]
 struct JoyInfoEx {
     dw_size: u32,
     dw_flags: u32,
@@ -577,22 +561,25 @@ type JoyGetPosExFn = unsafe extern "system" fn(u32, *mut JoyInfoEx) -> u32;
 
 fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
     static FN: OnceLock<Option<JoyGetPosExFn>> = OnceLock::new();
-    *FN.get_or_init(|| unsafe {
+    *FN.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{
             GetModuleHandleA, GetProcAddress, LoadLibraryA,
         };
-        let mut h = GetModuleHandleA(c"winmm.dll".as_ptr().cast());
-        if h.is_null() {
-            h = LoadLibraryA(c"winmm.dll".as_ptr().cast());
+        // SAFETY: resolves `joyGetPosEx` from `winmm.dll`; its ABI matches `JoyGetPosExFn`.
+        unsafe {
+            let mut h = GetModuleHandleA(c"winmm.dll".as_ptr().cast());
+            if h.is_null() {
+                h = LoadLibraryA(c"winmm.dll".as_ptr().cast());
+            }
+            if h.is_null() {
+                return None;
+            }
+            let p = GetProcAddress(h, c"joyGetPosEx".as_ptr().cast())?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                JoyGetPosExFn,
+            >(p))
         }
-        if h.is_null() {
-            return None;
-        }
-        let p = GetProcAddress(h, c"joyGetPosEx".as_ptr().cast())?;
-        Some(std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            JoyGetPosExFn,
-        >(p))
     })
 }
 
@@ -603,11 +590,12 @@ fn poll_winmm_mask() -> u16 {
     let mut mask = 0u16;
     for idx in 0..4u32 {
         let mut info = JoyInfoEx {
-            dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
+            dw_size: size_of::<JoyInfoEx>() as u32,
             dw_flags: 0x00FF,
             ..Default::default()
         };
-        if unsafe { joy_get_pos_ex(idx, &mut info) } != 0 {
+        // SAFETY: `info.dw_size` equals `size_of::<JoyInfoEx>()` as required by `joyGetPosEx`.
+        if unsafe { joy_get_pos_ex(idx, &raw mut info) } != 0 {
             continue;
         }
         if info.dw_ypos < 18_000 {
@@ -687,7 +675,7 @@ impl GamepadKind {
 static LAST_GAMEPAD_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 pub fn last_gamepad_kind() -> GamepadKind {
-    GamepadKind::from_u8(LAST_GAMEPAD_KIND.load(std::sync::atomic::Ordering::Relaxed))
+    GamepadKind::from_u8(LAST_GAMEPAD_KIND.load(Ordering::Relaxed))
 }
 
 #[derive(Clone, Copy)]
@@ -710,11 +698,12 @@ fn resolve_sdl3_pad_api() -> Option<Sdl3PadApi> {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let h = unsafe { GetModuleHandleW(wide.as_ptr()) };
-        if h.is_null() {
-            return None;
-        }
+        // SAFETY: resolves standard SDL3 gamepad exports from already-loaded `SDL3.dll`.
         unsafe {
+            let h = GetModuleHandleW(wide.as_ptr());
+            if h.is_null() {
+                return None;
+            }
             let p_get_gamepads = GetProcAddress(h, c"SDL_GetGamepads".as_ptr().cast())?;
             let p_from_id = GetProcAddress(h, c"SDL_GetGamepadFromID".as_ptr().cast())?;
             let p_open = GetProcAddress(h, c"SDL_OpenGamepad".as_ptr().cast())?;
@@ -768,27 +757,29 @@ fn poll_sdl3_mask() -> (u16, bool) {
         return (0, false);
     };
     let mut count = 0i32;
-    let ids = unsafe { (api.get_gamepads)(&mut count) };
-    if ids.is_null() || count <= 0 {
-        if !ids.is_null() {
-            unsafe { (api.sdl_free)(ids.cast::<c_void>()) };
-        }
-        return (0, false);
-    }
-    let slice = unsafe { std::slice::from_raw_parts(ids, count as usize) };
-    let mut mask = 0u16;
-    for (idx, &id) in slice.iter().enumerate() {
-        let existing = unsafe { (api.get_gamepad_from_id)(id) };
-        let (pad, owned) = if !existing.is_null() {
-            (existing, false)
-        } else {
-            let opened = unsafe { (api.open_gamepad)(id) };
-            if opened.is_null() {
-                continue;
+    // SAFETY: `SDL_GetGamepads` returns an SDL-owned `u32` slice of length `count` freed via
+    // `sdl_free` below; every opened gamepad handle is closed before returning.
+    unsafe {
+        let ids = (api.get_gamepads)(&raw mut count);
+        if ids.is_null() || count <= 0 {
+            if !ids.is_null() {
+                (api.sdl_free)(ids.cast::<c_void>());
             }
-            (opened, true)
-        };
-        unsafe {
+            return (0, false);
+        }
+        let slice = std::slice::from_raw_parts(ids, count as usize);
+        let mut mask = 0u16;
+        for (idx, &id) in slice.iter().enumerate() {
+            let existing = (api.get_gamepad_from_id)(id);
+            let (pad, owned) = if existing.is_null() {
+                let opened = (api.open_gamepad)(id);
+                if opened.is_null() {
+                    continue;
+                }
+                (opened, true)
+            } else {
+                (existing, false)
+            };
             let mut pad_mask = 0u16;
             // SDL3 SDL_GamepadButton values:
             // 0=SOUTH, 1=EAST, 9=LEFT_SHOULDER, 10=RIGHT_SHOULDER,
@@ -833,7 +824,7 @@ fn poll_sdl3_mask() -> (u16, bool) {
             if let Some(get_type) = api.get_type {
                 if pad_mask != 0 || idx == 0 {
                     let kind = GamepadKind::from_sdl_type(get_type(pad));
-                    LAST_GAMEPAD_KIND.store(kind as u8, std::sync::atomic::Ordering::Relaxed);
+                    LAST_GAMEPAD_KIND.store(kind as u8, Ordering::Relaxed);
                 }
             }
             mask |= pad_mask;
@@ -841,9 +832,9 @@ fn poll_sdl3_mask() -> (u16, bool) {
                 (api.close_gamepad)(pad);
             }
         }
+        (api.sdl_free)(ids.cast::<c_void>());
+        (mask, true)
     }
-    unsafe { (api.sdl_free)(ids.cast::<c_void>()) };
-    (mask, true)
 }
 
 const XINPUT_EMPTY_RETRY_MS: i64 = 2_000;
@@ -876,7 +867,8 @@ fn poll_xinput_mask() -> (u16, bool) {
             continue;
         }
         let mut st = XInputState::default();
-        if unsafe { get_state(user, &mut st) } != 0 {
+        // SAFETY: `st` is a valid stack `XInputState` matching the `XInputGetState` ABI.
+        if unsafe { get_state(user, &raw mut st) } != 0 {
             XINPUT_NEXT_PROBE_MS[user as usize].store(
                 now_ms.saturating_add(XINPUT_EMPTY_RETRY_MS),
                 Ordering::Relaxed,
@@ -924,6 +916,7 @@ pub fn detect_opening_device_is_gamepad(already_initialized: bool) -> Option<boo
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 
     if is_current_process_foreground() {
+        // SAFETY: `GetAsyncKeyState` only reads instantaneous virtual-key state.
         let kb_or_mouse_held = unsafe {
             (GetAsyncKeyState(0x0D) as u16 & 0x8000) != 0
                 || (GetAsyncKeyState(0x20) as u16 & 0x8000) != 0
@@ -952,14 +945,15 @@ pub fn detect_opening_device_is_gamepad(already_initialized: bool) -> Option<boo
             }
         }
     }
-    if !already_initialized {
-        Some(any_gamepad_connected())
-    } else {
+    if already_initialized {
         None
+    } else {
+        Some(any_gamepad_connected())
     }
 }
 
 pub fn is_back_input_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     if !is_current_process_foreground() {
         return false;
     }
@@ -973,15 +967,11 @@ pub fn is_back_input_held() -> bool {
     if !sdl_connected && (poll_xinput_mask().0 & PAD_B) != 0 {
         return true;
     }
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: `GetAsyncKeyState` only reads instantaneous virtual-key state.
     unsafe {
-        if (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0
+        (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0
             || (GetAsyncKeyState(0x08) as u16 & 0x8000) != 0
-        {
-            return true;
-        }
     }
-    false
 }
 
 /// Edge-triggered + auto-repeat SDL3/XInput poller used while the pause settings page is open.
@@ -1114,16 +1104,18 @@ pub fn query_mouse(viewport_w: f32, viewport_h: f32) -> Option<(f32, f32, bool)>
         right: 0,
         bottom: 0,
     };
+    // SAFETY: queries foreground window, client rect, cursor position, and mouse button state
+    // using valid stack structs without taking ownership of any OS handle.
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_null()
-            || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+            || GetWindowThreadProcessId(hwnd, &raw mut pid) == 0
             || pid != GetCurrentProcessId()
-            || GetClientRect(hwnd, &mut rect) == 0
+            || GetClientRect(hwnd, &raw mut rect) == 0
             || rect.right <= 0
             || rect.bottom <= 0
-            || GetCursorPos(&mut pt) == 0
-            || ScreenToClient(hwnd, &mut pt) == 0
+            || GetCursorPos(&raw mut pt) == 0
+            || ScreenToClient(hwnd, &raw mut pt) == 0
         {
             return None;
         }
@@ -1188,7 +1180,7 @@ impl MouseTracker {
 }
 
 /// Ensures `c_void` import stays in use if needed for future FFI extensions.
-const _: usize = std::mem::size_of::<*mut c_void>();
+const _: usize = size_of::<*mut c_void>();
 
 #[cfg(test)]
 mod tests {
@@ -1258,15 +1250,23 @@ mod tests {
         st.apply(MenuAction::Accept);
         assert!(!st.check_updates);
         assert!(st.dirty_updates);
+    }
 
-        st.apply(MenuAction::Down);
-        assert_eq!(st.selected_row(), MenuRow::ResetDefaults);
+    #[test]
+    fn pause_page_reset_and_back_actions() {
+        let mut st = PausePageState::new();
+        st.open_with(95, 90, 75, 80, false, true);
+        st.selected = MenuRow::ResetDefaults as usize;
         st.apply(MenuAction::Accept);
-        assert_eq!(st.foot_slot, 0);
-        assert_eq!(st.vehicle_slot, 0);
-        assert_eq!(st.third_person_slot, 0);
-        assert_eq!(st.third_person_vehicle_slot, 0);
-
+        assert_eq!(
+            (
+                st.foot_slot,
+                st.vehicle_slot,
+                st.third_person_slot,
+                st.third_person_vehicle_slot,
+            ),
+            (0, 0, 0, 0)
+        );
         st.apply(MenuAction::Back);
         assert!(st.close_requested);
     }
@@ -1321,23 +1321,20 @@ mod tests {
 
         // Stepping past max clamps at FOV_MAX without affecting other rows.
         st.apply(MenuAction::Right(5));
-        assert_eq!(st.foot_slot, FOV_MAX);
-        assert_eq!(st.vehicle_slot, FOV_MIN);
-        assert!(st.check_updates);
+        assert_eq!(
+            (st.foot_slot, st.vehicle_slot, st.check_updates),
+            (FOV_MAX, FOV_MIN, true)
+        );
 
         // Stepping below FOV_MIN snaps cleanly to 0 (Game Default).
-        st.apply(MenuAction::Down);
-        assert_eq!(st.selected_row(), MenuRow::InVehicleFov);
+        st.selected = MenuRow::InVehicleFov as usize;
         st.apply(MenuAction::Left(1));
         assert_eq!(st.vehicle_slot, 0);
         st.apply(MenuAction::Left(5));
         assert_eq!(st.vehicle_slot, 0);
 
         // Unlocking the cap lets sliders go past 120; disabling clamps them back to FOV_MAX.
-        st.apply(MenuAction::Down);
-        st.apply(MenuAction::Down);
-        st.apply(MenuAction::Down);
-        assert_eq!(st.selected_row(), MenuRow::UnlockFovCap);
+        st.selected = MenuRow::UnlockFovCap as usize;
         st.apply(MenuAction::Accept);
         assert!(st.unlock_fov_cap);
         st.selected = 0;
@@ -1348,23 +1345,25 @@ mod tests {
         assert!(!st.unlock_fov_cap);
         assert_eq!(st.foot_slot, FOV_MAX);
 
-        // Toggling UpdateAlerts does not alter any FOV slot.
-        st.apply(MenuAction::Down);
-        assert_eq!(st.selected_row(), MenuRow::UpdateAlerts);
+        // Toggling UpdateAlerts does not alter any FOV slot; ResetDefaults preserves check_updates.
+        st.selected = MenuRow::UpdateAlerts as usize;
         st.apply(MenuAction::Accept);
-        assert!(!st.check_updates);
-        assert_eq!(st.foot_slot, FOV_MAX);
-        assert_eq!(st.vehicle_slot, 0);
-
-        // ResetDefaults resets FOV slots to 0 without clobbering check_updates.
-        st.apply(MenuAction::Down);
-        assert_eq!(st.selected_row(), MenuRow::ResetDefaults);
+        assert_eq!(
+            (st.check_updates, st.foot_slot, st.vehicle_slot),
+            (false, FOV_MAX, 0)
+        );
+        st.selected = MenuRow::ResetDefaults as usize;
         st.apply(MenuAction::Accept);
-        assert_eq!(st.foot_slot, 0);
-        assert_eq!(st.vehicle_slot, 0);
-        assert_eq!(st.third_person_slot, 0);
-        assert_eq!(st.third_person_vehicle_slot, 0);
-        assert!(!st.check_updates);
+        assert_eq!(
+            (
+                st.foot_slot,
+                st.vehicle_slot,
+                st.third_person_slot,
+                st.third_person_vehicle_slot,
+                st.check_updates,
+            ),
+            (0, 0, 0, 0, false)
+        );
     }
 
     #[test]

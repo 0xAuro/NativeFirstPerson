@@ -75,9 +75,8 @@ pub fn record_seen(path: &Path, feature_id: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let needs_leading_nl = fs::read(path)
-        .ok()
-        .is_some_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n"));
+    let needs_leading_nl =
+        fs::read(path).is_ok_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n"));
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     if needs_leading_nl {
         file.write_all(b"\n")?;
@@ -117,7 +116,9 @@ fn prepare_queue(
     path: &Path,
     features: &'static [FeatureAnnouncement],
 ) -> VecDeque<&'static FeatureAnnouncement> {
-    let mut queue = if !path.exists() {
+    let mut queue = if path.exists() {
+        collect_unseen(path, features)
+    } else {
         ensure_state_file_exists(path);
         let mut q = VecDeque::new();
         for feat in features {
@@ -130,8 +131,6 @@ fn prepare_queue(
             }
         }
         q
-    } else {
-        collect_unseen(path, features)
     };
 
     while queue.len() > MAX_UNSEEN_ALERTS {
@@ -159,7 +158,9 @@ pub fn init(plugin_dir: Option<&Path>) {
         ids.len(),
         ids.join(", ")
     ));
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingQueue { path, entries });
+    *PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PendingQueue { path, entries });
     HAS_PENDING.store(true, Ordering::Release);
 }
 
@@ -171,7 +172,9 @@ pub fn peek_pending() -> Option<UpdateNotice> {
     if !has_pending() {
         return None;
     }
-    let guard = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let feat = guard.as_ref()?.entries.front()?;
     Some(UpdateNotice::FeatureAlert {
         title: feat.title.to_string(),
@@ -183,7 +186,9 @@ pub fn peek_pending() -> Option<UpdateNotice> {
 /// Marks the front pending feature alert as seen on disk once it starts displaying.
 pub fn mark_shown() {
     let entry = {
-        let guard = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = PENDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .as_ref()
             .and_then(|q| q.entries.front().map(|f| (f.id, q.path.clone())))
@@ -199,7 +204,9 @@ pub fn mark_shown() {
 
 /// Pops the finished front alert so any remaining queued alerts can display next.
 pub fn clear_pending() {
-    let mut guard = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let still_pending = if let Some(q) = guard.as_mut() {
         let _ = q.entries.pop_front();
         if q.entries.is_empty() {

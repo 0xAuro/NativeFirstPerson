@@ -3,6 +3,10 @@
 //! Camera-selector `0x8317A0` replaced with `view_state::Update` hooks (larpcity larp first-person).
 
 #[derive(Clone, Copy)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "every field is a byte offset inside the native view_state struct"
+)]
 pub struct ViewStateLayout {
     pub suppress_owner_at: usize,
     pub suppress_flag_ptr_at: usize,
@@ -117,6 +121,7 @@ unsafe fn find_mapped_title_module() -> Option<usize> {
         b'e' as u16,
         0,
     ];
+    // SAFETY: `NAME` is a static NUL-terminated UTF-16 module name.
     let h = unsafe { GetModuleHandleW(NAME.as_ptr()) };
     if h.is_null() {
         return None;
@@ -126,23 +131,29 @@ unsafe fn find_mapped_title_module() -> Option<usize> {
 }
 
 pub unsafe fn find_title_base() -> Option<usize> {
-    if let Some(base) = unsafe { find_mapped_title_module() } {
-        return Some(base);
-    }
-
     use windows_sys::Win32::System::Memory::{
         VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ,
         PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
     };
+
+    // SAFETY: queries whether the title module is already mapped by name.
+    if let Some(base) = unsafe { find_mapped_title_module() } {
+        return Some(base);
+    }
+
     let site_off = HOOKS.view_state_pre_toggle_call;
     let mut addr = 0usize;
-    let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    // SAFETY: `MEMORY_BASIC_INFORMATION` is a plain C struct safe to zero-initialize.
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     loop {
-        let n = VirtualQuery(
-            addr as _,
-            &mut mbi,
-            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-        );
+        // SAFETY: `mbi` is a valid stack `MEMORY_BASIC_INFORMATION` output buffer.
+        let n = unsafe {
+            VirtualQuery(
+                addr as _,
+                &raw mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
         if n == 0 {
             break;
         }
@@ -193,6 +204,8 @@ pub(crate) fn rel32_call_target(code: &[u8], site: usize) -> Option<usize> {
 }
 
 pub(crate) fn call_targets(site: usize, target: usize) -> bool {
+    // SAFETY: callers only invoke `call_targets` on committed readable code pages inside the
+    // mapped title image.
     let code = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
     crate::callhook::is_call_to(code, site, target)
 }

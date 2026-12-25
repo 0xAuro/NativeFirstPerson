@@ -111,18 +111,16 @@ impl Selection {
         if !ptr_ok(director as u64) || !ptr_ok(view as u64) {
             return None;
         }
+        // SAFETY: `director` and `view` were validated via `ptr_ok`, and their vtables are
+        // checked against `GAMEPLAY_VTABLE` and `VIEW_VTABLE` before reading engine fields.
         unsafe {
             if (director as *const usize).read_unaligned() != base + GAMEPLAY_VTABLE
                 || ((director + 0x258) as *const u32).read_unaligned() != 1
                 || ((director + 0x25e) as *const u8).read() != 0
                 || ((director + 0x238) as *const usize).read_unaligned() != self.camera
                 || ((director + 0x910) as *const usize).read_unaligned() != self.camera
+                || (view as *const usize).read_unaligned() != base + VIEW_VTABLE
             {
-                return None;
-            }
-        }
-        unsafe {
-            if (view as *const usize).read_unaligned() != base + VIEW_VTABLE {
                 return None;
             }
             let mode = ((view + HOOKS.view_state_layout.mode_at) as *const u32).read_unaligned();
@@ -133,6 +131,8 @@ impl Selection {
 }
 
 unsafe fn gameplay_lens(base: usize) -> Option<(f32, bool, u32, bool)> {
+    // SAFETY: `base` is the validated title image base; these global camera director pointers and
+    // `VIEW_STATE` getter were prechecked before hooking.
     let selected = unsafe {
         Selection {
             gameplay: ((base + HOOKS.gameplay_director) as *const usize).read_unaligned(),
@@ -146,12 +146,14 @@ unsafe fn gameplay_lens(base: usize) -> Option<(f32, bool, u32, bool)> {
     if !selected.gameplay_only() {
         return None;
     }
+    // SAFETY: `VIEW_STATE` byte signature was verified by `precheck` on the game thread.
     let view_state =
         unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(base + VIEW_STATE) };
     let in_vehicle = resolve_in_vehicle(
         NATIVE_IN_VEHICLE.load(Ordering::Relaxed),
         selected.in_vehicle(),
     );
+    // SAFETY: `view_state()` returns the title's live view-state singleton pointer.
     unsafe { selected.lens(base, view_state()) }
         .map(|(native, is_first_person)| (native, in_vehicle, selected.class, is_first_person))
 }
@@ -181,16 +183,12 @@ fn apply(
         return;
     }
     *lens = value;
-    let mode_idx = if !is_first_person {
-        if in_vehicle {
-            3
-        } else {
-            2
-        }
+    let mode_idx = if is_first_person {
+        usize::from(in_vehicle)
     } else if in_vehicle {
-        1
+        3
     } else {
-        0
+        2
     };
     let bits = horizontal.to_bits();
     if LAST_APPLY_LOG[mode_idx].swap(bits, Ordering::Relaxed) != bits {
@@ -204,14 +202,16 @@ fn apply(
 
 unsafe extern "C" fn before_publish(regs: *mut Regs) {
     let base = BASE.load(Ordering::Acquire);
+    // SAFETY: call-hook thunk passes a valid pointer to saved registers on the active stack.
     let regs = unsafe { &*regs };
-    let caller_sp = std::ptr::addr_of!(regs.ret) as usize + size_of::<u64>();
+    let caller_sp = (&raw const regs.ret) as usize + size_of::<u64>();
     if base == 0
         || regs.ret as usize != base + PUBLISH_CALL + 5
         || regs.rcx as usize != caller_sp + STACK_FRAME
     {
         return;
     }
+    // SAFETY: `base` was verified by `precheck` and we are on the title's camera publish call.
     let Some((native, in_vehicle, class, is_first_person)) = (unsafe { gameplay_lens(base) })
     else {
         return;
@@ -229,6 +229,7 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
         };
         tp
     };
+    // SAFETY: `regs.rcx` matches the prechecked stack-frame lens struct whose FOV `f32` is at +FOV.
     let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
     apply(lens, native, horizontal, is_first_person, in_vehicle, class);
 }
@@ -245,6 +246,7 @@ pub unsafe fn precheck(base: usize) -> Option<usize> {
         (VIEW_STATE, &[0x48, 0x83, 0xec, 0x28, 0xe8, 0xa7, 0, 0, 0]),
     ];
     for &(rva, expected) in CHECKS {
+        // SAFETY: caller guarantees `base` points to the mapped title image.
         let got = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
         if got != expected {
             log::line(&format!(
@@ -255,6 +257,7 @@ pub unsafe fn precheck(base: usize) -> Option<usize> {
     }
 
     let site = base + PUBLISH_CALL;
+    // SAFETY: caller guarantees `site` is inside the mapped title `.text` section.
     let call = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
     let Some(publish) = rel32_call_target(call, site) else {
         log::line(&format!(
@@ -280,6 +283,7 @@ pub unsafe fn precheck(base: usize) -> Option<usize> {
 /// Mapped title image at `base`, other threads paused, and `publish` returned by [`precheck`].
 pub unsafe fn install_checked(base: usize, publish: usize) -> Result<(), callhook::HookError> {
     let site = base + PUBLISH_CALL;
+    // SAFETY: caller paused other threads and verified `site`/`publish` via `precheck`.
     unsafe { callhook::redirect_call(site, publish, before_publish) }?;
     BASE.store(base, Ordering::Release);
     Ok(())

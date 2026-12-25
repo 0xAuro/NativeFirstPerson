@@ -103,7 +103,9 @@ pub fn set_fov_slots(foot: u8, vehicle: u8, third_person: u8, third_person_vehic
     IN_VEHICLE.store(v, Ordering::Relaxed);
     THIRD_PERSON.store(tp, Ordering::Relaxed);
     THIRD_PERSON_VEHICLE.store(tp_v, Ordering::Relaxed);
-    let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = NATIVE_WATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(watch) = guard.as_mut() {
         write_ini(&watch.path, f, v, tp, tp_v);
         watch.mtime = file_mtime(&watch.path);
@@ -122,7 +124,9 @@ pub fn set_unlock_fov_cap(enabled: bool) {
     IN_VEHICLE.store(v, Ordering::Relaxed);
     THIRD_PERSON.store(tp, Ordering::Relaxed);
     THIRD_PERSON_VEHICLE.store(tp_v, Ordering::Relaxed);
-    let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = NATIVE_WATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(watch) = guard.as_mut() {
         write_ini(&watch.path, f, v, tp, tp_v);
         watch.mtime = file_mtime(&watch.path);
@@ -136,7 +140,9 @@ pub fn set_check_updates(enabled: bool) {
     let v = IN_VEHICLE.load(Ordering::Relaxed);
     let tp = THIRD_PERSON.load(Ordering::Relaxed);
     let tp_v = THIRD_PERSON_VEHICLE.load(Ordering::Relaxed);
-    let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = NATIVE_WATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(watch) = guard.as_mut() {
         write_ini(&watch.path, f, v, tp, tp_v);
         watch.mtime = file_mtime(&watch.path);
@@ -152,7 +158,11 @@ fn ini_header() -> &'static str {
      ; default = mod default (90 deg).\n"
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "formats all eight canonical NativeFirstPerson.ini keys directly"
+)]
 fn format_canonical_ini(
     foot: u8,
     vehicle: u8,
@@ -294,38 +304,15 @@ fn collapse_duplicate_blank_lines(lines: &mut Vec<String>) {
     });
 }
 
-/// Returns a new file body with any missing template keys inserted in canonical template order
-/// and explicitly deprecated keys pruned (preserving all existing lines, comments, and values
-/// untouched), or `None` when already up to date.
-fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<IniSync> {
-    let has_bom = existing.starts_with('\u{FEFF}');
-    let body = existing.trim_start_matches('\u{FEFF}');
-    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
+fn key_on_line(raw: &str) -> Option<String> {
+    let (k, _) = entry(raw)?;
+    (!k.is_empty()).then(|| k.to_ascii_lowercase())
+}
 
-    let mut lines: Vec<String> = body
-        .lines()
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-        .collect();
-
-    let key_on_line = |raw: &str| -> Option<String> {
-        let (k, _) = entry(raw)?;
-        (!k.is_empty()).then(|| k.to_ascii_lowercase())
-    };
-
-    let any_missing = INI_TEMPLATE.iter().any(|(key, _)| {
-        !lines
-            .iter()
-            .any(|l| key_on_line(l).as_deref() == Some(*key))
-    });
-    let any_deprecated = deprecated_keys.iter().any(|dep| {
-        lines
-            .iter()
-            .any(|l| key_on_line(l).as_deref() == Some(*dep))
-    });
-    if !any_missing && !any_deprecated {
-        return None;
-    }
-
+fn prune_deprecated_keys(
+    lines: &mut Vec<String>,
+    deprecated_keys: &[&'static str],
+) -> Vec<&'static str> {
     let mut removed = Vec::new();
     for &dep in deprecated_keys {
         let mut removed_this = false;
@@ -355,9 +342,12 @@ fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<Ini
         }
     }
     if !removed.is_empty() {
-        collapse_duplicate_blank_lines(&mut lines);
+        collapse_duplicate_blank_lines(lines);
     }
+    removed
+}
 
+fn insert_missing_keys(lines: &mut Vec<String>) -> Vec<&'static str> {
     let mut added_keys = Vec::new();
     for (tmpl_idx, &(key, block)) in INI_TEMPLATE.iter().enumerate() {
         if lines.iter().any(|l| key_on_line(l).as_deref() == Some(key)) {
@@ -419,6 +409,38 @@ fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<Ini
         }
         added_keys.push(key);
     }
+    added_keys
+}
+
+/// Returns a new file body with any missing template keys inserted in canonical template order
+/// and explicitly deprecated keys pruned (preserving all existing lines, comments, and values
+/// untouched), or `None` when already up to date.
+fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<IniSync> {
+    let has_bom = existing.starts_with('\u{FEFF}');
+    let body = existing.trim_start_matches('\u{FEFF}');
+    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
+
+    let mut lines: Vec<String> = body
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+
+    let any_missing = INI_TEMPLATE.iter().any(|(key, _)| {
+        !lines
+            .iter()
+            .any(|l| key_on_line(l).as_deref() == Some(*key))
+    });
+    let any_deprecated = deprecated_keys.iter().any(|dep| {
+        lines
+            .iter()
+            .any(|l| key_on_line(l).as_deref() == Some(*dep))
+    });
+    if !any_missing && !any_deprecated {
+        return None;
+    }
+
+    let removed = prune_deprecated_keys(&mut lines, deprecated_keys);
+    let added = insert_missing_keys(&mut lines);
 
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
         lines.pop();
@@ -432,7 +454,7 @@ fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<Ini
     out.push_str(eol);
     Some(IniSync {
         text: out,
-        added: added_keys,
+        added,
         removed,
     })
 }
@@ -525,22 +547,23 @@ fn rewrite_ini_line_value(raw_line: &str, new_val: &str) -> String {
     };
     let key_part = rest[..eq_idx].trim_end();
     let after_eq = &rest[eq_idx + 1..];
-    let trailing_comment = after_eq
-        .find([';', '#'])
-        .map(|idx| {
-            let before = &after_eq[..idx];
-            let ws_start = before.trim_end().len();
-            let ws = &before[ws_start..];
-            let sep = if ws.is_empty() { " " } else { ws };
-            format!("{sep}{}", &after_eq[idx..])
-        })
-        .unwrap_or_default();
+    let trailing_comment = after_eq.find([';', '#']).map_or_else(String::new, |idx| {
+        let before = &after_eq[..idx];
+        let ws_start = before.trim_end().len();
+        let ws = &before[ws_start..];
+        let sep = if ws.is_empty() { " " } else { ws };
+        format!("{sep}{}", &after_eq[idx..])
+    });
     format!("{leading}{key_part} = {new_val}{trailing_comment}")
 }
 
 /// Updates known INI keys in-place inside `existing` while preserving user comments,
 /// custom keys, UTF-8 BOM, and CRLF/LF line endings (inserting any missing template keys).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "rewrites all eight NativeFirstPerson.ini keys in-place"
+)]
 fn update_existing_ini_text(
     existing: &str,
     foot: u8,
@@ -552,9 +575,8 @@ fn update_existing_ini_text(
     warn_outdated_vise: bool,
     pause_menu: bool,
 ) -> String {
-    let synced = sync_ini_keys(existing, DEPRECATED_KEYS)
-        .map(|s| s.text)
-        .unwrap_or_else(|| existing.to_string());
+    let synced =
+        sync_ini_keys(existing, DEPRECATED_KEYS).map_or_else(|| existing.to_string(), |s| s.text);
     let has_bom = synced.starts_with('\u{FEFF}');
     let body = synced.trim_start_matches('\u{FEFF}');
     let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
@@ -630,17 +652,13 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8, third_person: u8, third_person_
     let _ = write_text_file_atomic(path, &body);
 }
 
-fn load_native_ini(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
+fn parse_ini_flags(body: &str) -> (bool, bool, bool, bool) {
     let mut unlock_fov_cap = false;
     let mut check_updates = true;
     let mut warn_outdated_vise = true;
     let mut pause_menu = true;
 
-    // First pass: resolve boolean flags so `unlock_fov_cap` governs FOV validation regardless of key order.
-    for line in text.trim_start_matches('\u{FEFF}').lines() {
+    for line in body.lines() {
         let Some((key, value)) = entry(line) else {
             continue;
         };
@@ -668,19 +686,29 @@ fn load_native_ini(path: &Path) -> bool {
             _ => {}
         }
     }
+    (
+        unlock_fov_cap,
+        check_updates,
+        warn_outdated_vise,
+        pause_menu,
+    )
+}
 
-    let cap = if unlock_fov_cap {
-        FOV_MAX_UNLOCKED
-    } else {
-        FOV_MAX
-    };
+fn parsed_to_stored(p: Parsed) -> u8 {
+    match p {
+        Parsed::Default | Parsed::Invalid => 0,
+        Parsed::Degrees(d) => d,
+    }
+}
+
+fn parse_ini_fov_slots(body: &str, cap: u8) -> (u8, u8, u8, u8, bool) {
     let mut foot = Parsed::Default;
     let mut vehicle = Parsed::Default;
     let mut third_person = Parsed::Default;
     let mut third_person_vehicle = Parsed::Default;
     let mut invalid = false;
 
-    for line in text.trim_start_matches('\u{FEFF}').lines() {
+    for line in body.lines() {
         let Some((key, value)) = entry(line) else {
             continue;
         };
@@ -716,23 +744,27 @@ fn load_native_ini(path: &Path) -> bool {
             _ => {}
         }
     }
+    (
+        parsed_to_stored(foot),
+        parsed_to_stored(vehicle),
+        parsed_to_stored(third_person),
+        parsed_to_stored(third_person_vehicle),
+        invalid,
+    )
+}
 
-    let foot_deg = match foot {
-        Parsed::Default | Parsed::Invalid => 0,
-        Parsed::Degrees(d) => d,
+fn load_native_ini(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
     };
-    let veh_deg = match vehicle {
-        Parsed::Default | Parsed::Invalid => 0,
-        Parsed::Degrees(d) => d,
+    let body = text.trim_start_matches('\u{FEFF}');
+    let (unlock_fov_cap, check_updates, warn_outdated_vise, pause_menu) = parse_ini_flags(body);
+    let cap = if unlock_fov_cap {
+        FOV_MAX_UNLOCKED
+    } else {
+        FOV_MAX
     };
-    let tp_deg = match third_person {
-        Parsed::Default | Parsed::Invalid => 0,
-        Parsed::Degrees(d) => d,
-    };
-    let tp_veh_deg = match third_person_vehicle {
-        Parsed::Default | Parsed::Invalid => 0,
-        Parsed::Degrees(d) => d,
-    };
+    let (foot_deg, veh_deg, tp_deg, tp_veh_deg, invalid) = parse_ini_fov_slots(body, cap);
 
     ON_FOOT.store(foot_deg, Ordering::Relaxed);
     IN_VEHICLE.store(veh_deg, Ordering::Relaxed);
@@ -755,7 +787,9 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 }
 
 fn reload_native_if_changed(force: bool) {
-    let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = NATIVE_WATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(watch) = guard.as_mut() else {
         return;
     };
@@ -822,7 +856,9 @@ fn parse_settings_fov(text: &str) -> Parsed {
 }
 
 fn mirror_settings_to_native(foot: u8, vehicle: u8) {
-    let mut guard = NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = NATIVE_WATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(watch) = guard.as_mut() else {
         return;
     };
@@ -862,7 +898,9 @@ fn load_settings_ini(path: &Path, allow_empty: bool) -> Result<Option<u8>, ()> {
 
 fn reload_settings_if_changed(force: bool, apply_mirror: bool) {
     let (path, observed_mtime) = {
-        let guard = SETTINGS_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = SETTINGS_WATCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(watch) = guard.as_ref() else {
             return;
         };
@@ -878,7 +916,9 @@ fn reload_settings_if_changed(force: bool, apply_mirror: bool) {
         return;
     };
     {
-        let mut guard = SETTINGS_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = SETTINGS_WATCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(watch) = guard.as_mut() {
             watch.mtime = observed_mtime;
         }
@@ -939,7 +979,9 @@ pub fn init(native_ini: PathBuf) {
         }
     }
     let native_mtime = file_mtime(&native_ini);
-    *NATIVE_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(WatchedFile {
+    *NATIVE_WATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WatchedFile {
         path: native_ini,
         mtime: native_mtime,
     });
@@ -957,7 +999,9 @@ pub fn init(native_ini: PathBuf) {
                 (Some(_), None) => true,
                 _ => false,
             };
-        *SETTINGS_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(WatchedFile {
+        *SETTINGS_WATCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WatchedFile {
             path: settings,
             mtime: settings_mtime,
         });
@@ -1083,7 +1127,9 @@ mod tests {
 
     #[test]
     fn load_native_ini_resets_only_invalid_key_and_preserves_default() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_dir("invalid_reset");
         let ini = dir.join("NativeFirstPerson.ini");
         std::fs::write(&ini, "fov_on_foot = 65\nfov_in_vehicle = default\n").unwrap();
@@ -1101,7 +1147,9 @@ mod tests {
 
     #[test]
     fn manual_native_ini_edit_is_not_shadowed_by_unchanged_settings() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_dir("precedence");
         let native = dir.join("NativeFirstPerson.ini");
         let settings = dir.join("settings.ini");
@@ -1239,7 +1287,9 @@ mod tests {
 
     #[test]
     fn write_ini_updates_in_place_preserving_custom_comments_and_keys() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_dir("in_place_write");
         let ini = dir.join("NativeFirstPerson.ini");
         let initial = "\u{FEFF}; My personal camera notes\r\n\
@@ -1277,7 +1327,9 @@ mod tests {
 
     #[test]
     fn transient_read_failure_or_truncated_settings_preserves_active_fov() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_dir("transient_fail");
         let missing_native = dir.join("MissingNative.ini");
         let settings = dir.join("settings.ini");
@@ -1321,7 +1373,9 @@ mod tests {
 
     #[test]
     fn unlock_fov_cap_extends_range_regardless_of_key_order() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_dir("unlock_cap");
         let ini = dir.join("NativeFirstPerson.ini");
         // Values above 120 succeed when `unlock_fov_cap = true` appears after the FOV keys.
@@ -1353,7 +1407,9 @@ mod tests {
 
     #[test]
     fn third_person_vehicle_fov_falls_back_to_third_person_when_default() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         THIRD_PERSON.store(0, Ordering::Relaxed);
         THIRD_PERSON_VEHICLE.store(0, Ordering::Relaxed);
         assert_eq!(third_person_vehicle_horizontal_fov(), None);

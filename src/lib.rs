@@ -1,8 +1,6 @@
 //! Standalone VISE plugin: native first-person camera toggle (gamepad camera menu Y prompt) and horizontal FOV INI.
 
-#![allow(unsafe_op_in_unsafe_fn)]
-// `[lib] name = "NativeFirstPerson"` intentionally produces `NativeFirstPerson.dll`.
-#![allow(non_snake_case)]
+#![allow(non_snake_case, reason = "Windows DLL crate name and DllMain ABI")]
 
 mod button_icons;
 mod callhook;
@@ -34,6 +32,8 @@ pub(crate) fn module_file_path(module: usize) -> Option<std::path::PathBuf> {
     let mut cap = 1024usize;
     loop {
         let mut buf = vec![0u16; cap];
+        // SAFETY: `buf` is a writable UTF-16 buffer of length `buf.len()` and `module` is the
+        // non-zero HMODULE saved from `DllMain`.
         let len = unsafe {
             windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(
                 module as *mut std::ffi::c_void,
@@ -71,10 +71,10 @@ pub(crate) fn ensure_runtime_init() {
         }
         log::line("NativeFirstPerson: runtime initialized");
         let dir = module_dir();
-        let native = dir
-            .as_deref()
-            .map(fov_sync::native_ini_path_for_dir)
-            .unwrap_or_else(|| std::path::PathBuf::from("plugins/NativeFirstPerson.ini"));
+        let native = dir.as_deref().map_or_else(
+            || std::path::PathBuf::from("plugins/NativeFirstPerson.ini"),
+            fov_sync::native_ini_path_for_dir,
+        );
         fov_sync::init(native);
         feature_alert::init(dir.as_deref());
         update_check::check_vise_version(dir.as_deref());
@@ -95,6 +95,7 @@ pub unsafe extern "system" fn DllMain(
     const DLL_PROCESS_ATTACH: u32 = 1;
     if reason == DLL_PROCESS_ATTACH {
         MODULE.store(module as usize, Ordering::Release);
+        // SAFETY: `module` is the valid HMODULE supplied by the Windows loader on attach.
         unsafe {
             windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls(module);
         }
