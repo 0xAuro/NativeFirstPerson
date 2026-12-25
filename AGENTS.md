@@ -14,6 +14,16 @@ This repository builds `NativeFirstPerson.asi`, an injected Windows DLL plugin f
 - `allow_attributes_without_reason = "deny"` is enforced. Do not silence warnings with bare `#[allow(...)]`. Fix the root cause first; if an exception is genuinely unavoidable, use `#[expect(lint_name, reason = "...")]` (or `#[allow(lint_name, reason = "...")]`) with a concrete justification.
 - Keep functions small and readable (`cognitive-complexity-threshold = 20`, `too-many-lines-threshold = 100` in `clippy.toml`). Extract cohesive helpers instead of growing monoliths.
 
+## VISE Natives & SDK Grounding
+
+- **Never guess natives or host ABI details:** Do not invent or recall native hashes, parameter counts/types, return types, or VISE host struct layouts/callbacks from memory. Always verify them against the authoritative VISE sources before implementing features or debugging gameplay, camera, input, or UI bugs:
+  - Searchable natives browser: `https://vise.website/#natives`
+  - Machine-readable native map (`hash`, `NAMESPACE::NAME`, binary-verified `rva`): `https://raw.githubusercontent.com/letilav0/VISE/main/profiles/natives.1.0.2.1.json` (or the latest `natives.*.json` in `letilav0/VISE/profiles/`)
+  - Typed C++ native signatures (exact arg/return types): `https://raw.githubusercontent.com/letilav0/VISE/main/sdk/include/vise_natives.hpp`
+  - Build profile (symbols, offsets, globals): `https://raw.githubusercontent.com/letilav0/VISE/main/profiles/1.0.2.1.json` (or the latest `<build>.json` in `letilav0/VISE/profiles/`)
+  - Host C ABI & built-in host natives: `https://raw.githubusercontent.com/letilav0/VISE/main/sdk/include/vise.h` and `https://raw.githubusercontent.com/letilav0/VISE/main/sdk/include/vise_builtins.hpp`
+- **Prefer verified natives over raw RVAs:** When adding a feature or fixing a bug, check whether a documented native (via `invoke_native`) or VISE host API already exposes the needed state or action before introducing new hardcoded binary RVAs or inline hooks.
+
 ## Required Preflight Before Every Commit
 
 Run the single local preflight script and ensure it exits 0:
