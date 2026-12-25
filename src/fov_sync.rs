@@ -12,6 +12,7 @@ use crate::log;
 /// Title storage id (persistent local storage folder name).
 const TITLE_STORAGE: &str = "7952987A";
 const POLL_INTERVAL_MS: u64 = 250;
+const INI_FLUSH_DEBOUNCE_MS: u64 = 300;
 
 pub const FOV_MIN: u8 = 70;
 pub const FOV_MAX: u8 = 120;
@@ -37,6 +38,8 @@ static WARN_OUTDATED_VISE: AtomicBool = AtomicBool::new(true);
 static PAUSE_MENU: AtomicBool = AtomicBool::new(true);
 static POLL_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
+static PENDING_INI_FLUSH: AtomicBool = AtomicBool::new(false);
+static PENDING_INI_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn check_updates_enabled() -> bool {
     CHECK_UPDATES.load(Ordering::Relaxed)
@@ -93,49 +96,22 @@ fn sanitize_slot(slot: u8) -> u8 {
     }
 }
 
-/// Updates all FOV slots in memory and persists them to `NativeFirstPerson.ini`.
-pub fn set_fov_slots(foot: u8, vehicle: u8, third_person: u8, third_person_vehicle: u8) {
-    let f = sanitize_slot(foot);
-    let v = sanitize_slot(vehicle);
-    let tp = sanitize_slot(third_person);
-    let tp_v = sanitize_slot(third_person_vehicle);
-    ON_FOOT.store(f, Ordering::Relaxed);
-    IN_VEHICLE.store(v, Ordering::Relaxed);
-    THIRD_PERSON.store(tp, Ordering::Relaxed);
-    THIRD_PERSON_VEHICLE.store(tp_v, Ordering::Relaxed);
-    let mut guard = NATIVE_WATCH
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(watch) = guard.as_mut() {
-        write_ini(&watch.path, f, v, tp, tp_v);
-        watch.mtime = file_mtime(&watch.path);
-    }
+fn monotonic_ms() -> u64 {
+    let epoch = POLL_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
-/// Updates `unlock_fov_cap` in memory and persists it to `NativeFirstPerson.ini`.
-/// Disabling the toggle clamps any stored FOV slots above `FOV_MAX` back to `FOV_MAX`.
-pub fn set_unlock_fov_cap(enabled: bool) {
-    UNLOCK_FOV_CAP.store(enabled, Ordering::Relaxed);
-    let f = sanitize_slot(ON_FOOT.load(Ordering::Relaxed));
-    let v = sanitize_slot(IN_VEHICLE.load(Ordering::Relaxed));
-    let tp = sanitize_slot(THIRD_PERSON.load(Ordering::Relaxed));
-    let tp_v = sanitize_slot(THIRD_PERSON_VEHICLE.load(Ordering::Relaxed));
-    ON_FOOT.store(f, Ordering::Relaxed);
-    IN_VEHICLE.store(v, Ordering::Relaxed);
-    THIRD_PERSON.store(tp, Ordering::Relaxed);
-    THIRD_PERSON_VEHICLE.store(tp_v, Ordering::Relaxed);
-    let mut guard = NATIVE_WATCH
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(watch) = guard.as_mut() {
-        write_ini(&watch.path, f, v, tp, tp_v);
-        watch.mtime = file_mtime(&watch.path);
-    }
+fn should_flush_debounced(dirty: bool, now_ms: u64, deadline_ms: u64, force: bool) -> bool {
+    dirty && (force || now_ms >= deadline_ms)
 }
 
-/// Updates `check_updates` in memory and persists it to `NativeFirstPerson.ini`.
-pub fn set_check_updates(enabled: bool) {
-    CHECK_UPDATES.store(enabled, Ordering::Relaxed);
+fn schedule_ini_flush() {
+    let deadline = monotonic_ms().saturating_add(INI_FLUSH_DEBOUNCE_MS);
+    PENDING_INI_DEADLINE_MS.store(deadline, Ordering::Relaxed);
+    PENDING_INI_FLUSH.store(true, Ordering::Release);
+}
+
+fn flush_current_state_to_disk() {
     let f = ON_FOOT.load(Ordering::Relaxed);
     let v = IN_VEHICLE.load(Ordering::Relaxed);
     let tp = THIRD_PERSON.load(Ordering::Relaxed);
@@ -147,6 +123,84 @@ pub fn set_check_updates(enabled: bool) {
         write_ini(&watch.path, f, v, tp, tp_v);
         watch.mtime = file_mtime(&watch.path);
     }
+}
+
+/// Persists any pending debounced INI updates once the debounce window elapses (or immediately
+/// when `force` is `true`, e.g. on pause-menu close or plugin shutdown).
+pub fn flush_pending_ini_if_due(force: bool) {
+    let dirty = PENDING_INI_FLUSH.load(Ordering::Acquire);
+    let deadline = PENDING_INI_DEADLINE_MS.load(Ordering::Relaxed);
+    if !should_flush_debounced(dirty, monotonic_ms(), deadline, force) {
+        return;
+    }
+    if PENDING_INI_FLUSH.swap(false, Ordering::AcqRel) {
+        flush_current_state_to_disk();
+    }
+}
+
+/// Updates all FOV slots in memory immediately and schedules a debounced INI disk write.
+pub fn set_fov_slots_live(foot: u8, vehicle: u8, third_person: u8, third_person_vehicle: u8) {
+    let f = sanitize_slot(foot);
+    let v = sanitize_slot(vehicle);
+    let tp = sanitize_slot(third_person);
+    let tp_v = sanitize_slot(third_person_vehicle);
+    ON_FOOT.store(f, Ordering::Relaxed);
+    IN_VEHICLE.store(v, Ordering::Relaxed);
+    THIRD_PERSON.store(tp, Ordering::Relaxed);
+    THIRD_PERSON_VEHICLE.store(tp_v, Ordering::Relaxed);
+    schedule_ini_flush();
+}
+
+/// Updates `unlock_fov_cap` in memory immediately (clamping stored slots when disabled) and
+/// schedules a debounced INI disk write.
+pub fn set_unlock_fov_cap_live(enabled: bool) {
+    UNLOCK_FOV_CAP.store(enabled, Ordering::Relaxed);
+    let f = sanitize_slot(ON_FOOT.load(Ordering::Relaxed));
+    let v = sanitize_slot(IN_VEHICLE.load(Ordering::Relaxed));
+    let tp = sanitize_slot(THIRD_PERSON.load(Ordering::Relaxed));
+    let tp_v = sanitize_slot(THIRD_PERSON_VEHICLE.load(Ordering::Relaxed));
+    ON_FOOT.store(f, Ordering::Relaxed);
+    IN_VEHICLE.store(v, Ordering::Relaxed);
+    THIRD_PERSON.store(tp, Ordering::Relaxed);
+    THIRD_PERSON_VEHICLE.store(tp_v, Ordering::Relaxed);
+    schedule_ini_flush();
+}
+
+/// Updates `check_updates` in memory immediately and schedules a debounced INI disk write.
+pub fn set_check_updates_live(enabled: bool) {
+    CHECK_UPDATES.store(enabled, Ordering::Relaxed);
+    schedule_ini_flush();
+}
+
+/// Updates all FOV slots in memory and persists them to `NativeFirstPerson.ini`.
+#[allow(
+    dead_code,
+    reason = "retained for immediate persistence callers and unit tests"
+)]
+pub fn set_fov_slots(foot: u8, vehicle: u8, third_person: u8, third_person_vehicle: u8) {
+    set_fov_slots_live(foot, vehicle, third_person, third_person_vehicle);
+    flush_pending_ini_if_due(true);
+}
+
+/// Updates `unlock_fov_cap` in memory and persists it to `NativeFirstPerson.ini`.
+/// Disabling the toggle clamps any stored FOV slots above `FOV_MAX` back to `FOV_MAX`.
+#[allow(
+    dead_code,
+    reason = "retained for immediate persistence callers and unit tests"
+)]
+pub fn set_unlock_fov_cap(enabled: bool) {
+    set_unlock_fov_cap_live(enabled);
+    flush_pending_ini_if_due(true);
+}
+
+/// Updates `check_updates` in memory and persists it to `NativeFirstPerson.ini`.
+#[allow(
+    dead_code,
+    reason = "retained for immediate persistence callers and unit tests"
+)]
+pub fn set_check_updates(enabled: bool) {
+    set_check_updates_live(enabled);
+    flush_pending_ini_if_due(true);
 }
 
 pub fn native_ini_path_for_dir(module_dir: &Path) -> PathBuf {
@@ -787,6 +841,9 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 }
 
 fn reload_native_if_changed(force: bool) {
+    if !force && PENDING_INI_FLUSH.load(Ordering::Acquire) {
+        return;
+    }
     let mut guard = NATIVE_WATCH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1024,8 +1081,7 @@ pub fn init(native_ini: PathBuf) {
 }
 
 fn should_poll_now() -> bool {
-    let epoch = POLL_EPOCH.get_or_init(Instant::now);
-    let now_ms = epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let now_ms = monotonic_ms();
     let last = LAST_POLL_MS.load(Ordering::Relaxed);
     if now_ms.saturating_sub(last) < POLL_INTERVAL_MS {
         return false;
@@ -1035,18 +1091,19 @@ fn should_poll_now() -> bool {
         .is_ok()
 }
 
-/// Called from the camera hook while in first-person (view mode 2).
-/// Throttled (250 ms) hot-reload of `NativeFirstPerson.ini` and `settings.ini`.
+/// Called from the gameplay tick callback.
+/// Flushes any debounced pause-menu edits and hot-reloads `NativeFirstPerson.ini` and
+/// `settings.ini` at most once per 250 ms.
 pub fn poll_if_due() {
+    flush_pending_ini_if_due(false);
     if should_poll_now() {
         reload_native_if_changed(false);
         reload_settings_if_changed(false, true);
     }
 }
 
+/// Lock-free horizontal FOV getter safe to call from the camera publish hook.
 pub fn horizontal_fov(in_vehicle: bool) -> f32 {
-    poll_if_due();
-
     let stored = if in_vehicle {
         IN_VEHICLE.load(Ordering::Relaxed)
     } else {
@@ -1061,16 +1118,15 @@ pub fn horizontal_fov(in_vehicle: bool) -> f32 {
 }
 
 /// Optional third-person horizontal FOV override (`None` = leave game camera untouched).
+/// Lock-free getter safe to call from the camera publish hook.
 pub fn third_person_horizontal_fov() -> Option<f32> {
-    poll_if_due();
     let stored = THIRD_PERSON.load(Ordering::Relaxed);
     (stored != 0).then(|| f32::from(stored))
 }
 
 /// Optional third-person in-vehicle horizontal FOV override. Falls back to `fov_third_person`
-/// when left at `default` (`0`).
+/// when left at `default` (`0`). Lock-free getter safe to call from the camera publish hook.
 pub fn third_person_vehicle_horizontal_fov() -> Option<f32> {
-    poll_if_due();
     let stored = THIRD_PERSON_VEHICLE.load(Ordering::Relaxed);
     if stored != 0 {
         Some(f32::from(stored))
@@ -1420,5 +1476,15 @@ mod tests {
         THIRD_PERSON_VEHICLE.store(108, Ordering::Relaxed);
         assert_eq!(third_person_vehicle_horizontal_fov(), Some(108.0));
         assert_eq!(third_person_horizontal_fov(), Some(95.0));
+    }
+
+    #[test]
+    fn debounced_ini_flush_waits_for_deadline_unless_forced() {
+        assert!(!should_flush_debounced(false, 500, 100, false));
+        assert!(!should_flush_debounced(false, 500, 100, true));
+        assert!(!should_flush_debounced(true, 299, 300, false));
+        assert!(should_flush_debounced(true, 300, 300, false));
+        assert!(should_flush_debounced(true, 350, 300, false));
+        assert!(should_flush_debounced(true, 0, 300, true));
     }
 }

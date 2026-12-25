@@ -1,6 +1,6 @@
 //! First-person FOV at the title's final camera handoff (from `apps/larp/first_person_fov.rs`).
 
-use std::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use crate::callhook::{self, Regs};
 use crate::fov_sync;
@@ -28,7 +28,7 @@ static LAST_APPLY_LOG: [AtomicU32; 4] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
-static LAST_SKIP_LOG: AtomicUsize = AtomicUsize::new(0);
+static LAST_SKIP_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Cached player vehicle state from VISE script natives: `0` = unknown, `1` = on foot, `2` = in vehicle.
 static NATIVE_IN_VEHICLE: AtomicU8 = AtomicU8::new(0);
 
@@ -170,11 +170,11 @@ fn apply(
         return;
     };
     if lens.to_bits() == value.to_bits() {
+        LAST_SKIP_ACTIVE.store(false, Ordering::Relaxed);
         return;
     }
     if lens.to_bits() != native.to_bits() {
-        let key = lens.to_bits() as usize;
-        if LAST_SKIP_LOG.swap(key, Ordering::Relaxed) != key {
+        if !LAST_SKIP_ACTIVE.swap(true, Ordering::Relaxed) {
             log::line(&format!(
                 "NativeFirstPerson: fov skip stack={:.2} director_native={:.2} (want horiz={})",
                 *lens, native, horizontal as u8
@@ -182,6 +182,7 @@ fn apply(
         }
         return;
     }
+    LAST_SKIP_ACTIVE.store(false, Ordering::Relaxed);
     *lens = value;
     let mode_idx = if is_first_person {
         usize::from(in_vehicle)
