@@ -43,6 +43,17 @@ extern "system" {
 use crate::button_icons::{self, IconId};
 use crate::feature_alert;
 use crate::fov_sync;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Rgba(pub f32, pub f32, pub f32, pub f32);
 use crate::hooks;
 use crate::log;
 use crate::pause_menu::{
@@ -268,7 +279,7 @@ impl DrawView {
         self.size >= min_size
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "forwards directly to VISE draw_rect FFI signature"
     )]
@@ -292,7 +303,7 @@ impl DrawView {
         }
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "forwards directly to VISE draw_rect_outline FFI signature"
     )]
@@ -317,7 +328,7 @@ impl DrawView {
         }
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "forwards directly to VISE draw_line FFI signature"
     )]
@@ -341,7 +352,7 @@ impl DrawView {
         }
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "forwards directly to VISE draw_text FFI signature"
     )]
@@ -437,21 +448,7 @@ unsafe fn with_clip_rect(draw: &DrawView, x: f32, y: f32, w: f32, h: f32, f: imp
     f();
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "thin forwarding wrapper over VISE icon draw parameters"
-)]
-unsafe fn try_draw_icon(
-    d: &DrawView,
-    id: IconId,
-    x: f32,
-    y: f32,
-    size: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-) -> bool {
+unsafe fn try_draw_icon(d: &DrawView, id: IconId, rect: Rect, color: Rgba) -> bool {
     if !d.has_canvas() {
         return false;
     }
@@ -464,13 +461,13 @@ unsafe fn try_draw_icon(
             d.draw_canvas(),
             d.destroy_canvas(),
             id,
-            x,
-            y,
-            size,
-            r,
-            g,
-            b,
-            a,
+            rect.x,
+            rect.y,
+            rect.w,
+            color.0,
+            color.1,
+            color.2,
+            color.3,
             monotonic_ms(),
         )
     }
@@ -516,7 +513,7 @@ fn icon_for_single(keycap: &str, is_pad: bool, kind: pause_menu::GamepadKind) ->
 }
 
 /// Draws a hardware linear gradient when the VISE host exposes ABI 1.10 `draw_rect_gradient`.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "mirrors VISE ABI 1.10 draw_rect_gradient signature"
 )]
@@ -550,7 +547,7 @@ unsafe fn try_draw_gradient(
 
 /// Draws pixel-snapped crisp text using `draw_text_px` when the VISE host provides it,
 /// falling back to scaled `draw_text` on older hosts.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "mirrors VISE draw_text_px FFI callback parameters"
 )]
@@ -1573,24 +1570,11 @@ unsafe fn draw_vice_backdrop(d: &DrawView, alpha: f32) {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "draws a native toggle pill with explicit row bounds, toggle state, and scale"
-)]
-unsafe fn draw_toggle_pill(
-    d: &DrawView,
-    right_x: f32,
-    ry: f32,
-    row_h: f32,
-    on: bool,
-    selected: bool,
-    s: f32,
-    alpha: f32,
-) {
+unsafe fn draw_toggle_pill(d: &DrawView, rect: Rect, on: bool, selected: bool, s: f32, alpha: f32) {
     let pill_w = (48.0 * s).round();
     let pill_h = (24.0 * s).round();
-    let pill_x = (right_x - pill_w).round();
-    let pill_y = (ry + (row_h - pill_h) * 0.5).round();
+    let pill_x = (rect.x + rect.w - pill_w).round();
+    let pill_y = (rect.y + (rect.h - pill_h) * 0.5).round();
     let pill_r = pill_h * 0.5;
     let (br, bg, bb, ba) = if on {
         (0.937, 0.459, 0.663, 0.96)
@@ -1730,31 +1714,18 @@ unsafe fn draw_selected_row_bar(d: &DrawView, x: f32, y: f32, w: f32, h: f32, al
 }
 
 /// Draws a fading pink horizontal rule using ABI 1.10 `draw_rect_gradient` when available.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "matches VISE draw rectangle geometry and RGBA color parameters"
-)]
-unsafe fn draw_fading_rule(
-    d: &DrawView,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    max_alpha: f32,
-) {
+unsafe fn draw_fading_rule(d: &DrawView, rect: Rect, color: Rgba) {
     const SEGMENTS: usize = 24;
-    let sy = y.round();
-    let sh = h.max(1.0).round();
+    let sy = rect.y.round();
+    let sh = rect.h.max(1.0).round();
+    let Rgba(r, g, b, max_alpha) = color;
     // SAFETY: `d` is the active VISE draw context for this frame.
     unsafe {
         if try_draw_gradient(
             d,
-            x.round(),
+            rect.x.round(),
             sy,
-            w.round(),
+            rect.w.round(),
             sh,
             r,
             g,
@@ -1768,38 +1739,37 @@ unsafe fn draw_fading_rule(
         ) {
             return;
         }
-        let seg_w = w / (SEGMENTS as f32);
+        let seg_w = rect.w / (SEGMENTS as f32);
         for i in 0..SEGMENTS {
             let t = (i as f32 + 0.5) / (SEGMENTS as f32);
             let a = max_alpha * (1.0 - t) * (1.0 - t * 0.35);
             if a <= 0.002 {
                 continue;
             }
-            let sx = (x + (i as f32) * seg_w).round();
-            let nx = (x + ((i + 1) as f32) * seg_w).round();
+            let sx = (rect.x + (i as f32) * seg_w).round();
+            let nx = (rect.x + ((i + 1) as f32) * seg_w).round();
             d.draw_rect(sx, sy, (nx - sx).max(1.0), sh, r, g, b, a, 0.0);
         }
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "draws a vector or text glyph inside a keycap/button badge"
-)]
-unsafe fn draw_badge_glyph(
-    d: &DrawView,
+struct BadgeGlyphSpec<'a> {
     cx: f32,
     cy: f32,
     cap_h: f32,
-    keycap: &str,
+    keycap: &'a str,
     is_circle_badge: bool,
     ps_symbols: bool,
-    kr: f32,
-    kg: f32,
-    kb: f32,
+    color: Rgba,
     s: f32,
-    alpha: f32,
-) {
+}
+
+unsafe fn draw_badge_glyph(d: &DrawView, spec: &BadgeGlyphSpec<'_>) {
+    let Rgba(kr, kg, kb, alpha) = spec.color;
+    let (cx, cy, cap_h, s) = (spec.cx, spec.cy, spec.cap_h, spec.s);
+    let keycap = spec.keycap;
+    let is_circle_badge = spec.is_circle_badge;
+    let ps_symbols = spec.ps_symbols;
     // SAFETY: `d` is the active VISE draw context for this frame.
     unsafe {
         if is_circle_badge && ps_symbols {
@@ -1890,27 +1860,21 @@ unsafe fn measure_crisp_text_w(draw: &DrawView, text: &str, size_px: f32, weight
     (text.len() as f32) * size_px * 0.52
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "draws an inline sprite button or bumper pair when ABI 1.10 icons are available"
-)]
 unsafe fn try_draw_inline_badge_icon(
     d: &DrawView,
-    x: f32,
-    line_y: f32,
-    text_size: f32,
+    line_rect: Rect,
     keycap: &str,
-    is_pad: bool,
-    kind: pause_menu::GamepadKind,
+    input: InputStyle,
     s: f32,
     alpha: f32,
 ) -> Option<f32> {
     let icon_sz = (24.0 * s).round();
-    let icon_y = (line_y + (text_size - icon_sz) * 0.5 + 0.5 * s).round();
+    let icon_y = (line_rect.y + (line_rect.h - icon_sz) * 0.5 + 0.5 * s).round();
+    let tint = Rgba(0.98, 0.97, 1.0, 0.96 * alpha);
     // SAFETY: `d` is the active VISE draw context for this frame.
     unsafe {
-        if is_pad && matches!(keycap, "LB / RB" | "L1 / R1" | "L / R") {
-            let (left_ic, right_ic) = match kind {
+        if input.is_pad && matches!(keycap, "LB / RB" | "L1 / R1" | "L / R") {
+            let (left_ic, right_ic) = match input.pad_kind {
                 pause_menu::GamepadKind::PlayStation => (IconId::PsL1, IconId::PsR1),
                 pause_menu::GamepadKind::Nintendo => (IconId::SwitchL, IconId::SwitchR),
                 pause_menu::GamepadKind::Xbox => (IconId::XboxLb, IconId::XboxRb),
@@ -1919,54 +1883,75 @@ unsafe fn try_draw_inline_badge_icon(
             if try_draw_icon(
                 d,
                 left_ic,
-                x,
-                icon_y,
-                icon_sz,
-                0.98,
-                0.97,
-                1.0,
-                0.96 * alpha,
+                Rect {
+                    x: line_rect.x,
+                    y: icon_y,
+                    w: icon_sz,
+                    h: icon_sz,
+                },
+                tint,
             ) && try_draw_icon(
                 d,
                 right_ic,
-                x + icon_sz + gap,
-                icon_y,
-                icon_sz,
-                0.98,
-                0.97,
-                1.0,
-                0.96 * alpha,
+                Rect {
+                    x: line_rect.x + icon_sz + gap,
+                    y: icon_y,
+                    w: icon_sz,
+                    h: icon_sz,
+                },
+                tint,
             ) {
                 return Some(icon_sz * 2.0 + gap);
             }
         }
-        let icon = icon_for_single(keycap, is_pad, kind)?;
-        try_draw_icon(d, icon, x, icon_y, icon_sz, 0.98, 0.97, 1.0, 0.96 * alpha).then_some(icon_sz)
+        let icon = icon_for_single(keycap, input.is_pad, input.pad_kind)?;
+        try_draw_icon(
+            d,
+            icon,
+            Rect {
+                x: line_rect.x,
+                y: icon_y,
+                w: icon_sz,
+                h: icon_sz,
+            },
+            tint,
+        )
+        .then_some(icon_sz)
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "draws an inline button sprite or fallback badge inside rich description text"
-)]
-unsafe fn draw_inline_badge(
-    d: &DrawView,
+struct InlineBadgeSpec<'a> {
     x: f32,
     line_y: f32,
     text_size: f32,
-    keycap: &str,
+    keycap: &'a str,
     is_circle_badge: bool,
     ps_symbols: bool,
-    is_pad: bool,
-    kind: pause_menu::GamepadKind,
+    input: InputStyle,
     s: f32,
     alpha: f32,
-) -> f32 {
+}
+
+unsafe fn draw_inline_badge(d: &DrawView, spec: &InlineBadgeSpec<'_>) -> f32 {
+    let (x, line_y, text_size, s, alpha) =
+        (spec.x, spec.line_y, spec.text_size, spec.s, spec.alpha);
+    let keycap = spec.keycap;
+    let is_circle_badge = spec.is_circle_badge;
     // SAFETY: `d` is the active VISE draw context for this frame.
     unsafe {
-        if let Some(w) =
-            try_draw_inline_badge_icon(d, x, line_y, text_size, keycap, is_pad, kind, s, alpha)
-        {
+        if let Some(w) = try_draw_inline_badge_icon(
+            d,
+            Rect {
+                x,
+                y: line_y,
+                w: 0.0,
+                h: text_size,
+            },
+            keycap,
+            spec.input,
+            s,
+            alpha,
+        ) {
             return w;
         }
         let cap_h = (21.0 * s).round();
@@ -2020,40 +2005,34 @@ unsafe fn draw_inline_badge(
         };
         draw_badge_glyph(
             d,
-            x + cap_w * 0.5,
-            cap_y + cap_h * 0.5,
-            cap_h,
-            keycap,
-            is_circle_badge,
-            ps_symbols,
-            kr,
-            kg,
-            kb,
-            s,
-            alpha,
+            &BadgeGlyphSpec {
+                cx: x + cap_w * 0.5,
+                cy: cap_y + cap_h * 0.5,
+                cap_h,
+                keycap,
+                is_circle_badge,
+                ps_symbols: spec.ps_symbols,
+                color: Rgba(kr, kg, kb, alpha),
+                s,
+            },
         );
         cap_w
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "renders rich description text with inline button icon placeholders"
-)]
 unsafe fn draw_rich_desc_line(
     d: &DrawView,
-    start_x: f32,
-    y: f32,
+    pos: (f32, f32),
     text: &str,
     size_px: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-    is_pad: bool,
-    kind: pause_menu::GamepadKind,
+    color: Rgba,
+    input: InputStyle,
     s: f32,
 ) {
+    let (start_x, y) = pos;
+    let Rgba(r, g, b, a) = color;
+    let is_pad = input.is_pad;
+    let kind = input.pad_kind;
     let mut cx = start_x;
     let mut rest = text;
     // SAFETY: `d` is the active VISE draw context for this frame.
@@ -2108,7 +2087,20 @@ unsafe fn draw_rich_desc_line(
                 (tok, false, false)
             };
             cx += 2.0 * s;
-            cx += draw_inline_badge(d, cx, y, size_px, keycap, circle, ps, is_pad, kind, s, a);
+            cx += draw_inline_badge(
+                d,
+                &InlineBadgeSpec {
+                    x: cx,
+                    line_y: y,
+                    text_size: size_px,
+                    keycap,
+                    is_circle_badge: circle,
+                    ps_symbols: ps,
+                    input,
+                    s,
+                    alpha: a,
+                },
+            );
             cx += 2.0 * s;
             rest = &after_open[close + 1..];
         }
@@ -2170,9 +2162,27 @@ unsafe fn try_draw_footer_prompt_icon(
             let icon_y = (p.y + (p.h - icon_sz) * 0.5).round();
             let rx = (p.right_x - icon_sz).round();
             let lx = (rx - gap - icon_sz).round();
-            if try_draw_icon(d, right_ic, rx, icon_y, icon_sz, 0.98, 0.97, 1.0, p.alpha)
-                && try_draw_icon(d, left_ic, lx, icon_y, icon_sz, 0.98, 0.97, 1.0, p.alpha)
-            {
+            if try_draw_icon(
+                d,
+                right_ic,
+                Rect {
+                    x: rx,
+                    y: icon_y,
+                    w: icon_sz,
+                    h: icon_sz,
+                },
+                Rgba(0.98, 0.97, 1.0, p.alpha),
+            ) && try_draw_icon(
+                d,
+                left_ic,
+                Rect {
+                    x: lx,
+                    y: icon_y,
+                    w: icon_sz,
+                    h: icon_sz,
+                },
+                Rgba(0.98, 0.97, 1.0, p.alpha),
+            ) {
                 let label_x = lx - 8.0 * p.s;
                 draw_crisp_text(
                     d,
@@ -2199,13 +2209,18 @@ unsafe fn try_draw_footer_prompt_icon(
         if !try_draw_icon(
             d,
             icon,
-            icon_x,
-            icon_y,
-            icon_sz,
-            0.98,
-            0.97,
-            1.0,
-            (if p.hovered { 1.0 } else { 0.96 }) * p.alpha,
+            Rect {
+                x: icon_x,
+                y: icon_y,
+                w: icon_sz,
+                h: icon_sz,
+            },
+            Rgba(
+                0.98,
+                0.97,
+                1.0,
+                (if p.hovered { 1.0 } else { 0.96 }) * p.alpha,
+            ),
         ) {
             return None;
         }
@@ -2304,17 +2319,16 @@ unsafe fn draw_footer_prompt(d: &DrawView, p: &FooterPromptSpec<'_>) -> (f32, f3
         };
         draw_badge_glyph(
             d,
-            cap_x + cap_w * 0.5,
-            cap_y + cap_h * 0.5,
-            cap_h,
-            p.keycap,
-            is_circle_badge,
-            ps_symbols,
-            kr,
-            kg,
-            kb,
-            p.s,
-            p.alpha,
+            &BadgeGlyphSpec {
+                cx: cap_x + cap_w * 0.5,
+                cy: cap_y + cap_h * 0.5,
+                cap_h,
+                keycap: p.keycap,
+                is_circle_badge,
+                ps_symbols,
+                color: Rgba(kr, kg, kb, p.alpha),
+                s: p.s,
+            },
         );
         let est_label_w = (p.label.len() as f32) * label_size * 0.55;
         let left_x = label_x - est_label_w;
@@ -2696,14 +2710,13 @@ unsafe fn draw_pause_page_header(
         );
         draw_fading_rule(
             d,
-            layout.left_x,
-            tab_y + tab_h + 1.0,
-            layout.left_w * 1.1,
-            1.0,
-            1.0,
-            1.0,
-            1.0,
-            0.18 * alpha,
+            Rect {
+                x: layout.left_x,
+                y: tab_y + tab_h + 1.0,
+                w: layout.left_w * 1.1,
+                h: 1.0,
+            },
+            Rgba(1.0, 1.0, 1.0, 0.18 * alpha),
         );
     }
 }
@@ -2738,10 +2751,6 @@ fn slider_slot_and_label(st: &PausePageState, idx: usize) -> (u8, StackBuf) {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "draws a slider control row using precomputed layout and text color"
-)]
 unsafe fn draw_pause_slider_row(
     d: &DrawView,
     st: &PausePageState,
@@ -2749,10 +2758,10 @@ unsafe fn draw_pause_slider_row(
     ry: f32,
     layout: &PausePageLayout,
     selected: bool,
-    label_rgba: (f32, f32, f32, f32),
-    alpha: f32,
+    label_color: Rgba,
 ) {
     let s = layout.s;
+    let alpha = label_color.3;
     let (slot, val_text) = slider_slot_and_label(st, idx);
     let frac = pause_menu::slot_fraction(slot, st.max_fov());
     let track_h = (8.0 * s).round();
@@ -2764,7 +2773,7 @@ unsafe fn draw_pause_slider_row(
     let thumb_x = (tx + tw * frac - thumb_w * 0.5).round();
     let thumb_y = (ry + (layout.row_h - thumb_h) * 0.5).round();
     let val_size = 17.5 * s;
-    let (lr, lg, lb, la) = label_rgba;
+    let Rgba(lr, lg, lb, la) = label_color;
 
     // SAFETY: `d` is the active VISE draw context for this frame.
     unsafe {
@@ -2835,34 +2844,32 @@ unsafe fn draw_pause_slider_row(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "draws a toggle control row using precomputed layout and text color"
-)]
 unsafe fn draw_pause_toggle_row(
     d: &DrawView,
     on: bool,
     ry: f32,
     layout: &PausePageLayout,
     selected: bool,
-    label_rgba: (f32, f32, f32, f32),
-    alpha: f32,
+    label_color: Rgba,
 ) {
     let s = layout.s;
     let text = if on { "On" } else { "Off" };
     let val_size = 17.5 * s;
-    let (lr, lg, lb, la) = label_rgba;
+    let Rgba(lr, lg, lb, la) = label_color;
     // SAFETY: `d` is the active VISE draw context for this frame.
     unsafe {
         draw_toggle_pill(
             d,
-            layout.row_right_x,
-            ry,
-            layout.row_h,
+            Rect {
+                x: layout.left_x,
+                y: ry,
+                w: layout.row_right_x - layout.left_x,
+                h: layout.row_h,
+            },
             on,
             selected,
             s,
-            alpha,
+            la,
         );
         draw_crisp_text(
             d,
@@ -2880,24 +2887,27 @@ unsafe fn draw_pause_toggle_row(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "draws the fallback keycap or gamepad circle badge for the reset row"
-)]
+struct ResetBadgeSpec<'a> {
+    ry: f32,
+    selected: bool,
+    input: InputStyle,
+    keycap: &'a str,
+    prompt: &'a str,
+    label_color: Rgba,
+    alpha: f32,
+}
+
 unsafe fn draw_pause_reset_fallback_badge(
     d: &DrawView,
-    ry: f32,
     layout: &PausePageLayout,
-    selected: bool,
-    is_pad: bool,
-    is_ps: bool,
-    keycap: &str,
-    prompt: &str,
-    label_rgba: (f32, f32, f32, f32),
-    alpha: f32,
+    spec: &ResetBadgeSpec<'_>,
 ) {
     let s = layout.s;
-    let (lr, lg, lb, _) = label_rgba;
+    let (ry, selected, keycap, prompt, alpha) =
+        (spec.ry, spec.selected, spec.keycap, spec.prompt, spec.alpha);
+    let is_pad = spec.input.is_pad;
+    let is_ps = is_pad && spec.input.pad_kind == pause_menu::GamepadKind::PlayStation;
+    let Rgba(lr, lg, lb, _) = spec.label_color;
     let text_size = 16.0 * s;
     let cap_h = (22.0 * s).round();
     let cap_w = if is_pad { cap_h } else { (48.0 * s).round() };
@@ -2933,17 +2943,16 @@ unsafe fn draw_pause_reset_fallback_badge(
             };
             draw_badge_glyph(
                 d,
-                cap_x + cap_w * 0.5,
-                cap_y + cap_h * 0.5,
-                cap_h,
-                keycap,
-                true,
-                is_ps,
-                gr,
-                gg,
-                gb,
-                s,
-                alpha,
+                &BadgeGlyphSpec {
+                    cx: cap_x + cap_w * 0.5,
+                    cy: cap_y + cap_h * 0.5,
+                    cap_h,
+                    keycap,
+                    is_circle_badge: true,
+                    ps_symbols: is_ps,
+                    color: Rgba(gr, gg, gb, alpha),
+                    s,
+                },
             );
         } else {
             d.draw_rect_outline(
@@ -2960,17 +2969,16 @@ unsafe fn draw_pause_reset_fallback_badge(
             );
             draw_badge_glyph(
                 d,
-                cap_x + cap_w * 0.5,
-                cap_y + cap_h * 0.5,
-                cap_h,
-                keycap,
-                false,
-                false,
-                lr,
-                lg,
-                lb,
-                s,
-                (if selected { 0.90 } else { 0.82 }) * alpha,
+                &BadgeGlyphSpec {
+                    cx: cap_x + cap_w * 0.5,
+                    cy: cap_y + cap_h * 0.5,
+                    cap_h,
+                    keycap,
+                    is_circle_badge: false,
+                    ps_symbols: false,
+                    color: Rgba(lr, lg, lb, (if selected { 0.90 } else { 0.82 }) * alpha),
+                    s,
+                },
             );
         }
     }
@@ -2989,7 +2997,6 @@ unsafe fn draw_pause_reset_row(
     let (lr, lg, lb, _) = label_rgba;
     let is_pad = input.is_pad;
     let kind = input.pad_kind;
-    let is_ps = is_pad && kind == pause_menu::GamepadKind::PlayStation;
     let keycap = if is_pad {
         match kind {
             pause_menu::GamepadKind::PlayStation => "X",
@@ -3011,13 +3018,13 @@ unsafe fn draw_pause_reset_row(
             if try_draw_icon(
                 d,
                 icon,
-                icon_x,
-                icon_y,
-                icon_sz,
-                lr,
-                lg,
-                lb,
-                (if selected { 0.92 } else { 0.88 }) * alpha,
+                Rect {
+                    x: icon_x,
+                    y: icon_y,
+                    w: icon_sz,
+                    h: icon_sz,
+                },
+                Rgba(lr, lg, lb, (if selected { 0.92 } else { 0.88 }) * alpha),
             ) {
                 draw_crisp_text(
                     d,
@@ -3036,7 +3043,17 @@ unsafe fn draw_pause_reset_row(
             }
         }
         draw_pause_reset_fallback_badge(
-            d, ry, layout, selected, is_pad, is_ps, keycap, prompt, label_rgba, alpha,
+            d,
+            layout,
+            &ResetBadgeSpec {
+                ry,
+                selected,
+                input,
+                keycap,
+                prompt,
+                label_color: Rgba(lr, lg, lb, label_rgba.3),
+                alpha,
+            },
         );
     }
 }
@@ -3184,7 +3201,15 @@ unsafe fn draw_pause_rows(
                 | MenuRow::InVehicleFov
                 | MenuRow::ThirdPersonFov
                 | MenuRow::ThirdPersonVehicleFov => {
-                    draw_pause_slider_row(d, st, idx, ry, layout, selected, label_rgba, alpha);
+                    draw_pause_slider_row(
+                        d,
+                        st,
+                        idx,
+                        ry,
+                        layout,
+                        selected,
+                        Rgba(label_rgba.0, label_rgba.1, label_rgba.2, label_rgba.3),
+                    );
                 }
                 MenuRow::UnlockFovCap => {
                     draw_pause_toggle_row(
@@ -3193,8 +3218,7 @@ unsafe fn draw_pause_rows(
                         ry,
                         layout,
                         selected,
-                        label_rgba,
-                        alpha,
+                        Rgba(label_rgba.0, label_rgba.1, label_rgba.2, label_rgba.3),
                     );
                 }
                 MenuRow::UpdateAlerts => {
@@ -3204,8 +3228,7 @@ unsafe fn draw_pause_rows(
                         ry,
                         layout,
                         selected,
-                        label_rgba,
-                        alpha,
+                        Rgba(label_rgba.0, label_rgba.1, label_rgba.2, label_rgba.3),
                     );
                 }
                 MenuRow::ResetDefaults => {
@@ -3289,7 +3312,6 @@ unsafe fn draw_pause_description(
 ) {
     let s = layout.s;
     let is_pad = input.is_pad;
-    let pad_kind = input.pad_kind;
     let (desc_title, desc_line1, desc_line2) = pause_row_description(st, is_pad);
     let desc_top = 176.0 * s + y_offset;
     let clip_h = (layout.footer_y - desc_top).max(160.0 * s);
@@ -3311,41 +3333,30 @@ unsafe fn draw_pause_description(
             );
             draw_fading_rule(
                 d,
-                layout.right_x,
-                desc_top + 34.0 * s,
-                layout.right_w.min(520.0 * s),
-                1.5 * s,
-                0.94,
-                0.46,
-                0.66,
-                0.85 * alpha,
+                Rect {
+                    x: layout.right_x,
+                    y: desc_top + 34.0 * s,
+                    w: layout.right_w.min(520.0 * s),
+                    h: 1.5 * s,
+                },
+                Rgba(0.94, 0.46, 0.66, 0.85 * alpha),
             );
             draw_rich_desc_line(
                 d,
-                layout.right_x,
-                desc_top + 56.0 * s,
+                (layout.right_x, desc_top + 56.0 * s),
                 desc_line1,
                 17.5 * s,
-                0.96,
-                0.94,
-                0.98,
-                0.94 * alpha,
-                is_pad,
-                pad_kind,
+                Rgba(0.96, 0.94, 0.98, 0.94 * alpha),
+                input,
                 s,
             );
             draw_rich_desc_line(
                 d,
-                layout.right_x,
-                desc_top + 98.0 * s,
+                (layout.right_x, desc_top + 98.0 * s),
                 desc_line2,
                 16.5 * s,
-                0.90,
-                0.86,
-                0.94,
-                0.88 * alpha,
-                is_pad,
-                pad_kind,
+                Rgba(0.90, 0.86, 0.94, 0.88 * alpha),
+                input,
                 s,
             );
         });
@@ -3545,21 +3556,26 @@ struct ToastCardGeometry {
     l2h: f32,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "draws toast text lines clipped to the precomputed card geometry"
-)]
-unsafe fn draw_toast_card_text(
-    d: &DrawView,
-    geom: &ToastCardGeometry,
-    title: &str,
-    timer_text: &str,
-    line1: &str,
-    line2: &str,
-    line3: Option<&str>,
+struct ToastTextSpec<'a> {
+    title: &'a str,
+    timer_text: &'a str,
+    line1: &'a str,
+    line2: &'a str,
+    line3: Option<&'a str>,
     s: f32,
     alpha: f32,
-) {
+}
+
+unsafe fn draw_toast_card_text(d: &DrawView, geom: &ToastCardGeometry, text: &ToastTextSpec<'_>) {
+    let (title, timer_text, line1, line2, line3, s, alpha) = (
+        text.title,
+        text.timer_text,
+        text.line1,
+        text.line2,
+        text.line3,
+        text.s,
+        text.alpha,
+    );
     let tx = geom.x + geom.accent_w + geom.pad_x;
     let inner_w = (geom.card_w - geom.accent_w - geom.pad_x * 2.0).max(0.0);
     let title_clip_w = (inner_w - geom.tmw - 12.0 * s).max(0.0);
@@ -3781,31 +3797,41 @@ unsafe fn draw_toast_card(
         draw_toast_card_text(
             d,
             &geom,
-            title,
-            timer_text.as_str(),
-            &line1,
-            line2,
-            line3.as_deref(),
-            s,
-            alpha,
+            &ToastTextSpec {
+                title,
+                timer_text: timer_text.as_str(),
+                line1: &line1,
+                line2,
+                line3: line3.as_deref(),
+                s,
+                alpha,
+            },
         );
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "coordinates toast slot lifecycle, callbacks, priority, and duration per toast channel"
-)]
-unsafe fn tick_and_draw_toast(
-    d: &DrawView,
-    notice: Option<update_check::UpdateNotice>,
-    state: &Mutex<Option<ToastActiveState>>,
+struct ToastChannel<'a> {
+    state: &'a Mutex<Option<ToastActiveState>>,
     clear: fn(),
     on_first_show: Option<fn()>,
     total_s: f32,
     owner_key: u64,
     priority: u32,
+}
+
+unsafe fn tick_and_draw_toast(
+    d: &DrawView,
+    notice: Option<update_check::UpdateNotice>,
+    ch: &ToastChannel<'_>,
 ) {
+    let (state, clear, on_first_show, total_s, owner_key, priority) = (
+        ch.state,
+        ch.clear,
+        ch.on_first_show,
+        ch.total_s,
+        ch.owner_key,
+        ch.priority,
+    );
     let Some(notice) = notice else {
         return;
     };
@@ -3878,12 +3904,14 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             tick_and_draw_toast(
                 &d,
                 update_check::peek_pending_vise(),
-                &VISE_TOAST_STATE,
-                update_check::clear_pending_vise,
-                None,
-                TOAST_TOTAL_S,
-                TOAST_MOD_ID << 32,
-                TOAST_PRIO_VISE,
+                &ToastChannel {
+                    state: &VISE_TOAST_STATE,
+                    clear: update_check::clear_pending_vise,
+                    on_first_show: None,
+                    total_s: TOAST_TOTAL_S,
+                    owner_key: TOAST_MOD_ID << 32,
+                    priority: TOAST_PRIO_VISE,
+                },
             );
         }
     }
@@ -3893,12 +3921,14 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             tick_and_draw_toast(
                 &d,
                 update_check::peek_pending_mod(),
-                &TOAST_STATE,
-                update_check::clear_pending_mod,
-                None,
-                TOAST_TOTAL_S,
-                (TOAST_MOD_ID << 32) | 1,
-                TOAST_PRIO_MOD,
+                &ToastChannel {
+                    state: &TOAST_STATE,
+                    clear: update_check::clear_pending_mod,
+                    on_first_show: None,
+                    total_s: TOAST_TOTAL_S,
+                    owner_key: (TOAST_MOD_ID << 32) | 1,
+                    priority: TOAST_PRIO_MOD,
+                },
             );
         }
     }
@@ -3908,12 +3938,14 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             tick_and_draw_toast(
                 &d,
                 feature_alert::peek_pending(),
-                &FEATURE_TOAST_STATE,
-                feature_alert::clear_pending,
-                Some(feature_alert::mark_shown),
-                FEATURE_TOAST_TOTAL_S,
-                (TOAST_MOD_ID << 32) | 2,
-                TOAST_PRIO_FEATURE,
+                &ToastChannel {
+                    state: &FEATURE_TOAST_STATE,
+                    clear: feature_alert::clear_pending,
+                    on_first_show: Some(feature_alert::mark_shown),
+                    total_s: FEATURE_TOAST_TOTAL_S,
+                    owner_key: (TOAST_MOD_ID << 32) | 2,
+                    priority: TOAST_PRIO_FEATURE,
+                },
             );
         }
     }

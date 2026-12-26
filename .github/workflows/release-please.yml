@@ -19,9 +19,11 @@ jobs:
     steps:
       - name: Require NFP GitHub App repository variable
         shell: bash
+        env:
+          APP_ID: ${{ vars.NFP_APP_ID }}
         run: |
           set -euo pipefail
-          if [[ -z "${{ vars.NFP_APP_ID }}" ]]; then
+          if [[ -z "$APP_ID" ]]; then
             echo "::error::Repository variable NFP_APP_ID is not set." >&2
             exit 1
           fi

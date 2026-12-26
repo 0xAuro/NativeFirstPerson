@@ -2,7 +2,7 @@
 //! Uses `view_state::Update` hooks so native 1P/3P camera prompts stay intact.
 
 #[derive(Clone, Copy)]
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "every field is a byte offset inside the native view_state struct"
 )]
