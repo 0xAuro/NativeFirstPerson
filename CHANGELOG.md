@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1](https://github.com/0xAuro/NativeFirstPerson/compare/v0.6.0...v0.6.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* improve controller and Bluetooth PlayStation support in the settings menu and overall stability ([d808604](https://github.com/0xAuro/NativeFirstPerson/commit/d808604633570041e7e137a8fcd8af8bdc900a2613cd248519033a92d8f0ae79))
+
+
+### Performance Improvements
+
+* smoother frame pacing while driving and adjusting camera settings in the pause menu ([3cee278](https://github.com/0xAuro/NativeFirstPerson/commit/3cee2787ac1252059cca0e08de991ed287dd8d30851cbb23eae051b85ad3d8fc))
+
 ## [0.6.0](https://github.com/0xAuro/NativeFirstPerson/compare/v0.5.1...v0.6.0) (2026-12-24)
 
 
