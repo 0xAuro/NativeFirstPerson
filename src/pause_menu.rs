@@ -47,7 +47,7 @@ pub enum MenuAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "holds pause-page UI open/dirty/toggle flags"
 )]

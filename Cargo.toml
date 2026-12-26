@@ -34,6 +34,7 @@ windows-sys = { version = "0.61", features = [
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_qualifications = "warn"
+unfulfilled_lint_expectations = "deny"
 rust_2018_idioms = { level = "warn", priority = -1 }
 
 [lints.clippy]
@@ -46,10 +47,16 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
-undocumented_unsafe_blocks = "warn"
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
 cognitive_complexity = "warn"
 too_many_lines = "warn"
+allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
+exit = "deny"
+mem_forget = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
 # Selective allows for high-noise pedantic lints in HUD/FFI numeric math.
 cast_possible_truncation = "allow"
 cast_precision_loss = "allow"

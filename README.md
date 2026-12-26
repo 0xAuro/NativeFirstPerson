@@ -38,7 +38,7 @@ GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships 
 
 - Windows 10 or 11 x64
 - A supported title build on any VISE-compatible host runtime that does not already ship a native first-person toggle (if already present, byte prechecks safely disable the plugin instead of conflicting)
-- [VISE loader](https://github.com/letilav0/VISE) (`v0.9.10+` recommended) installed with a working `plugins/` folder
+- [VISE loader](https://github.com/letilav0/VISE) (`v1.0.1+` recommended; `v0.9.10+` minimum) installed with a working `plugins/` folder
 
 ## Quick start
 
@@ -71,13 +71,15 @@ Rename `target\release\NativeFirstPerson.dll` to `NativeFirstPerson.asi`, copy `
 
 ### Option 1: In-game Pause Menu (all ports, VISE ABI 1.5+)
 
-- Open the game's **Pause Menu** and select **Native First Person** to adjust **On-Foot FOV (`70–120` / Default)**, **In-Vehicle FOV (`70–120` / Default)**, **Third-Person FOV (`70–120` / Default)**, **Startup Update Alerts**, or **Reset FOV to Default** live with gamepad (`D-Pad` / Left Stick, `LB`/`RB` ±5°, `A`, `B`), keyboard (`Arrows`/`WASD`, `Shift` ±5°, `Enter`/`Space`, `Esc`/`Backspace`), or mouse (hover, click, and drag sliders).
+- Open the game's **Pause Menu** and select **Native First Person** to adjust **On-Foot FOV (`70–120` / Default, up to `150` with cap unlocked)**, **In-Vehicle FOV (`70–120` / Default)**, **Third-Person FOV (`70–120` / Default)**, **Third-Person Vehicle FOV (`70–120` / Default)**, **Unlock FOV Cap**, **Startup Update Alerts**, or **Reset FOV to Default** live with gamepad (`D-Pad` / Left Stick, `LB`/`RB` ±5°, `A`, `B`), keyboard (`Arrows`/`WASD`, `Shift` ±5°, `Enter`/`Space`, `Esc`/`Backspace`), or mouse (hover, click, and drag sliders).
 - Changes apply immediately and save atomically to `NativeFirstPerson.ini` without removing custom comments.
 
 ### Option 2: Edit the INI (all ports)
 
-- Set `fov_on_foot` and `fov_in_vehicle` independently to `default` or a number from **70** to **120** (horizontal at 16:9). Invalid values reset to **90°**.
-- Set `fov_third_person` to `default` (leave the game's third-person camera untouched) or a number from **70** to **120** (horizontal at 16:9). Invalid values reset to `default`.
+- Set `fov_on_foot` and `fov_in_vehicle` independently to `default` or a number from **70** to **120** (horizontal at 16:9; up to **150** when `unlock_fov_cap = true`). Invalid values reset to **90°**.
+- Set `fov_third_person` to `default` (leave the game's third-person camera untouched) or a number from **70** to **120** (horizontal at 16:9; up to **150** when `unlock_fov_cap = true`). Invalid values reset to `default`.
+- Set `fov_third_person_vehicle` to `default` (inherit `fov_third_person`) or a number from **70** to **120** (horizontal at 16:9; up to **150** when `unlock_fov_cap = true`). Invalid values reset to `default`.
+- Set `unlock_fov_cap = true` or `false` (default) to extend the maximum horizontal FOV cap from **120°** to **150°**.
 - Set `check_updates = true` (default) or `false` to control the one-shot startup check against `https://github.com/0xAuro/NativeFirstPerson/releases/latest` (shows an in-game VISE overlay toast when a newer release is available).
 - Set `warn_outdated_vise = true` (default) or `false` to toggle the startup warning when the installed VISE bundle is below this release's minimum recommended version.
 - Set `pause_menu = true` (default) or `false` to show or hide the **Native First Person** entry in the in-game Pause Menu (applies live).

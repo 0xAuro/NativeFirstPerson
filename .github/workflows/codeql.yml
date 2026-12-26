@@ -71,7 +71,7 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|.cargo/*|.github/workflows/codeql.yml)
+              src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|.cargo/*|NativeFirstPerson.ini.example|vise-compat.json|scripts/*|.github/workflows/codeql.yml)
                 CODE=true
                 ;;
             esac

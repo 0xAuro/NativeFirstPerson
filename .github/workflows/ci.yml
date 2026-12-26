@@ -71,7 +71,7 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|.cargo/*|.github/workflows/ci.yml)
+              src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|.cargo/*|NativeFirstPerson.ini.example|vise-compat.json|scripts/*|.github/workflows/ci.yml)
                 CODE=true
                 ;;
             esac
@@ -86,7 +86,7 @@ jobs:
                 ;;
             esac
             case "$path" in
-              .github/scripts/*|.github/workflows/ci.yml)
+              .github/scripts/*|.github/ISSUE_TEMPLATE/*|vise-compat.json|.github/workflows/ci.yml)
                 SCRIPTS=true
                 ;;
             esac
@@ -120,13 +120,49 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          P1="g""ta[[:space:]_-]*(vi|6|v)|grand[[:space:]]+theft|rock""star|take-two|vice[[:space:]_-]+city|leo""nida|cyber""leek"
-          P2="[A-Za-z]:\\\\Users\\\\|/Users/[A-Za-z0-9._-]+/"
-          if git grep -inE "(${P1}|${P2})" -- ':!LICENSE' ':!assets/*' ':!.github/workflows/ci.yml' ':!scripts/check.ps1'; then
-            echo "::error::Found disallowed game-title/trademark reference or local user path (PII) above."
+          P1="g""ta[[:space:]_-]*(vi|6|v|5)|grand[[:space:]]+theft|rock""star|take-two|vice[[:space:]_-]+city|leo""nida|cyber""leek"
+          P2="[A-Za-z]:\\\\Users\\\\|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/"
+          P3="\b(larp""city|larp""[-_](hle|game|loader|more|sandwich|slop|viking)|cnf[-_]""larp|vod""ka|cor""oq|kelva""roq|dar""ner|hust""ler2|bog""dy|americas""launcher|ana""chronic|game_scarlett""_master)\b"
+          if git grep -inE "(${P1}|${P2}|${P3})" -- ':!LICENSE' ':!assets/*' ':!.github/workflows/ci.yml' ':!scripts/check.ps1'; then
+            echo "::error::Found disallowed game-title/trademark/runner reference or local user path (PII) above."
             exit 1
           fi
-          echo "Hygiene check passed: no disallowed references or PII found."
+          if git grep -n 'process::abort' -- src/; then
+            echo "::error::Found disallowed process::abort in src/."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, subprocess, sys
+          BIN_EXT = {
+              ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp",
+              ".woff2", ".ttf", ".otf", ".zip", ".asi", ".dll", ".exe", ".pdb",
+          }
+          files = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          bad = 0
+          for raw in files:
+              if not raw:
+                  continue
+              path = raw.decode("utf-8", errors="surrogateescape")
+              if os.path.splitext(path)[1].lower() in BIN_EXT or not os.path.isfile(path):
+                  continue
+              with open(path, "rb") as fh:
+                  data = fh.read()
+              if data.startswith(b"\xef\xbb\xbf"):
+                  print(f"::error file={path}::UTF-8 BOM detected")
+                  bad += 1
+              for i, b in enumerate(data):
+                  if (b < 0x20 and b not in (0x09, 0x0A, 0x0D)) or b == 0x7F:
+                      print(f"::error file={path}::Disallowed ASCII control byte 0x{b:02x} at offset {i}")
+                      bad += 1
+                      break
+                  if b == 0xEF and i + 2 < len(data) and data[i + 1] == 0xBF and data[i + 2] == 0xBD:
+                      print(f"::error file={path}::Unicode replacement character U+FFFD at offset {i}")
+                      bad += 1
+                      break
+          if bad:
+              sys.exit(1)
+          PY
+          echo "Hygiene check passed: no disallowed references, PII, process::abort, BOM, or control characters found."
 
   no-ai-coauthors:
     name: No AI Co-Authors
@@ -194,6 +230,9 @@ jobs:
 
       - name: Test Rust
         run: cargo test --locked
+
+      - name: Build release cdylib
+        run: cargo build --release --locked
 
   deny:
     name: Cargo Deny

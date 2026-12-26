@@ -76,7 +76,7 @@ struct GameInputGamepadState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "matches Win32 JOYINFOEX C ABI field names"
 )]
