@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleA, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
-    LoadLibraryA, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    LoadLibraryA, LoadLibraryExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ,
@@ -47,10 +47,13 @@ const GI_STICK_DEADZONE: f32 = 0.45;
 const GI_KIND_GAMEPAD: u32 = 0x0004_0000;
 
 const IDLE_TIMEOUT_MS: u64 = 1_000;
+const WINMM_WANTED_TTL_MS: u64 = 500;
+const CREATE_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
 const WINMM_EMPTY_RETRY_MS: i64 = 2_000;
 const JOY_RETURNALL: u32 = 0x00FF;
 const SONY_VENDOR_ID: u16 = 0x054C;
+const COINIT_MULTITHREADED: u32 = 0x0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -104,7 +107,7 @@ static GI_MASK: AtomicU16 = AtomicU16::new(0);
 static GI_CONNECTED: AtomicBool = AtomicBool::new(false);
 static WINMM_MASK: AtomicU16 = AtomicU16::new(0);
 static WINMM_CONNECTED: AtomicBool = AtomicBool::new(false);
-static WINMM_WANTED: AtomicBool = AtomicBool::new(false);
+static WINMM_WANTED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static WORKER_IDLE: AtomicBool = AtomicBool::new(true);
@@ -287,7 +290,7 @@ pub fn winmm_buttons() -> (u16, bool) {
     if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
         return (0, false);
     }
-    WINMM_WANTED.store(true, Ordering::Release);
+    WINMM_WANTED_AT_MS.store(mono_ms(), Ordering::Release);
     touch_wanted();
     (
         WINMM_MASK.load(Ordering::Acquire),
@@ -299,7 +302,7 @@ pub fn winmm_buttons() -> (u16, bool) {
 pub fn stop(join: bool) {
     ACTIVE_SHUTDOWN.store(true, Ordering::Release);
     STOP.store(true, Ordering::Release);
-    WINMM_WANTED.store(false, Ordering::Release);
+    WINMM_WANTED_AT_MS.store(0, Ordering::Release);
     let handle = WORKER.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some(h) = handle {
         h.thread().unpark();
@@ -326,6 +329,10 @@ pub fn stop(join: bool) {
 fn is_wanted() -> bool {
     let at = WANTED_AT_MS.load(Ordering::Acquire);
     at != 0 && mono_ms().saturating_sub(at) <= IDLE_TIMEOUT_MS
+}
+
+const fn winmm_is_wanted_at(wanted_at_ms: u64, now_ms: u64) -> bool {
+    wanted_at_ms != 0 && now_ms.saturating_sub(wanted_at_ms) < WINMM_WANTED_TTL_MS
 }
 
 fn readable_memory(address: *const u8, bytes: usize) -> bool {
@@ -677,6 +684,7 @@ struct GameInputSession {
     native_input_checked_at: Option<Instant>,
     native_input_present: bool,
     iat_probed_base: u64,
+    next_create_retry: Option<Instant>,
 }
 
 impl GameInputSession {
@@ -690,6 +698,7 @@ impl GameInputSession {
             native_input_checked_at: None,
             native_input_present: false,
             iat_probed_base: 0,
+            next_create_retry: None,
         }
     }
 
@@ -697,6 +706,7 @@ impl GameInputSession {
         self.get_reading_slot = None;
         self.cached_reading_vtbl = 0;
         self.cached_get_pad_slot = None;
+        self.next_create_retry = None;
         if let Some(obj) = self.input_obj.take() {
             release_com(obj);
         }
@@ -731,6 +741,9 @@ impl GameInputSession {
         if let (Some(obj), Some(slot)) = (self.input_obj, self.get_reading_slot) {
             return Some((obj, slot));
         }
+        if self.next_create_retry.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
         let create_ptr = self.create_fn?;
         let mut made: *mut c_void = std::ptr::null_mut();
         // SAFETY: `create_ptr` was validated executable from the title's `GameInputCreate` IAT slot.
@@ -740,6 +753,7 @@ impl GameInputSession {
             create(&raw mut made)
         };
         let Some(made_nn) = NonNull::new(made) else {
+            self.next_create_retry = Some(Instant::now() + CREATE_RETRY_BACKOFF);
             if !LOGGED_CREATE_FAIL.swap(true, Ordering::AcqRel) {
                 crate::log::line(&format!(
                     "NativeFirstPerson: GameInputCreate returned null (hr=0x{:08X})",
@@ -749,6 +763,7 @@ impl GameInputSession {
             return None;
         };
         if hr < 0 {
+            self.next_create_retry = Some(Instant::now() + CREATE_RETRY_BACKOFF);
             if !LOGGED_CREATE_FAIL.swap(true, Ordering::AcqRel) {
                 crate::log::line(&format!(
                     "NativeFirstPerson: GameInputCreate failed (hr=0x{:08X})",
@@ -759,13 +774,16 @@ impl GameInputSession {
             return None;
         }
         let Some(vtbl) = read_copy::<*const *const c_void>(made_nn.as_ptr().cast::<u8>()) else {
+            self.next_create_retry = Some(Instant::now() + CREATE_RETRY_BACKOFF);
             release_com(made_nn);
             return None;
         };
         let Some(slot) = read_vtable_slot(vtbl, 4) else {
+            self.next_create_retry = Some(Instant::now() + CREATE_RETRY_BACKOFF);
             release_com(made_nn);
             return None;
         };
+        self.next_create_retry = None;
         self.input_obj = Some(made_nn);
         self.get_reading_slot = Some(slot);
         Some((made_nn, slot))
@@ -978,13 +996,76 @@ fn poll_winmm_bg() -> (u16, bool) {
     (mask, any_connected)
 }
 
+type CoInitializeExFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+type CoUninitializeFn = unsafe extern "system" fn();
+
+struct ComGuard {
+    uninit: Option<CoUninitializeFn>,
+}
+
+impl ComGuard {
+    fn enter_mta() -> Self {
+        const OLE32_W: &[u16] = &[
+            b'o' as u16,
+            b'l' as u16,
+            b'e' as u16,
+            b'3' as u16,
+            b'2' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        // SAFETY: loads `ole32.dll` strictly from System32 and resolves standard COM exports.
+        let uninit = unsafe {
+            let h = LoadLibraryExW(
+                OLE32_W.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if h.is_null() {
+                None
+            } else {
+                let init_p = GetProcAddress(h, c"CoInitializeEx".as_ptr().cast());
+                let uninit_p = GetProcAddress(h, c"CoUninitialize".as_ptr().cast());
+                match (init_p, uninit_p) {
+                    (Some(ip), Some(up)) => {
+                        let co_init: CoInitializeExFn = std::mem::transmute(ip);
+                        let co_uninit: CoUninitializeFn = std::mem::transmute(up);
+                        if co_init(std::ptr::null_mut(), COINIT_MULTITHREADED) >= 0 {
+                            Some(co_uninit)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+        };
+        Self { uninit }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if let Some(co_uninit) = self.uninit.take() {
+            // SAFETY: pairs with the successful `CoInitializeEx` on this same worker thread.
+            unsafe { co_uninit() };
+        }
+    }
+}
+
 fn worker_main() {
+    let _com = ComGuard::enter_mta();
     let mut session = GameInputSession::new();
     while !STOP.load(Ordering::Acquire) {
         if !is_wanted() {
             GI_MASK.store(0, Ordering::Release);
+            GI_CONNECTED.store(false, Ordering::Release);
             WINMM_MASK.store(0, Ordering::Release);
-            WINMM_WANTED.store(false, Ordering::Release);
+            WINMM_CONNECTED.store(false, Ordering::Release);
+            WINMM_WANTED_AT_MS.store(0, Ordering::Release);
             WORKER_IDLE.store(true, Ordering::Release);
             if !is_wanted() && !STOP.load(Ordering::Acquire) {
                 std::thread::park();
@@ -997,7 +1078,7 @@ fn worker_main() {
         GI_MASK.store(gi_mask, Ordering::Release);
         GI_CONNECTED.store(gi_conn, Ordering::Release);
 
-        if WINMM_WANTED.swap(false, Ordering::AcqRel) {
+        if winmm_is_wanted_at(WINMM_WANTED_AT_MS.load(Ordering::Acquire), mono_ms()) {
             let (wm_mask, wm_conn) = poll_winmm_bg();
             WINMM_MASK.store(wm_mask, Ordering::Release);
             WINMM_CONNECTED.store(wm_conn, Ordering::Release);
@@ -1282,5 +1363,22 @@ mod tests {
 
         set_target_image_base(0);
         stop(true);
+    }
+
+    #[test]
+    fn winmm_wanted_timestamp_retains_state_across_125hz_worker_ticks() {
+        use super::{winmm_is_wanted_at, WINMM_WANTED_TTL_MS};
+
+        assert!(!winmm_is_wanted_at(0, 100));
+        let requested_at = 1_000;
+        // Remains active across multiple 8 ms worker polls inside 60 FPS (16.7 ms) and 30 FPS (33.3 ms) frames.
+        for elapsed in [0u64, 8, 16, 24, 33, 48, WINMM_WANTED_TTL_MS - 1] {
+            assert!(winmm_is_wanted_at(requested_at, requested_at + elapsed));
+        }
+        // Expires cleanly once the 500 ms TTL elapses.
+        assert!(!winmm_is_wanted_at(
+            requested_at,
+            requested_at + WINMM_WANTED_TTL_MS
+        ));
     }
 }

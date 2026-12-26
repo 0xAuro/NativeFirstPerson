@@ -161,7 +161,9 @@ pub fn restore_all_committed_patches() {
     for (dst, p) in guarded.iter_mut().zip(patches.iter()).take(n) {
         *dst = (p.site, 5);
     }
+    let mut restored = false;
     let _ = crate::thread_pause::with_other_threads_paused_guarding(&guarded[..n], || {
+        restored = true;
         for p in &patches {
             // SAFETY: `p.site` was verified mapped executable code and threads are paused.
             unsafe {
@@ -172,6 +174,12 @@ pub fn restore_all_committed_patches() {
             }
         }
     });
+    if !restored {
+        let mut guard = COMMITTED_PATCHES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.extend(patches);
+    }
 }
 
 /// Returns `true` if the 5 bytes in `code` at `site` encode `call rel32` to `target`.

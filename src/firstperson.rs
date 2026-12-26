@@ -1,9 +1,9 @@
-//! Port of larpcity larp first-person (`55d0a172`): `crates/larp-hle/src/firstperson.rs`
-//! `install_view_state` + native 1P/3P camera prompt (`0x5596_A781`). Wired from
-//! `apps/larp/src/hooks.rs` `first_person` → `larp_hle::firstperson::install_view_state`.
+//! View-state camera toggle hooks for supported title build 1.0.2.1.
+//! Integrates native 1P/3P camera prompts (`0x5596_A781`) and suppresses camera blink post-FX
+//! while coexisting cleanly with external camera-selector detours.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use crate::callhook::{self, CommittedPatch, HookError, PreparedRedirect, Regs};
@@ -25,9 +25,11 @@ const GP_SWITCHED_TO_FP_AT: usize = 0xBF2;
 const PATCH_AT: [u8; 5] = [0xB8, 0x98, 0x01, 0x00, 0x00];
 const PATCH_TO: [u8; 5] = [0xB8, 0x01, 0x00, 0x00, 0x00];
 const VS_CALL_SLOTS: usize = 8;
+const EXT_CAM_SELECTOR_RVA: usize = 0x0083_17A0;
 
 struct ViewStateRuntime {
     layout: crate::hooks::ViewStateLayout,
+    expected_ret: u64,
     after_stub: usize,
     set_view_mode: usize,
     get_pref_dist: usize,
@@ -40,8 +42,12 @@ struct ViewStateRuntime {
     gameplay_director: usize,
 }
 
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 static ON: AtomicBool = AtomicBool::new(false);
 static APPLIED: AtomicBool = AtomicBool::new(false);
+static EXT_FP_TICKS: AtomicU8 = AtomicU8::new(0);
+static EXT_FP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LOGGED_EXT_CAM_DETOUR: AtomicBool = AtomicBool::new(false);
 static VS_RT: OnceLock<ViewStateRuntime> = OnceLock::new();
 
 thread_local! {
@@ -156,6 +162,9 @@ fn should_suppress_cam_blink(
 }
 
 unsafe extern "C" fn cam_postfx_start_entered(regs: *mut Regs) {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     // SAFETY: call-hook thunk passes a valid pointer to saved registers on the active stack.
     let regs = unsafe { &mut *regs };
     let layer = regs.rdx as u32;
@@ -242,12 +251,47 @@ const TITLE_VIEW_STATE_OPS: ViewStateOps = ViewStateOps {
     native_fp_pressed: title_native_fp_pressed,
 };
 
+struct ViewStateFlags<'a> {
+    on: &'a AtomicBool,
+    applied: &'a AtomicBool,
+    ext_fp_ticks: &'a AtomicU8,
+    ext_fp_active: &'a AtomicBool,
+}
+
+fn update_external_fp_override(
+    gameplay_dominant: bool,
+    director_override: u8,
+    mode: u32,
+    flags: &ViewStateFlags<'_>,
+) {
+    let user_enabled = flags.on.load(Ordering::Acquire);
+    let applied = flags.applied.load(Ordering::Relaxed);
+    if gameplay_dominant
+        && director_override == 0
+        && !user_enabled
+        && !applied
+        && mode == FIRST_PERSON
+    {
+        let ticks = flags
+            .ext_fp_ticks
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if ticks >= 2 {
+            flags.ext_fp_active.store(true, Ordering::Release);
+        }
+    } else {
+        flags.ext_fp_ticks.store(0, Ordering::Relaxed);
+        if mode != FIRST_PERSON {
+            flags.ext_fp_active.store(false, Ordering::Release);
+        }
+    }
+}
+
 unsafe fn step_view_state(
     vs: *mut u8,
     layout: &crate::hooks::ViewStateLayout,
     ops: &ViewStateOps,
-    on_flag: &AtomicBool,
-    applied_flag: &AtomicBool,
+    flags: &ViewStateFlags<'_>,
 ) {
     // SAFETY: caller passes a valid `view_state` object pointer matching `layout` on the game
     // camera thread (or a mock buffer of size >= 0x100 in unit tests).
@@ -280,6 +324,7 @@ unsafe fn step_view_state(
 
         let suspended_fp = suspended_fp_ptr.read();
         let gameplay_dominant = (ops.is_gameplay_dominant)();
+        update_external_fp_override(gameplay_dominant, director_override, mode, flags);
 
         let blocked_for_entry = suppress_frame != 0
             || ped_forbids_fp != 0
@@ -291,30 +336,39 @@ unsafe fn step_view_state(
         // then let the title's own prompt handler apply the toggle right below.
         if (ops.native_fp_pressed)() {
             if gameplay_dominant && director_override == 0 {
-                if mode == FIRST_PERSON {
-                    on_flag.store(false, Ordering::Release);
-                    applied_flag.store(false, Ordering::Relaxed);
+                if flags.ext_fp_active.load(Ordering::Acquire) {
+                    flags.on.store(mode == FIRST_PERSON, Ordering::Release);
+                    flags.applied.store(mode == FIRST_PERSON, Ordering::Relaxed);
+                    flags.ext_fp_active.store(false, Ordering::Release);
+                    flags.ext_fp_ticks.store(0, Ordering::Relaxed);
+                } else if mode == FIRST_PERSON {
+                    flags.on.store(false, Ordering::Release);
+                    flags.applied.store(false, Ordering::Relaxed);
                 } else if !suppressed {
-                    on_flag.store(true, Ordering::Release);
-                    applied_flag.store(true, Ordering::Relaxed);
+                    flags.on.store(true, Ordering::Release);
+                    flags.applied.store(true, Ordering::Relaxed);
                 }
             }
             return;
         }
 
-        if on_flag.load(Ordering::Acquire) {
-            let applied = applied_flag.load(Ordering::Relaxed);
+        if flags.on.load(Ordering::Acquire) {
+            let applied = flags.applied.load(Ordering::Relaxed);
             if gameplay_dominant && !suppressed && (!applied || mode == THIRD_PERSON) {
                 (ops.set_view_mode)(vs, FIRST_PERSON);
                 user_toggled_ptr.write(1);
                 pref_tp_ptr.write(0);
                 (ops.update_presets)(vs);
-                applied_flag.store(true, Ordering::Relaxed);
+                flags.applied.store(true, Ordering::Relaxed);
             }
             return;
         }
 
-        if !applied_flag.load(Ordering::Relaxed) {
+        if !flags.applied.load(Ordering::Relaxed) {
+            return;
+        }
+        if flags.ext_fp_active.load(Ordering::Acquire) {
+            flags.applied.store(false, Ordering::Relaxed);
             return;
         }
 
@@ -323,7 +377,7 @@ unsafe fn step_view_state(
             return;
         }
 
-        applied_flag.store(false, Ordering::Relaxed);
+        flags.applied.store(false, Ordering::Relaxed);
         (ops.set_view_mode)(vs, THIRD_PERSON);
         if use_pref_dist != 0 {
             let dist = (ops.get_pref_dist)(vs);
@@ -336,12 +390,15 @@ unsafe fn step_view_state(
 }
 
 unsafe extern "C" fn view_state_pre_toggle_entered(regs: *mut Regs) {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     // SAFETY: call-hook thunk passes a valid pointer to saved registers on the active stack.
     let regs = unsafe { &mut *regs };
     let Some(rt) = VS_RT.get() else {
         return;
     };
-    if !ptr_ok(regs.rcx) {
+    if regs.ret != rt.expected_ret || !ptr_ok(regs.rcx) {
         return;
     }
     let caller_rsp = (&raw const regs.ret) as u64;
@@ -362,6 +419,15 @@ unsafe extern "C" fn view_state_pre_toggle_entered(regs: *mut Regs) {
     }
 }
 
+/// Resolves the saved return address from `matched` or falls back to `expected_ret` without
+/// aborting the host process if the call stack experienced an unexpected unwind.
+fn resolve_return_slot(matched: Option<(u64, u64)>, expected_ret: u64) -> (u64, Option<u64>) {
+    match matched {
+        Some((ret, vs)) => (ret, Some(vs)),
+        None => (expected_ret, None),
+    }
+}
+
 unsafe extern "C" fn view_state_pre_toggle_returned(_rax: u64, slot: *mut u64) {
     let slot_rsp = slot as u64;
     let matched = VS_DEPTH.with(|depth_cell| {
@@ -373,23 +439,31 @@ unsafe extern "C" fn view_state_pre_toggle_returned(_rax: u64, slot: *mut u64) {
             res
         })
     });
-    let Some((ret, vs)) = matched else {
-        std::process::abort();
+    let Some(rt) = VS_RT.get() else {
+        if let Some((ret, _)) = matched {
+            // SAFETY: `after_stub` passes a valid stack slot pointer for the saved return address.
+            unsafe { *slot = ret };
+        }
+        return;
     };
+    let (ret, maybe_vs) = resolve_return_slot(matched, rt.expected_ret);
     // SAFETY: `after_stub` passes a valid stack slot pointer for the saved return address.
     unsafe { *slot = ret };
-    let Some(rt) = VS_RT.get() else {
+    if !ACTIVE.load(Ordering::Acquire) {
         return;
+    }
+    let Some(vs) = maybe_vs else {
+        return;
+    };
+    let flags = ViewStateFlags {
+        on: &ON,
+        applied: &APPLIED,
+        ext_fp_ticks: &EXT_FP_TICKS,
+        ext_fp_active: &EXT_FP_ACTIVE,
     };
     // SAFETY: `vs` was captured from `rcx` on entry to the prechecked `view_state` method.
     unsafe {
-        step_view_state(
-            vs as *mut u8,
-            &rt.layout,
-            &TITLE_VIEW_STATE_OPS,
-            &ON,
-            &APPLIED,
-        );
+        step_view_state(vs as *mut u8, &rt.layout, &TITLE_VIEW_STATE_OPS, &flags);
     }
 }
 
@@ -398,6 +472,9 @@ fn should_inject_native_fp_prompt(mgr: u64, existing_hash: u32, ctx: u64) -> boo
 }
 
 unsafe extern "C" fn register_prompt_entered(regs: *mut Regs) {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     let Some(rt) = VS_RT.get() else {
         return;
     };
@@ -417,6 +494,21 @@ unsafe extern "C" fn register_prompt_entered(regs: *mut Regs) {
     }
 }
 
+fn log_external_camera_selector_if_present(base: usize, image_size: usize) {
+    if !rva_in_image(base, image_size, EXT_CAM_SELECTOR_RVA, 6) {
+        return;
+    }
+    // SAFETY: `rva_in_image` verified 6 committed readable bytes at `base + EXT_CAM_SELECTOR_RVA`.
+    let head = unsafe { std::slice::from_raw_parts((base + EXT_CAM_SELECTOR_RVA) as *const u8, 2) };
+    if (head[0] == 0xE9 || head == [0xFF, 0x25])
+        && !LOGGED_EXT_CAM_DETOUR.swap(true, Ordering::AcqRel)
+    {
+        crate::log::line(
+            "NativeFirstPerson: external camera-selector detour detected at +0x8317a0",
+        );
+    }
+}
+
 /// Validates every hook/patch site and global pointer before any title bytes are modified.
 ///
 /// # Safety
@@ -426,6 +518,7 @@ pub unsafe fn precheck_view_state(
     image_size: usize,
     p: &NativeFirstPersonHooks,
 ) -> Result<(), String> {
+    log_external_camera_selector_if_present(base, image_size);
     let required_ranges = [
         (p.view_state_pre_toggle_call, 5usize),
         (p.native_prompt_allow_patch, PATCH_AT.len()),
@@ -516,6 +609,7 @@ pub unsafe fn prepare_view_state_patches(
         .map_err(|e| format!("after_stub failed: {e}"))?;
     let _ = VS_RT.set(ViewStateRuntime {
         layout: p.view_state_layout,
+        expected_ret: (base + p.view_state_pre_toggle_call + 5) as u64,
         after_stub,
         set_view_mode: base + p.set_view_mode,
         get_pref_dist: base + p.get_pref_dist,
@@ -627,12 +721,16 @@ pub unsafe fn commit_view_state_patches(
             return Err(e);
         }
     }
+    ACTIVE.store(true, Ordering::Release);
     Ok((committed, count))
 }
 
 pub fn reset_runtime_flags() {
+    ACTIVE.store(false, Ordering::Release);
     ON.store(false, Ordering::Release);
     APPLIED.store(false, Ordering::Release);
+    EXT_FP_TICKS.store(0, Ordering::Release);
+    EXT_FP_ACTIVE.store(false, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -698,17 +796,29 @@ mod tests {
         MOCK_PRESET_CALLS.with(|c| c.set(0));
     }
 
-    fn run_mock_step(vs: &mut [u8; 0x100], on_flag: &AtomicBool, applied_flag: &AtomicBool) {
+    fn run_mock_step_full(
+        vs: &mut [u8; 0x100],
+        on_flag: &AtomicBool,
+        applied_flag: &AtomicBool,
+        ext_fp_ticks: &AtomicU8,
+        ext_fp_active: &AtomicBool,
+    ) {
+        let flags = ViewStateFlags {
+            on: on_flag,
+            applied: applied_flag,
+            ext_fp_ticks,
+            ext_fp_active,
+        };
         // SAFETY: `vs` is a valid 0x100-byte mock view-state buffer matching `HOOKS.view_state_layout`.
         unsafe {
-            step_view_state(
-                vs.as_mut_ptr(),
-                &HOOKS.view_state_layout,
-                &MOCK_OPS,
-                on_flag,
-                applied_flag,
-            );
+            step_view_state(vs.as_mut_ptr(), &HOOKS.view_state_layout, &MOCK_OPS, &flags);
         }
+    }
+
+    fn run_mock_step(vs: &mut [u8; 0x100], on_flag: &AtomicBool, applied_flag: &AtomicBool) {
+        let ext_ticks = AtomicU8::new(0);
+        let ext_active = AtomicBool::new(false);
+        run_mock_step_full(vs, on_flag, applied_flag, &ext_ticks, &ext_active);
     }
 
     #[test]
@@ -872,5 +982,46 @@ mod tests {
         );
         assert_eq!(depth, 0);
         assert_eq!(pop_matching_call(&mut slots, &mut depth, 0x1000), None);
+    }
+
+    #[test]
+    fn return_slot_falls_back_to_expected_ret_without_aborting() {
+        let expected = 0x0001_4422_42BF_u64;
+        assert_eq!(
+            resolve_return_slot(Some((0x1111, 0x2222)), expected),
+            (0x1111, Some(0x2222))
+        );
+        assert_eq!(resolve_return_slot(None, expected), (expected, None));
+    }
+
+    #[test]
+    fn external_fp_override_coexists_without_forcing_third_person() {
+        reset_mocks();
+        let mut vs = [0u8; 0x100];
+        let on_flag = AtomicBool::new(false);
+        let applied_flag = AtomicBool::new(false);
+        let ext_ticks = AtomicU8::new(0);
+        let ext_active = AtomicBool::new(false);
+
+        // SAFETY: `vs` is 0x100 bytes covering `mode_at`.
+        unsafe {
+            vs.as_mut_ptr()
+                .add(HOOKS.view_state_layout.mode_at)
+                .cast::<u32>()
+                .write_unaligned(FIRST_PERSON);
+        }
+
+        // Two consecutive ticks in FIRST_PERSON without user_enabled/applied activates EXT_FP_ACTIVE.
+        run_mock_step_full(&mut vs, &on_flag, &applied_flag, &ext_ticks, &ext_active);
+        assert!(!ext_active.load(Ordering::Acquire));
+        run_mock_step_full(&mut vs, &on_flag, &applied_flag, &ext_ticks, &ext_active);
+        assert!(ext_active.load(Ordering::Acquire));
+        assert!(MOCK_SET_CALLS.with(|c| c.borrow().is_empty()));
+
+        // Even if `applied` is set while `on_flag` is false, external FP is not overwritten with 3P.
+        applied_flag.store(true, Ordering::Relaxed);
+        run_mock_step_full(&mut vs, &on_flag, &applied_flag, &ext_ticks, &ext_active);
+        assert!(MOCK_SET_CALLS.with(|c| c.borrow().is_empty()));
+        assert!(!applied_flag.load(Ordering::Acquire));
     }
 }

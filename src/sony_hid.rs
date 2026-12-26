@@ -226,7 +226,7 @@ mod reader {
         CreateFileW, ReadFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_SHARE_READ,
         FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
     const SCAN: Duration = Duration::from_secs(2);
@@ -252,7 +252,12 @@ mod reader {
         fn start(&mut self) -> bool {
             // SAFETY: `buffer` (of `buffer_len` bytes) and `overlapped` are valid heap allocations
             // owned by `self` and remain live until `Drop` cancels and waits on pending I/O.
+            // `self.pending` is false, so no kernel overlapped I/O is currently referencing them.
             let (ok, err) = unsafe {
+                let mut ov: OVERLAPPED = std::mem::zeroed();
+                ov.hEvent = self.event;
+                self.overlapped.as_ptr().write(ov);
+                let _ = ResetEvent(self.event);
                 let ok = ReadFile(
                     self.handle,
                     self.buffer.as_ptr(),

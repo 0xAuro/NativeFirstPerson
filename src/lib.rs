@@ -70,7 +70,7 @@ pub(crate) fn plugin_dir_from_module_path(path: &std::path::Path) -> Option<std:
     Some(parent.to_path_buf())
 }
 
-fn module_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn module_dir() -> Option<std::path::PathBuf> {
     let h = MODULE.load(Ordering::Acquire);
     let path = module_file_path(h)?;
     plugin_dir_from_module_path(&path)

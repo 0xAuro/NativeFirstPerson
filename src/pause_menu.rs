@@ -1,7 +1,7 @@
 //! Native Pause Menu settings page state and gamepad/keyboard navigation.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI64, AtomicIsize, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -306,18 +306,35 @@ pub fn slot_from_fraction(frac: f32, max_fov: u8) -> u8 {
     }
 }
 
-pub fn slot_label(slot: u8, default_deg: u8) -> String {
+pub fn write_slot_label(out: &mut impl std::fmt::Write, slot: u8, default_deg: u8) {
     if slot == 0 {
-        format!("Default ({default_deg})")
+        let _ = write!(out, "Default ({default_deg})");
     } else {
-        format!("{slot}")
+        let _ = write!(out, "{slot}");
     }
 }
 
+pub fn write_foot_label(out: &mut impl std::fmt::Write, slot: u8) {
+    write_slot_label(out, slot, DEFAULT_ON_FOOT);
+}
+
+pub fn write_vehicle_label(out: &mut impl std::fmt::Write, slot: u8) {
+    write_slot_label(out, slot, DEFAULT_IN_VEHICLE);
+}
+
+#[cfg(test)]
+pub fn slot_label(slot: u8, default_deg: u8) -> String {
+    let mut s = String::new();
+    write_slot_label(&mut s, slot, default_deg);
+    s
+}
+
+#[cfg(test)]
 pub fn foot_label(slot: u8) -> String {
     slot_label(slot, DEFAULT_ON_FOOT)
 }
 
+#[cfg(test)]
 pub fn vehicle_label(slot: u8) -> String {
     slot_label(slot, DEFAULT_IN_VEHICLE)
 }
@@ -530,32 +547,70 @@ pub fn capture_open_focus() {
     OPENED_FG.store(external_fg, Ordering::Relaxed);
 }
 
+const GAMEINPUT_KB_HOLDOFF_MS: u64 = 250;
+static KB_MOUSE_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_KB_OR_MOUSE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn kb_mouse_now_ms() -> u64 {
+    (KB_MOUSE_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64)
+        .saturating_add(1)
+}
+
+/// Records recent keyboard or mouse activity so virtual keyboard-to-pad `GameInput` devices do
+/// not echo a key release as a spurious gamepad button press.
+pub fn note_kb_or_mouse_activity() {
+    LAST_KB_OR_MOUSE_MS.store(kb_mouse_now_ms(), Ordering::Release);
+}
+
 fn any_tracked_key_or_modifier_down() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_TAB,
+    };
+
+    const EXTRA_VKS: &[i32] = &[
+        0x51, // Q
+        0x45, // E
+    ];
 
     // SAFETY: `GetAsyncKeyState` only reads instantaneous virtual-key state.
-    unsafe {
-        if ((GetAsyncKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0)
+    let active = unsafe {
+        ((GetAsyncKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0)
             || ((GetAsyncKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0)
-        {
-            return true;
-        }
-        POLLED_VKS
-            .iter()
-            .any(|&vk| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0)
+            || ((GetAsyncKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000) != 0)
+            || ((GetAsyncKeyState(i32::from(VK_TAB)) as u16 & 0x8000) != 0)
+            || EXTRA_VKS
+                .iter()
+                .any(|&vk| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0)
+            || POLLED_VKS
+                .iter()
+                .any(|&vk| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0)
+    };
+    if active {
+        note_kb_or_mouse_activity();
     }
+    active
+}
+
+const fn is_kb_holdoff_active(now_ms: u64, last_kb_or_mouse_ms: u64) -> bool {
+    last_kb_or_mouse_ms != 0 && now_ms.saturating_sub(last_kb_or_mouse_ms) < GAMEINPUT_KB_HOLDOFF_MS
 }
 
 /// Filters `GameInput` fallback output so a host's permanently-connected virtual keyboard-to-pad
-/// device can never inject `Alt+Enter` as Accept or fire duplicate gamepad navigation while
-/// tracked keyboard keys or `Ctrl`/`Alt` modifiers are held.
+/// device can never inject `Alt+Enter` as Accept or fire duplicate/echo gamepad navigation while
+/// tracked keyboard keys or modifiers are held or within 250 ms after keyboard/mouse activity.
 const fn filter_gameinput_fallback(
     physical_connected: bool,
     mods_or_kb_active: bool,
+    now_ms: u64,
+    last_kb_or_mouse_ms: u64,
     gi_mask: u16,
     gi_connected: bool,
 ) -> (u16, bool) {
-    if physical_connected || mods_or_kb_active {
+    if physical_connected || mods_or_kb_active || is_kb_holdoff_active(now_ms, last_kb_or_mouse_ms)
+    {
         (0, false)
     } else {
         (gi_mask, gi_connected)
@@ -657,6 +712,7 @@ impl KeyboardPoller {
     /// press within the last 80 ms; otherwise marks the key bit as already seen so `poll()` will
     /// not emit a duplicate.
     pub fn accept_from_vise_key(&mut self, vk: u32) -> bool {
+        note_kb_or_mouse_activity();
         let Some(idx) = Self::vk_index(vk) else {
             return true;
         };
@@ -669,42 +725,49 @@ impl KeyboardPoller {
         true
     }
 
-    pub fn poll(&mut self) -> Vec<MenuAction> {
+    pub fn poll(&mut self) -> ([MenuAction; 4], usize) {
+        let mut actions = [MenuAction::Up; 4];
+        let mut count = 0usize;
         let (mask, mods, focused) = Self::sample_mask();
         if !focused {
             self.was_focused = false;
             self.prev_mask = 0;
-            return Vec::new();
+            return (actions, 0);
         }
         if !self.was_focused {
             self.was_focused = true;
             self.prev_mask = mask;
-            return Vec::new();
+            return (actions, 0);
         }
         let now = Instant::now();
         if self.ignore_until.is_some_and(|t| now < t) {
             self.prev_mask = mask;
-            return Vec::new();
+            return (actions, 0);
         }
         self.ignore_until = None;
         if (mods & (KEY_MOD_CTRL | KEY_MOD_ALT)) != 0 {
             // Latch keys held during a Ctrl/Alt chord so releasing the modifier first cannot misfire.
             self.prev_mask |= mask;
-            return Vec::new();
+            return (actions, 0);
         }
         let pressed = mask & !self.prev_mask;
         self.prev_mask = mask;
+        if pressed != 0 {
+            note_kb_or_mouse_activity();
+        }
 
-        let mut actions = Vec::new();
         for (i, &vk) in POLLED_VKS.iter().enumerate() {
             if (pressed & (1u16 << i)) != 0 {
                 if let Some(act) = action_from_vk(vk, mods) {
                     self.last_polled[i] = Some(now);
-                    actions.push(act);
+                    if count < actions.len() {
+                        actions[count] = act;
+                        count += 1;
+                    }
                 }
             }
         }
-        actions
+        (actions, count)
     }
 }
 
@@ -1045,12 +1108,21 @@ pub fn any_gamepad_connected() -> bool {
         return true;
     }
     let mods_or_kb = any_tracked_key_or_modifier_down();
-    let (raw_gi_mask, raw_gi_conn) = if mods_or_kb {
+    let now_ms = kb_mouse_now_ms();
+    let last_kb_ms = LAST_KB_OR_MOUSE_MS.load(Ordering::Acquire);
+    let (raw_gi_mask, raw_gi_conn) = if mods_or_kb || is_kb_holdoff_active(now_ms, last_kb_ms) {
         (0, false)
     } else {
         crate::game_input::buttons()
     };
-    let (_, gi_conn) = filter_gameinput_fallback(false, mods_or_kb, raw_gi_mask, raw_gi_conn);
+    let (_, gi_conn) = filter_gameinput_fallback(
+        false,
+        mods_or_kb,
+        now_ms,
+        last_kb_ms,
+        raw_gi_mask,
+        raw_gi_conn,
+    );
     gi_conn || crate::game_input::winmm_buttons().1
 }
 
@@ -1067,6 +1139,7 @@ pub fn detect_opening_device_is_gamepad(already_initialized: bool) -> Option<boo
                 || (GetAsyncKeyState(i32::from(VK_LBUTTON)) as u16 & 0x8000) != 0
         };
         if kb_or_mouse_held {
+            note_kb_or_mouse_activity();
             return Some(false);
         }
         let (sdl_mask, sdl_conn) = poll_sdl3_mask();
@@ -1085,11 +1158,19 @@ pub fn detect_opening_device_is_gamepad(already_initialized: bool) -> Option<boo
         }
         let physical_conn = sdl_conn || sony_conn || xi_conn;
         let mods_or_kb = any_tracked_key_or_modifier_down();
+        let now_ms = kb_mouse_now_ms();
+        let last_kb_ms = LAST_KB_OR_MOUSE_MS.load(Ordering::Acquire);
         if !physical_conn {
-            if !mods_or_kb {
+            if !mods_or_kb && !is_kb_holdoff_active(now_ms, last_kb_ms) {
                 let (raw_gi_mask, raw_gi_conn) = crate::game_input::buttons();
-                let (gi_mask, _) =
-                    filter_gameinput_fallback(false, false, raw_gi_mask, raw_gi_conn);
+                let (gi_mask, _) = filter_gameinput_fallback(
+                    false,
+                    false,
+                    now_ms,
+                    last_kb_ms,
+                    raw_gi_mask,
+                    raw_gi_conn,
+                );
                 if gi_mask != 0 {
                     return Some(true);
                 }
@@ -1126,9 +1207,18 @@ pub fn is_back_input_held() -> bool {
     let physical_connected = sdl_connected || sony_connected || xi_connected;
     if !physical_connected {
         let mods_or_kb = any_tracked_key_or_modifier_down();
-        if !mods_or_kb {
+        let now_ms = kb_mouse_now_ms();
+        let last_kb_ms = LAST_KB_OR_MOUSE_MS.load(Ordering::Acquire);
+        if !mods_or_kb && !is_kb_holdoff_active(now_ms, last_kb_ms) {
             let (raw_gi_mask, raw_gi_conn) = crate::game_input::buttons();
-            let (gi_mask, _) = filter_gameinput_fallback(false, false, raw_gi_mask, raw_gi_conn);
+            let (gi_mask, _) = filter_gameinput_fallback(
+                false,
+                false,
+                now_ms,
+                last_kb_ms,
+                raw_gi_mask,
+                raw_gi_conn,
+            );
             if (gi_mask & PAD_B) != 0 {
                 return true;
             }
@@ -1185,13 +1275,22 @@ impl GamepadPoller {
         let (sony_mask, sony_connected) = crate::sony_hid::buttons();
         let physical_connected = sdl_connected || xi_connected || sony_connected;
         let mods_or_kb = any_tracked_key_or_modifier_down();
-        let (raw_gi_mask, raw_gi_conn) = if !physical_connected && !mods_or_kb {
-            crate::game_input::buttons()
-        } else {
-            (0, false)
-        };
-        let (gi_mask, _) =
-            filter_gameinput_fallback(physical_connected, mods_or_kb, raw_gi_mask, raw_gi_conn);
+        let now_ms = kb_mouse_now_ms();
+        let last_kb_ms = LAST_KB_OR_MOUSE_MS.load(Ordering::Acquire);
+        let (raw_gi_mask, raw_gi_conn) =
+            if !physical_connected && !mods_or_kb && !is_kb_holdoff_active(now_ms, last_kb_ms) {
+                crate::game_input::buttons()
+            } else {
+                (0, false)
+            };
+        let (gi_mask, _) = filter_gameinput_fallback(
+            physical_connected,
+            mods_or_kb,
+            now_ms,
+            last_kb_ms,
+            raw_gi_mask,
+            raw_gi_conn,
+        );
         if sony_mask != 0 || (sony_connected && !sdl_connected && !xi_connected) {
             LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
         } else if (xi_mask != 0 && sdl_mask == 0)
@@ -1262,17 +1361,18 @@ fn action_from_dir(dir: u16) -> Option<MenuAction> {
     }
 }
 
-/// Queries foreground game client mouse position in overlay viewport coordinates and LMB state.
+/// Queries game client mouse position in overlay viewport coordinates and LMB state,
+/// allowing external click-through overlays that hold foreground over the visible game window.
 pub fn query_mouse(viewport_w: f32, viewport_h: f32) -> Option<(f32, f32, bool)> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
 
-    let mut pid = 0u32;
+    if !modal_input_focus_allowed() {
+        return None;
+    }
+    let hwnd = foreground_own_window().or_else(find_game_window)?;
     let mut pt = POINT { x: 0, y: 0 };
     let mut rect = RECT {
         left: 0,
@@ -1280,14 +1380,10 @@ pub fn query_mouse(viewport_w: f32, viewport_h: f32) -> Option<(f32, f32, bool)>
         right: 0,
         bottom: 0,
     };
-    // SAFETY: queries foreground window, client rect, cursor position, and mouse button state
+    // SAFETY: queries client rect, cursor position, and mouse button state for a live game HWND
     // using valid stack structs without taking ownership of any OS handle.
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null()
-            || GetWindowThreadProcessId(hwnd, &raw mut pid) == 0
-            || pid != GetCurrentProcessId()
-            || GetClientRect(hwnd, &raw mut rect) == 0
+        if GetClientRect(hwnd, &raw mut rect) == 0
             || rect.right <= 0
             || rect.bottom <= 0
             || GetCursorPos(&raw mut pt) == 0
@@ -1342,6 +1438,9 @@ impl MouseTracker {
         };
         if moved || self.last_pos.is_none() {
             self.last_pos = Some((x, y));
+        }
+        if moved || down {
+            note_kb_or_mouse_activity();
         }
         (just_pressed, down, moved)
     }
@@ -1583,20 +1682,33 @@ mod tests {
         assert!(!is_modal_input_focused(false, 500, 400, false, true));
 
         assert_eq!(
-            filter_gameinput_fallback(false, false, PAD_A, true),
+            filter_gameinput_fallback(false, false, 1_000, 0, PAD_A, true),
             (PAD_A, true)
         );
         assert_eq!(
-            filter_gameinput_fallback(true, false, PAD_A, true),
+            filter_gameinput_fallback(true, false, 1_000, 0, PAD_A, true),
             (0, false)
         );
         assert_eq!(
-            filter_gameinput_fallback(false, true, PAD_A, true),
+            filter_gameinput_fallback(false, true, 1_000, 0, PAD_A, true),
             (0, false)
         );
         assert_eq!(
-            filter_gameinput_fallback(true, true, PAD_A, true),
+            filter_gameinput_fallback(true, true, 1_000, 0, PAD_A, true),
             (0, false)
+        );
+        // 250 ms post-key-release holdoff suppresses virtual pad release echo.
+        assert_eq!(
+            filter_gameinput_fallback(false, false, 1_000, 1_000, PAD_A, true),
+            (0, false)
+        );
+        assert_eq!(
+            filter_gameinput_fallback(false, false, 1_249, 1_000, PAD_A, true),
+            (0, false)
+        );
+        assert_eq!(
+            filter_gameinput_fallback(false, false, 1_250, 1_000, PAD_A, true),
+            (PAD_A, true)
         );
     }
 }
