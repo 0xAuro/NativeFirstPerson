@@ -19,19 +19,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleA, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
-use windows_sys::Win32::System::Memory::{
-    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
-};
 
-const PAD_UP: u16 = 0x0001;
-const PAD_DOWN: u16 = 0x0002;
-const PAD_LEFT: u16 = 0x0004;
-const PAD_RIGHT: u16 = 0x0008;
-const PAD_LB: u16 = 0x0100;
-const PAD_RB: u16 = 0x0200;
-const PAD_A: u16 = 0x1000;
-const PAD_B: u16 = 0x2000;
+use crate::mem_probe::{is_executable_addr, is_readable_range};
+use crate::pad_bits::{PAD_A, PAD_B, PAD_DOWN, PAD_LB, PAD_LEFT, PAD_RB, PAD_RIGHT, PAD_UP};
 
 // Official GameInputGamepadButtons bit layout.
 const GI_BUTTON_A: u32 = 0x0000_0004;
@@ -335,54 +325,11 @@ const fn winmm_is_wanted_at(wanted_at_ms: u64, now_ms: u64) -> bool {
 }
 
 fn readable_memory(address: *const u8, bytes: usize) -> bool {
-    if address.is_null() || bytes == 0 {
-        return false;
-    }
-    // SAFETY: `MEMORY_BASIC_INFORMATION` is a plain C struct where all-zero is valid.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `VirtualQuery` reads virtual memory metadata for `address` into `info`.
-    let queried = unsafe {
-        VirtualQuery(
-            address.cast::<c_void>(),
-            &raw mut info,
-            size_of::<MEMORY_BASIC_INFORMATION>(),
-        )
-    };
-    if queried == 0
-        || info.State != MEM_COMMIT
-        || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
-    {
-        return false;
-    }
-    let start = info.BaseAddress as usize;
-    let end = start.saturating_add(info.RegionSize);
-    let at = address as usize;
-    at >= start && at < end && (end - at) >= bytes
+    is_readable_range(address as usize, bytes)
 }
 
 fn executable_memory(address: *const c_void) -> bool {
-    const EXEC_MASK: u32 =
-        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if address.is_null() {
-        return false;
-    }
-    // SAFETY: `MEMORY_BASIC_INFORMATION` is a plain C struct where all-zero is valid.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `VirtualQuery` reads virtual memory metadata for `address` into `info`.
-    let queried = unsafe {
-        VirtualQuery(
-            address,
-            &raw mut info,
-            size_of::<MEMORY_BASIC_INFORMATION>(),
-        )
-    };
-    if queried == 0
-        || info.State != MEM_COMMIT
-        || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
-    {
-        return false;
-    }
-    (info.Protect & EXEC_MASK) != 0
+    is_executable_addr(address)
 }
 
 fn read_copy<T: Copy>(address: *const u8) -> Option<T> {

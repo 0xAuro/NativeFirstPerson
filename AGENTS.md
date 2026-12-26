@@ -4,7 +4,7 @@ This repository builds `NativeFirstPerson.asi`, an injected Windows DLL plugin f
 
 ## Architecture
 
-- **Pure logic vs. thin hook/FFI glue:** Keep FOV math, state machines, INI parsing/sync, pause-menu logic, feature alerts, and version comparison in pure Rust functions with unit tests. Keep `src/lib.rs`, `src/vise.rs`, `src/hooks.rs`, `src/callhook.rs`, `src/thread_pause.rs`, `src/log.rs`, and `src/button_icons.rs` as thin Win32/hook/VISE glue.
+- **Pure logic vs. thin hook/FFI glue:** Keep FOV math, state machines, INI parsing/sync, pause-menu logic, feature alerts, toast slot coordination, button-icon caching, and version comparison in pure/testable Rust modules (`src/fov.rs`, `src/fov_sync.rs`, `src/firstperson.rs`, `src/pause_menu.rs`, `src/feature_alert.rs`, `src/update_check.rs`, `src/toast_board.rs`, `src/button_icons.rs`, `src/pad_bits.rs`, `src/ui_pause.rs`, `src/ui_toast.rs`, `src/hooks.rs`, `src/game_input.rs`, `src/sony_hid.rs`) with unit tests. Keep `src/lib.rs`, `src/vise.rs`, `src/vise_abi.rs`, `src/mem_probe.rs`, `src/callhook.rs`, `src/thread_pause.rs`, `src/log.rs`, and `src/button_icon_data.rs` as thin Win32/hook/VISE glue or static generated icon masks.
 - **Zero-panic runtime:** Never call `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or `dbg!()` in non-test code (enforced by `[lints.clippy]` in `Cargo.toml`). Handle errors explicitly or fall back cleanly so the plugin never crashes the host process.
 - **Hot-path safety:** Never perform heap allocations, blocking locks, disk I/O, or network calls on camera hooks or per-frame render callbacks.
 
