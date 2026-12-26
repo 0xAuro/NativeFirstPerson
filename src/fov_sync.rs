@@ -1,7 +1,6 @@
 //! First-person FOV: `NativeFirstPerson.ini` plus live F10 from `settings.ini` (`[picture]`).
 
 use std::borrow::Cow;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -41,6 +40,8 @@ static POLL_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
 static PENDING_INI_FLUSH: AtomicBool = AtomicBool::new(false);
 static PENDING_INI_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+static FLUSH_REQ_GEN: AtomicU64 = AtomicU64::new(0);
+static FLUSH_DONE_GEN: AtomicU64 = AtomicU64::new(0);
 static CONFIG_GEN: AtomicU64 = AtomicU64::new(0);
 
 struct IniWriterState {
@@ -135,9 +136,15 @@ fn should_flush_debounced(dirty: bool, now_ms: u64, deadline_ms: u64, force: boo
     dirty && (force || now_ms >= deadline_ms)
 }
 
+fn has_pending_ini_flush() -> bool {
+    PENDING_INI_FLUSH.load(Ordering::Acquire)
+        || FLUSH_REQ_GEN.load(Ordering::Acquire) != FLUSH_DONE_GEN.load(Ordering::Acquire)
+}
+
 fn schedule_ini_flush() {
     let deadline = monotonic_ms().saturating_add(INI_FLUSH_DEBOUNCE_MS);
     PENDING_INI_DEADLINE_MS.store(deadline, Ordering::Relaxed);
+    FLUSH_REQ_GEN.fetch_add(1, Ordering::AcqRel);
     PENDING_INI_FLUSH.store(true, Ordering::Release);
     if INI_WRITER_RUNNING.load(Ordering::Acquire) {
         let (lock, cv) = &INI_WRITER_STATE;
@@ -152,8 +159,10 @@ fn schedule_ini_flush() {
 
 fn ini_writer_loop() {
     let (lock, cv) = &INI_WRITER_STATE;
+    let poll_step = Duration::from_millis(POLL_INTERVAL_MS);
     loop {
         let should_write;
+        let target_gen;
         let stopping;
         {
             let mut st = lock
@@ -161,7 +170,8 @@ fn ini_writer_loop() {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if st.stop {
-                    should_write = st.dirty || PENDING_INI_FLUSH.load(Ordering::Acquire);
+                    should_write = st.dirty || has_pending_ini_flush();
+                    target_gen = FLUSH_REQ_GEN.load(Ordering::Acquire);
                     st.dirty = false;
                     st.force_now = false;
                     st.deadline = None;
@@ -169,13 +179,21 @@ fn ini_writer_loop() {
                     break;
                 }
                 if !st.dirty {
-                    st = cv
-                        .wait(st)
+                    let (next_st, wait_res) = cv
+                        .wait_timeout(st, poll_step)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st = next_st;
+                    if wait_res.timed_out() && !st.dirty && !st.stop {
+                        should_write = false;
+                        target_gen = 0;
+                        stopping = false;
+                        break;
+                    }
                     continue;
                 }
                 if st.force_now {
                     should_write = true;
+                    target_gen = FLUSH_REQ_GEN.load(Ordering::Acquire);
                     st.dirty = false;
                     st.force_now = false;
                     st.deadline = None;
@@ -188,20 +206,23 @@ fn ini_writer_loop() {
                     .map_or(Duration::ZERO, |d| d.saturating_duration_since(now));
                 if wait.is_zero() {
                     should_write = true;
+                    target_gen = FLUSH_REQ_GEN.load(Ordering::Acquire);
                     st.dirty = false;
                     st.deadline = None;
                     stopping = false;
                     break;
                 }
                 let (next_st, _) = cv
-                    .wait_timeout(st, wait)
+                    .wait_timeout(st, wait.min(poll_step))
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 st = next_st;
             }
         }
         if should_write {
-            PENDING_INI_FLUSH.store(false, Ordering::Release);
-            flush_current_state_to_disk();
+            flush_current_state_to_disk(target_gen);
+        } else if !stopping && should_poll_now() {
+            reload_native_if_changed(false);
+            reload_settings_if_changed(false, true);
         }
         if stopping {
             break;
@@ -209,8 +230,8 @@ fn ini_writer_loop() {
     }
 }
 
-/// Starts the dedicated coalescing background INI writer thread so DX12 `on_hud` never performs
-/// synchronous disk writes or `sync_all`.
+/// Starts the dedicated coalescing background INI writer/poller thread so `on_tick` and DX12
+/// `on_hud` never perform synchronous filesystem syscalls or `sync_all`.
 pub fn start_ini_writer() {
     let mut thread_guard = INI_WRITER_THREAD
         .lock()
@@ -236,7 +257,7 @@ pub fn start_ini_writer() {
 
 /// Non-blocking nudge for the background INI writer (safe to call from the DX12 Present thread).
 pub fn request_ini_flush_now() {
-    if !PENDING_INI_FLUSH.load(Ordering::Acquire) {
+    if !has_pending_ini_flush() {
         return;
     }
     if INI_WRITER_RUNNING.load(Ordering::Acquire) {
@@ -247,8 +268,9 @@ pub fn request_ini_flush_now() {
         st.dirty = true;
         st.force_now = true;
         cv.notify_one();
-    } else if PENDING_INI_FLUSH.swap(false, Ordering::AcqRel) {
-        flush_current_state_to_disk();
+    } else {
+        let target_gen = FLUSH_REQ_GEN.load(Ordering::Acquire);
+        flush_current_state_to_disk(target_gen);
     }
 }
 
@@ -273,12 +295,13 @@ pub fn stop_ini_writer() {
     if let Some(h) = handle {
         let _ = h.join();
     }
-    if PENDING_INI_FLUSH.swap(false, Ordering::AcqRel) {
-        flush_current_state_to_disk();
+    if has_pending_ini_flush() {
+        let target_gen = FLUSH_REQ_GEN.load(Ordering::Acquire);
+        flush_current_state_to_disk(target_gen);
     }
 }
 
-fn flush_current_state_to_disk() {
+fn flush_current_state_to_disk(target_gen: u64) {
     let f = ON_FOOT.load(Ordering::Relaxed);
     let v = IN_VEHICLE.load(Ordering::Relaxed);
     let tp = THIRD_PERSON.load(Ordering::Relaxed);
@@ -289,6 +312,10 @@ fn flush_current_state_to_disk() {
     if let Some(watch) = guard.as_mut() {
         write_ini(&watch.path, f, v, tp, tp_v);
         watch.mtime = file_mtime(&watch.path);
+    }
+    FLUSH_DONE_GEN.store(target_gen, Ordering::Release);
+    if FLUSH_REQ_GEN.load(Ordering::Acquire) == target_gen {
+        PENDING_INI_FLUSH.store(false, Ordering::Release);
     }
 }
 
@@ -301,14 +328,13 @@ pub fn flush_pending_ini_if_due(force: bool) {
         }
         return;
     }
-    let dirty = PENDING_INI_FLUSH.load(Ordering::Acquire);
+    let dirty = has_pending_ini_flush();
     let deadline = PENDING_INI_DEADLINE_MS.load(Ordering::Relaxed);
     if !should_flush_debounced(dirty, monotonic_ms(), deadline, force) {
         return;
     }
-    if PENDING_INI_FLUSH.swap(false, Ordering::AcqRel) {
-        flush_current_state_to_disk();
-    }
+    let target_gen = FLUSH_REQ_GEN.load(Ordering::Acquire);
+    flush_current_state_to_disk(target_gen);
 }
 
 /// Updates all FOV slots in memory immediately and schedules a debounced INI disk write.
@@ -997,9 +1023,7 @@ fn load_native_ini_checked(path: &Path, expected_gen: Option<u64>) -> bool {
     let (foot_deg, veh_deg, tp_deg, tp_veh_deg, invalid) = parse_ini_fov_slots(body, cap);
 
     if let Some(gen_before) = expected_gen {
-        if CONFIG_GEN.load(Ordering::Acquire) != gen_before
-            || PENDING_INI_FLUSH.load(Ordering::Acquire)
-        {
+        if CONFIG_GEN.load(Ordering::Acquire) != gen_before || has_pending_ini_flush() {
             return false;
         }
     }
@@ -1030,7 +1054,7 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 }
 
 fn reload_native_if_changed(force: bool) {
-    if !force && PENDING_INI_FLUSH.load(Ordering::Acquire) {
+    if !force && has_pending_ini_flush() {
         return;
     }
     let gen_before = (!force).then(|| CONFIG_GEN.load(Ordering::Acquire));
@@ -1049,35 +1073,85 @@ fn reload_native_if_changed(force: bool) {
     }
 }
 
-fn resolve_settings_ini() -> Option<PathBuf> {
-    let from_env = |dir: OsString| {
-        let p = PathBuf::from(dir).join(TITLE_STORAGE).join("settings.ini");
-        p.is_file().then_some(p)
-    };
-    if let Some(p) = std::env::var_os("LARP_DATA_DIR").and_then(from_env) {
-        return Some(p);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for ancestor in dir.ancestors().take(8) {
-                let candidate = ancestor
-                    .join("gta-save")
-                    .join(TITLE_STORAGE)
-                    .join("settings.ini");
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-                let candidate = ancestor
-                    .join("data")
-                    .join(TITLE_STORAGE)
-                    .join("settings.ini");
-                if candidate.is_file() {
-                    return Some(candidate);
+fn settings_under(dir: &Path) -> Option<PathBuf> {
+    let p = dir.join(TITLE_STORAGE).join("settings.ini");
+    p.is_file().then_some(p)
+}
+
+fn is_save_child_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("data")
+        || name.eq_ignore_ascii_case("save")
+        || (name.len() > 5 && name[name.len() - 5..].eq_ignore_ascii_case("-save"))
+}
+
+fn search_ancestors_for_settings(start: &Path, depth: usize) -> Option<PathBuf> {
+    for anc in start.ancestors().take(depth) {
+        for sub in [
+            anc.to_path_buf(),
+            anc.join("data"),
+            anc.join("save"),
+            anc.join("user").join("save"),
+        ] {
+            if let Some(p) = settings_under(&sub) {
+                return Some(p);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(anc) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let matches_name = entry.file_name().to_str().is_some_and(is_save_child_name);
+                if matches_name && path.is_dir() {
+                    if let Some(p) = settings_under(&path) {
+                        return Some(p);
+                    }
                 }
             }
         }
     }
     None
+}
+
+fn resolve_settings_from_local_app_data() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let entries = std::fs::read_dir(PathBuf::from(local)).ok()?;
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let dir = entry.path().join("data");
+        let Some(p) = settings_under(&dir) else {
+            continue;
+        };
+        let mtime = file_mtime(&p).unwrap_or(SystemTime::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
+            best = Some((mtime, p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn resolve_settings_ini() -> Option<PathBuf> {
+    for (k, v) in std::env::vars_os() {
+        let is_data_dir = k
+            .to_str()
+            .is_some_and(|s| s.len() > 9 && s[s.len() - 9..].eq_ignore_ascii_case("_data_dir"));
+        if is_data_dir {
+            if let Some(p) = settings_under(&PathBuf::from(v)) {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(mod_dir) = crate::module_dir() {
+        if let Some(p) = search_ancestors_for_settings(&mod_dir, 5) {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Some(p) = search_ancestors_for_settings(dir, 6) {
+                return Some(p);
+            }
+        }
+    }
+    resolve_settings_from_local_app_data()
 }
 
 fn parse_settings_fov(text: &str) -> Parsed {
@@ -1255,9 +1329,7 @@ pub fn init(native_ini: PathBuf) {
         });
         reload_settings_if_changed(true, settings_is_newer);
     } else {
-        log::line(
-            "NativeFirstPerson: settings.ini not found (F10 file sync off; env LARP_DATA_DIR)",
-        );
+        log::line("NativeFirstPerson: settings.ini not found (F10 file sync off)");
     }
 
     let _ = POLL_EPOCH.get_or_init(Instant::now);
@@ -1281,17 +1353,6 @@ fn should_poll_now() -> bool {
     LAST_POLL_MS
         .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
         .is_ok()
-}
-
-/// Called from the gameplay tick callback.
-/// Flushes any debounced pause-menu edits and hot-reloads `NativeFirstPerson.ini` and
-/// `settings.ini` at most once per 250 ms.
-pub fn poll_if_due() {
-    flush_pending_ini_if_due(false);
-    if should_poll_now() {
-        reload_native_if_changed(false);
-        reload_settings_if_changed(false, true);
-    }
 }
 
 /// Lock-free horizontal FOV getter safe to call from the camera publish hook.

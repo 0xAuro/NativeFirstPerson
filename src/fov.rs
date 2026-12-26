@@ -1,4 +1,4 @@
-//! First-person FOV at the title's final camera handoff (from `apps/larp/first_person_fov.rs`).
+//! First-person and third-person horizontal FOV override at the title's final camera handoff.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 

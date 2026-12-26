@@ -1,6 +1,5 @@
-//! Title RVAs from larp `55d0a172` (`crates/larp-game/src/hooks.rs`, build
-//! `b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93`).
-//! Camera-selector `0x8317A0` replaced with `view_state::Update` hooks (larpcity larp first-person).
+//! Title RVAs and camera `view_state` offsets for supported title build 1.0.2.1.
+//! Uses `view_state::Update` hooks so native 1P/3P camera prompts stay intact.
 
 #[derive(Clone, Copy)]
 #[allow(
@@ -22,7 +21,7 @@ pub struct ViewStateLayout {
     pub director_override_at: usize,
 }
 
-/// Mirrors `larp_game::hooks::FirstPerson` at commit `55d0a172`.
+/// Verified RVA table for the supported title build's first-person camera hooks.
 pub struct NativeFirstPersonHooks {
     pub view_state_pre_toggle_call: usize,
     pub view_state_pre_toggle_target: usize,
@@ -269,7 +268,7 @@ pub unsafe fn find_title_base() -> Option<usize> {
 }
 
 /// Resolved `call rel32` destination for `site`, if those five bytes are a call.
-/// vodka `larp-loader` v0.7.6 inlines this in `is_call_to` but does not export `call_target`.
+/// Mirrors the standard `is_call_to` helper pattern while returning the resolved target address.
 pub(crate) fn rel32_call_target(code: &[u8], site: usize) -> Option<usize> {
     if code.len() < 5 || code[0] != 0xE8 {
         return None;

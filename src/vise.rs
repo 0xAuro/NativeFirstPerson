@@ -1,11 +1,15 @@
 //! VISE plugin entry (ABI 1.x). Hooks install on script tick once `target_image` is ready.
 
 use std::ffi::{c_void, CString};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::fmt::Write as _;
+use std::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 #[link(name = "kernel32")]
@@ -467,6 +471,7 @@ unsafe fn try_draw_icon(
             g,
             b,
             a,
+            monotonic_ms(),
         )
     }
 }
@@ -692,6 +697,8 @@ static INSTALL_RETRIES: AtomicU8 = AtomicU8::new(0);
 static LAST_BASE_SCAN_MS: AtomicU64 = AtomicU64::new(0);
 static HOST_ABI_MINOR: AtomicU16 = AtomicU16::new(0);
 static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HUD_SEEN_FOR_INSTALL: AtomicBool = AtomicBool::new(false);
+static TICKS_AFTER_HUD_FOR_INSTALL: AtomicU32 = AtomicU32::new(0);
 static PAUSE_PAGE_OPEN: AtomicBool = AtomicBool::new(false);
 static PAUSE_PAGE_VISIBLE: AtomicBool = AtomicBool::new(false);
 static NEED_ICON_RELEASE: AtomicBool = AtomicBool::new(false);
@@ -1332,7 +1339,11 @@ unsafe extern "C" fn on_pause_command(
 }
 
 unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifiers: u32) {
-    if down == 0 || !PAUSE_PAGE_OPEN.load(Ordering::Acquire) {
+    if !PAUSE_PAGE_OPEN.load(Ordering::Acquire) {
+        return;
+    }
+    pause_menu::note_kb_or_mouse_activity();
+    if down == 0 {
         return;
     }
     if (modifiers & (pause_menu::KEY_MOD_CTRL | pause_menu::KEY_MOD_ALT)) != 0 {
@@ -1396,7 +1407,6 @@ fn close_pause_page_now() {
 }
 
 fn sync_pause_entry_registration() {
-    fov_sync::poll_if_due();
     let want_entry = fov_sync::pause_menu_enabled();
     let is_registered = PAUSE_ENTRY_REGISTERED.load(Ordering::Acquire);
     if want_entry == is_registered
@@ -2280,8 +2290,45 @@ struct PausePageLayout {
     back_hit_x: f32,
 }
 
+#[derive(Clone, Copy)]
+struct InputStyle {
+    is_pad: bool,
+    pad_kind: pause_menu::GamepadKind,
+}
+
+struct StackBuf {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 32],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let rem = self.buf.len().saturating_sub(self.len);
+        let mut take = s.len().min(rem);
+        while take > 0 && !s.is_char_boundary(take) {
+            take -= 1;
+        }
+        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
 impl PausePageLayout {
-    unsafe fn new(d: &DrawView) -> Self {
+    unsafe fn new(d: &DrawView, is_pad: bool) -> Self {
         let vw = d.viewport_width;
         let vh = d.viewport_height;
         let s = (vh / 1080.0).clamp(0.75, 2.0);
@@ -2298,9 +2345,9 @@ impl PausePageLayout {
         let back_right_x = vw - margin_x;
         // SAFETY: `d` is the active VISE draw context for this frame.
         let back_label_w = unsafe { measure_crisp_text_w(d, "BACK", 15.0 * s, VISE_FONT_BOLD) };
-        let back_icon_w = if d.has_canvas() {
+        let back_icon_w = if button_icons::canvases_usable(d.has_canvas(), monotonic_ms()) {
             (28.0 * s).round()
-        } else if INPUT_IS_GAMEPAD.load(Ordering::Acquire) {
+        } else if is_pad {
             (24.0 * s).round()
         } else {
             (44.0 * s).round()
@@ -2435,7 +2482,7 @@ fn advance_open_pause_page(layout: &PausePageLayout) -> (PausePageState, f32, f3
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .poll();
-    let key_actions = KEY_POLLER
+    let (key_actions, key_count) = KEY_POLLER
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .poll();
@@ -2447,10 +2494,10 @@ fn advance_open_pause_page(layout: &PausePageLayout) -> (PausePageState, f32, f3
             INPUT_IS_GAMEPAD.store(true, Ordering::Release);
             st.apply(action);
         }
-        if !key_actions.is_empty() {
+        if key_count > 0 {
             INPUT_IS_GAMEPAD.store(false, Ordering::Release);
         }
-        for act in key_actions {
+        for &act in &key_actions[..key_count] {
             st.apply(act);
         }
         let back_hovered = handle_pause_mouse_input(&mut st, layout, mouse);
@@ -2607,26 +2654,33 @@ unsafe fn draw_pause_page_header(
     }
 }
 
-fn slider_slot_and_label(st: &PausePageState, idx: usize) -> (u8, String) {
+fn slider_slot_and_label(st: &PausePageState, idx: usize) -> (u8, StackBuf) {
+    let mut buf = StackBuf::new();
     match idx {
-        0 => (st.foot_slot, pause_menu::foot_label(st.foot_slot)),
-        1 => (st.vehicle_slot, pause_menu::vehicle_label(st.vehicle_slot)),
-        2 => (
-            st.third_person_slot,
+        0 => {
+            pause_menu::write_foot_label(&mut buf, st.foot_slot);
+            (st.foot_slot, buf)
+        }
+        1 => {
+            pause_menu::write_vehicle_label(&mut buf, st.vehicle_slot);
+            (st.vehicle_slot, buf)
+        }
+        2 => {
             if st.third_person_slot == 0 {
-                "Default".to_string()
+                let _ = buf.write_str("Default");
             } else {
-                st.third_person_slot.to_string()
-            },
-        ),
-        _ => (
-            st.third_person_vehicle_slot,
+                let _ = write!(&mut buf, "{}", st.third_person_slot);
+            }
+            (st.third_person_slot, buf)
+        }
+        _ => {
             if st.third_person_vehicle_slot == 0 {
-                "Inherit".to_string()
+                let _ = buf.write_str("Inherit");
             } else {
-                st.third_person_vehicle_slot.to_string()
-            },
-        ),
+                let _ = write!(&mut buf, "{}", st.third_person_vehicle_slot);
+            }
+            (st.third_person_vehicle_slot, buf)
+        }
     }
 }
 
@@ -2715,7 +2769,7 @@ unsafe fn draw_pause_slider_row(
             d,
             layout.left_x + layout.left_w - layout.val_col_w * 0.5,
             ry + (layout.row_h - val_size) * 0.5 - 1.0 * s,
-            view_of(&val_text),
+            view_of(val_text.as_str()),
             val_size,
             VISE_FONT_REGULAR,
             lr,
@@ -2875,11 +2929,12 @@ unsafe fn draw_pause_reset_row(
     selected: bool,
     label_rgba: (f32, f32, f32, f32),
     alpha: f32,
+    input: InputStyle,
 ) {
     let s = layout.s;
     let (lr, lg, lb, _) = label_rgba;
-    let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
-    let kind = pause_menu::last_gamepad_kind();
+    let is_pad = input.is_pad;
+    let kind = input.pad_kind;
     let is_ps = is_pad && kind == pause_menu::GamepadKind::PlayStation;
     let keycap = if is_pad {
         match kind {
@@ -2950,8 +3005,10 @@ unsafe fn draw_pause_section_headers_and_counter(
         .round();
     let counter_y =
         layout.list_top + layout.row_y_rel(MenuRow::COUNT - 1) + layout.row_h + 36.0 * s + y_offset;
-    let cur_str = format!("{}", selected_idx + 1);
-    let total_str = format!("/  {}", MenuRow::COUNT);
+    let mut cur_str = StackBuf::new();
+    let _ = write!(&mut cur_str, "{}", selected_idx + 1);
+    let mut total_str = StackBuf::new();
+    let _ = write!(&mut total_str, "/  {}", MenuRow::COUNT);
     // SAFETY: `d` is the active VISE draw context for this frame.
     unsafe {
         draw_crisp_text(
@@ -2984,7 +3041,7 @@ unsafe fn draw_pause_section_headers_and_counter(
             d,
             layout.left_x,
             counter_y,
-            view_of(&cur_str),
+            view_of(cur_str.as_str()),
             17.5 * s,
             VISE_FONT_REGULAR,
             0.98,
@@ -2997,7 +3054,7 @@ unsafe fn draw_pause_section_headers_and_counter(
             d,
             layout.left_x + 22.0 * s,
             counter_y,
-            view_of(&total_str),
+            view_of(total_str.as_str()),
             17.5 * s,
             VISE_FONT_REGULAR,
             0.90,
@@ -3015,6 +3072,7 @@ unsafe fn draw_pause_rows(
     layout: &PausePageLayout,
     alpha: f32,
     y_offset: f32,
+    input: InputStyle,
 ) {
     const LABELS: [&str; MenuRow::COUNT] = [
         "On-Foot FOV",
@@ -3097,7 +3155,7 @@ unsafe fn draw_pause_rows(
                     );
                 }
                 MenuRow::ResetDefaults => {
-                    draw_pause_reset_row(d, ry, layout, selected, label_rgba, alpha);
+                    draw_pause_reset_row(d, ry, layout, selected, label_rgba, alpha, input);
                 }
             }
         }
@@ -3173,10 +3231,11 @@ unsafe fn draw_pause_description(
     layout: &PausePageLayout,
     alpha: f32,
     y_offset: f32,
+    input: InputStyle,
 ) {
     let s = layout.s;
-    let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
-    let pad_kind = pause_menu::last_gamepad_kind();
+    let is_pad = input.is_pad;
+    let pad_kind = input.pad_kind;
     let (desc_title, desc_line1, desc_line2) = pause_row_description(st, is_pad);
     let desc_top = 176.0 * s + y_offset;
     let clip_h = (layout.footer_y - desc_top).max(160.0 * s);
@@ -3300,10 +3359,11 @@ unsafe fn draw_pause_footer(
     layout: &PausePageLayout,
     back_hovered: bool,
     alpha: f32,
+    input: InputStyle,
 ) {
     let s = layout.s;
-    let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
-    let pad_kind = pause_menu::last_gamepad_kind();
+    let is_pad = input.is_pad;
+    let pad_kind = input.pad_kind;
     let on_slider = matches!(
         MenuRow::from_index(st.selected),
         MenuRow::OnFootFov
@@ -3369,8 +3429,12 @@ unsafe fn draw_pause_footer(
 }
 
 unsafe fn draw_and_update_pause_page(d: &DrawView) {
+    let input = InputStyle {
+        is_pad: INPUT_IS_GAMEPAD.load(Ordering::Acquire),
+        pad_kind: pause_menu::last_gamepad_kind(),
+    };
     // SAFETY: `d` is the active VISE draw context for this frame.
-    let layout = unsafe { PausePageLayout::new(d) };
+    let layout = unsafe { PausePageLayout::new(d, input.is_pad) };
     let (st, alpha, y_offset, back_hovered) = if PAUSE_PAGE_OPEN.load(Ordering::Acquire) {
         advance_open_pause_page(&layout)
     } else if let Some(frame) = advance_fading_out_pause_page(&layout) {
@@ -3388,9 +3452,9 @@ unsafe fn draw_and_update_pause_page(d: &DrawView) {
     unsafe {
         draw_vice_backdrop(d, alpha);
         draw_pause_page_header(d, &layout, alpha, y_offset);
-        draw_pause_rows(d, &st, &layout, alpha, y_offset);
-        draw_pause_description(d, &st, &layout, alpha, y_offset);
-        draw_pause_footer(d, &st, &layout, back_hovered, alpha);
+        draw_pause_rows(d, &st, &layout, alpha, y_offset, input);
+        draw_pause_description(d, &st, &layout, alpha, y_offset, input);
+        draw_pause_footer(d, &st, &layout, back_hovered, alpha, input);
     }
 }
 
@@ -3617,7 +3681,8 @@ unsafe fn draw_toast_card(
     let line3 = matches!(notice, update_check::UpdateNotice::OutdatedVise { .. })
         .then(update_check::vise_requesters_line);
     let remaining_s = (total_s - elapsed_s).ceil().max(1.0) as u32;
-    let timer_text = format!("(hiding alert in {remaining_s}s)");
+    let mut timer_text = StackBuf::new();
+    let _ = write!(&mut timer_text, "(hiding alert in {remaining_s}s)");
     // SAFETY: `d` is the active VISE draw context for this frame.
     let geom =
         unsafe { compute_toast_card_geometry(d, title, &line1, line2, line3.as_deref(), state, s) };
@@ -3663,7 +3728,7 @@ unsafe fn draw_toast_card(
             d,
             &geom,
             title,
-            &timer_text,
+            timer_text.as_str(),
             &line1,
             line2,
             line3.as_deref(),
@@ -3736,6 +3801,7 @@ unsafe fn tick_and_draw_toast(
 
 unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     let _ = HUD_FIRST_SEEN.get_or_init(Instant::now);
+    HUD_SEEN_FOR_INSTALL.store(true, Ordering::Release);
     // SAFETY: `draw` is provided by the VISE host for this frame; `DrawView::from_raw` checks
     // `size` before reading any field so ABI 1.4-1.9 hosts never read past their struct.
     let Some(d) = (unsafe { DrawView::from_raw(draw) }) else {
@@ -3938,9 +4004,38 @@ fn update_vehicle_state() {
     // SAFETY: `host` and `invoke` come from the active VISE session.
     let veh_status = unsafe { invoke((*host).ctx, NATIVE_IS_PED_IN_ANY_VEHICLE, &raw mut veh_ctx) };
     if veh_status == VISE_OK && veh_ctx.return_count >= 1 {
-        let in_vehicle = (veh_ctx.returns[0] as u32) != 0;
+        let in_vehicle = (veh_ctx.returns[0] & 0xFF) != 0;
         crate::fov::set_player_in_vehicle(in_vehicle);
     }
+}
+
+/// Ensures the RAGE script VM has initialized before patching camera call sites so a fallback
+/// watchdog tick during early DX12 startup cannot race host pre-`main` byte assertions.
+fn script_vm_ready_for_install(
+    host: *const ViseHostHeader,
+    invoke_native: Option<ViseInvokeNativeFn>,
+) -> bool {
+    const FALLBACK_TICKS_AFTER_HUD: u32 = 30;
+    if let Some(invoke_fn) = invoke_native {
+        let mut ped_ctx = ViseNativeCtx {
+            size: size_of::<ViseNativeCtx>() as u32,
+            arg_count: 0,
+            return_count: 2,
+            flags: 0,
+            args: [0; 32],
+            returns: [0; 4],
+        };
+        // SAFETY: `host` and `invoke_fn` belong to the active VISE session.
+        let status = unsafe { invoke_fn((*host).ctx, NATIVE_PLAYER_PED_ID, &raw mut ped_ctx) };
+        return status == VISE_OK;
+    }
+    if !HUD_SEEN_FOR_INSTALL.load(Ordering::Acquire) {
+        return false;
+    }
+    let ticks = TICKS_AFTER_HUD_FOR_INSTALL
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    ticks >= FALLBACK_TICKS_AFTER_HUD
 }
 
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
@@ -3965,7 +4060,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     if INSTALL_FAILED.load(Ordering::Acquire) {
         return;
     }
-    let (host, base_from_vise, image_size) = {
+    let (host, invoke_native, base_from_vise, image_size) = {
         let guard = SESSION
             .get()
             .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
@@ -3986,8 +4081,11 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
                 }
             }
         }
-        (host_ptr, base, img_size)
+        (host_ptr, session.invoke_native, base, img_size)
     };
+    if !script_vm_ready_for_install(host, invoke_native) {
+        return;
+    }
     let (base, from_vise) = if base_from_vise != 0 {
         (base_from_vise, true)
     } else {
@@ -4116,6 +4214,8 @@ pub unsafe extern "C" fn vise_plugin_init(
     INSTALL_FAILED.store(false, Ordering::Release);
     INSTALL_RETRIES.store(0, Ordering::Release);
     LAST_BASE_SCAN_MS.store(0, Ordering::Release);
+    HUD_SEEN_FOR_INSTALL.store(false, Ordering::Release);
+    TICKS_AFTER_HUD_FOR_INSTALL.store(0, Ordering::Release);
     // SAFETY: `host` is a valid VISE host table pointer for ABI 1.x.
     let (hud, key) = unsafe { register_optional_callbacks(host) };
     let pause_entry = None;
@@ -4150,6 +4250,64 @@ pub unsafe extern "C" fn vise_plugin_init(
     VISE_OK
 }
 
+/// Prefix of `vise::core::ViseUiDrawBridge` (`vise_core_get_ui_bridge`) up through `destroy_canvas`.
+#[repr(C)]
+struct ViseUiDrawBridgePrefix {
+    size: u32,
+    ctx: *mut c_void,
+    _fns_before_canvas: [*const c_void; 20],
+    create_canvas: *const c_void,
+    update_canvas: *const c_void,
+    draw_canvas: *const c_void,
+    destroy_canvas: Option<button_icons::DestroyCanvasFn>,
+}
+
+type ViseCoreGetUiBridgeFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+
+/// Releases any live VISE canvas slots during `vise_plugin_shutdown` before unregistering `on_hud`
+/// so `.vise-hot` reloads never leak global overlay canvas slots.
+fn release_cached_icons_via_ui_bridge() {
+    const VISE_CORE_W: &[u16] = &[
+        b'v' as u16,
+        b'i' as u16,
+        b's' as u16,
+        b'e' as u16,
+        b'_' as u16,
+        b'c' as u16,
+        b'o' as u16,
+        b'r' as u16,
+        b'e' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    // SAFETY: queries an already-loaded `vise_core.dll` module without loading new DLLs,
+    // resolves `vise_core_get_ui_bridge`, and validates the returned struct size before calling
+    // `destroy_canvas`.
+    unsafe {
+        let h = GetModuleHandleW(VISE_CORE_W.as_ptr());
+        if h.is_null() {
+            return;
+        }
+        let Some(raw_fn) = GetProcAddress(h, c"vise_core_get_ui_bridge".as_ptr().cast()) else {
+            return;
+        };
+        let get_bridge: ViseCoreGetUiBridgeFn = std::mem::transmute(raw_fn);
+        let mut bridge: ViseUiDrawBridgePrefix = std::mem::zeroed();
+        let req_size = size_of::<ViseUiDrawBridgePrefix>() as u32;
+        if get_bridge((&raw mut bridge).cast::<c_void>(), req_size) == 0 {
+            return;
+        }
+        let need_size = std::mem::offset_of!(ViseUiDrawBridgePrefix, destroy_canvas)
+            + size_of::<Option<button_icons::DestroyCanvasFn>>();
+        if (bridge.size as usize) >= need_size && bridge.destroy_canvas.is_some() {
+            button_icons::release_all(bridge.ctx, bridge.destroy_canvas);
+        }
+    }
+}
+
 /// Unregisters all VISE callbacks first, restores committed code patches, and tears down
 /// background workers cleanly.
 ///
@@ -4173,6 +4331,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
     let was_page_visible = PAUSE_PAGE_VISIBLE.swap(false, Ordering::AcqRel);
     PAUSE_PAGE_OPEN.store(false, Ordering::Release);
     NEED_ICON_RELEASE.store(false, Ordering::Release);
+    release_cached_icons_via_ui_bridge();
 
     // 1. Unregister all host callbacks before tearing down internal state or restoring hooks.
     // SAFETY: `host` matches the active session pointer recorded during `vise_plugin_init`.
@@ -4221,6 +4380,8 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
     PAUSE_ENTRY_UNSUPPORTED.store(false, Ordering::Release);
     INPUT_DEVICE_INIT.store(false, Ordering::Release);
     LAST_TICK_MS.store(0, Ordering::Release);
+    HUD_SEEN_FOR_INSTALL.store(false, Ordering::Release);
+    TICKS_AFTER_HUD_FOR_INSTALL.store(0, Ordering::Release);
     *PAUSE_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = PauseAnim::Hidden;
     fov_sync::stop_ini_writer();
     feature_alert::flush_pending_seen();
