@@ -41,8 +41,21 @@ pub struct NativeFirstPersonHooks {
     pub view_state_layout: ViewStateLayout,
 }
 
+/// Declarative title build profile so future title builds require adding one table entry.
+pub struct TitleProfile {
+    pub build: &'static str,
+    pub expected_image_size: usize,
+    pub hooks: NativeFirstPersonHooks,
+}
+
 pub const CLASS_ON_FOOT: u32 = 0xa2e9_2989;
 pub const CLASS_IN_VEHICLE: u32 = 0x1f13_c983;
+
+pub const TITLE_PROFILES: &[TitleProfile] = &[TitleProfile {
+    build: "1.0.2.1",
+    expected_image_size: 0,
+    hooks: HOOKS,
+}];
 
 pub const HOOKS: NativeFirstPersonHooks = NativeFirstPersonHooks {
     view_state_pre_toggle_call: 0x422_42BA,
@@ -77,62 +90,13 @@ pub const HOOKS: NativeFirstPersonHooks = NativeFirstPersonHooks {
 };
 
 pub(crate) fn ptr_ok(addr: u64) -> bool {
-    (0x10000..0x0000_7FFF_FFFF_0000).contains(&addr)
+    crate::mem_probe::ptr_ok(addr)
 }
 
 /// Checks via `VirtualQuery` that `[addr, addr + len)` lies entirely within committed,
 /// readable (non-guard, non-noaccess) pages.
 pub(crate) fn range_readable(addr: usize, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ,
-        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
-        PAGE_READWRITE, PAGE_WRITECOPY,
-    };
-
-    if len == 0 || !ptr_ok(addr as u64) {
-        return false;
-    }
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-    let mut cur = addr;
-    while cur < end {
-        // SAFETY: `MEMORY_BASIC_INFORMATION` is a plain C struct safe to zero-initialize.
-        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: queries virtual memory state for `[cur, end)`.
-        if unsafe {
-            VirtualQuery(
-                cur as _,
-                &raw mut mbi,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        } == 0
-        {
-            return false;
-        }
-        if mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
-            return false;
-        }
-        let base_prot = mbi.Protect & 0xFF;
-        let readable = matches!(
-            base_prot,
-            PAGE_READONLY
-                | PAGE_READWRITE
-                | PAGE_WRITECOPY
-                | PAGE_EXECUTE_READ
-                | PAGE_EXECUTE_READWRITE
-                | PAGE_EXECUTE_WRITECOPY
-        );
-        if !readable {
-            return false;
-        }
-        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-        if region_end <= cur {
-            return false;
-        }
-        cur = region_end;
-    }
-    true
+    crate::mem_probe::is_readable_range(addr, len)
 }
 
 pub(crate) fn rva_in_image(base: usize, image_size: usize, rva: usize, len: usize) -> bool {
@@ -148,21 +112,22 @@ pub(crate) fn rva_in_image(base: usize, image_size: usize, rva: usize, len: usiz
     range_readable(addr, len)
 }
 
-pub fn title_base_matches_public(base: usize, image_size: usize) -> bool {
-    title_base_matches_with_size(base, image_size)
-}
-
-fn title_base_matches_with_size(base: usize, image_size: usize) -> bool {
-    if !rva_in_image(base, image_size, HOOKS.view_state_pre_toggle_call, 5) {
-        return false;
-    }
-    let site = base + HOOKS.view_state_pre_toggle_call;
-    let target = base + HOOKS.view_state_pre_toggle_target;
-    call_targets(site, target)
+pub fn find_matching_profile(base: usize, image_size: usize) -> Option<&'static TitleProfile> {
+    TITLE_PROFILES.iter().find(|p| {
+        if p.expected_image_size != 0 && image_size != 0 && image_size != p.expected_image_size {
+            return false;
+        }
+        if !rva_in_image(base, image_size, p.hooks.view_state_pre_toggle_call, 5) {
+            return false;
+        }
+        let site = base + p.hooks.view_state_pre_toggle_call;
+        let target = base + p.hooks.view_state_pre_toggle_target;
+        call_targets(site, target)
+    })
 }
 
 fn title_base_matches(base: usize) -> bool {
-    title_base_matches_with_size(base, 0)
+    find_matching_profile(base, 0).is_some()
 }
 
 /// VISE maps the title image as a loaded module (see `vise.log` `matched target image`).
@@ -288,7 +253,21 @@ pub(crate) fn call_targets(site: usize, target: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ptr_ok, rel32_call_target};
+    use super::{ptr_ok, rel32_call_target, TITLE_PROFILES};
+
+    #[test]
+    fn title_profiles_contains_supported_build() {
+        assert!(!TITLE_PROFILES.is_empty());
+        assert_eq!(TITLE_PROFILES[0].build, "1.0.2.1");
+        assert_eq!(
+            TITLE_PROFILES[0].hooks.view_state_pre_toggle_call,
+            0x422_42BA
+        );
+        assert_eq!(
+            super::find_matching_profile(0, 0x100).map(|p| p.build),
+            None
+        );
+    }
 
     #[test]
     fn rel32_resolves_positive_and_negative_offsets() {

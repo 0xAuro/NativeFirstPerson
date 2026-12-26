@@ -841,14 +841,7 @@ fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
     })
 }
 
-const PAD_UP: u16 = 0x0001;
-const PAD_DOWN: u16 = 0x0002;
-const PAD_LEFT: u16 = 0x0004;
-const PAD_RIGHT: u16 = 0x0008;
-const PAD_LB: u16 = 0x0100;
-const PAD_RB: u16 = 0x0200;
-const PAD_A: u16 = 0x1000;
-const PAD_B: u16 = 0x2000;
+use crate::pad_bits::{PAD_A, PAD_B, PAD_DOWN, PAD_LB, PAD_LEFT, PAD_RB, PAD_RIGHT, PAD_UP};
 const STICK_DEADZONE: i16 = 16000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

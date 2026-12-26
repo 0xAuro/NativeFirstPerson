@@ -2,6 +2,7 @@
 
 #![allow(non_snake_case, reason = "Windows DLL crate name and DllMain ABI")]
 
+mod button_icon_data;
 mod button_icons;
 mod callhook;
 mod feature_alert;
@@ -11,11 +12,17 @@ mod fov_sync;
 mod game_input;
 mod hooks;
 mod log;
+mod mem_probe;
+mod pad_bits;
 mod pause_menu;
 mod sony_hid;
 mod thread_pause;
+mod toast_board;
+mod ui_pause;
+mod ui_toast;
 mod update_check;
 mod vise;
+mod vise_abi;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Once;
