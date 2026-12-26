@@ -17,6 +17,7 @@ use crate::update_check::UpdateNotice;
 /// Maximum number of unseen feature alerts shown to a returning user who skipped several releases.
 /// Older unseen entries beyond this cap are silently marked as seen.
 pub const MAX_UNSEEN_ALERTS: usize = 2;
+const MAX_SEEN_FILE_BYTES: u64 = 64 * 1024;
 
 /// Declarative definition of a one-time feature announcement.
 #[derive(Clone, Copy)]
@@ -60,7 +61,7 @@ pub fn state_path(plugin_dir: &Path) -> PathBuf {
 
 /// Returns `true` if `feature_id` is already recorded in `path`.
 pub fn is_seen(path: &Path, feature_id: &str) -> bool {
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Some(contents) = crate::read_bounded_utf8(path, MAX_SEEN_FILE_BYTES) else {
         return false;
     };
     contents
@@ -77,8 +78,8 @@ pub fn record_seen(path: &Path, feature_id: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let needs_leading_nl =
-        fs::read(path).is_ok_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n"));
+    let needs_leading_nl = crate::read_bounded_utf8(path, MAX_SEEN_FILE_BYTES)
+        .is_some_and(|text| !text.is_empty() && !text.ends_with('\n'));
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     if needs_leading_nl {
         file.write_all(b"\n")?;

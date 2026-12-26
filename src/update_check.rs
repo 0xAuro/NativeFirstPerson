@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,8 @@ const RAW_HOST: &str = "raw.githubusercontent.com";
 const VISE_COMPAT_PATH: &str = "/0xAuro/NativeFirstPerson/main/vise-compat.json";
 const TIMEOUT_MS: i32 = 1800;
 const MAX_COMPAT_BYTES: usize = 4096;
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+const SHUTDOWN_JOIN_CAP: Duration = Duration::from_millis(150);
 const REQUESTERS_CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// Compiled-in fallback minimum VISE version (overridden live by `vise-compat.json` when online).
@@ -165,15 +167,59 @@ fn clamp_utf8_bytes(s: &str, max_bytes: usize) -> String {
 }
 
 static MOD_CHECK_STARTED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static PENDING_MOD: Mutex<Option<UpdateNotice>> = Mutex::new(None);
 static HAS_PENDING_MOD: AtomicBool = AtomicBool::new(false);
 static PENDING_VISE: Mutex<Option<UpdateNotice>> = Mutex::new(None);
 static HAS_PENDING_VISE: AtomicBool = AtomicBool::new(false);
 static MOD_WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static VISE_WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static MOD_DONE: (Mutex<bool>, Condvar) = (Mutex::new(true), Condvar::new());
+static VISE_DONE: (Mutex<bool>, Condvar) = (Mutex::new(true), Condvar::new());
 static REQ_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static CLAIM_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static REQUESTERS_CACHE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+
+struct DoneSignal(&'static (Mutex<bool>, Condvar));
+
+impl Drop for DoneSignal {
+    fn drop(&mut self) {
+        let (lock, cv) = self.0;
+        let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *done = true;
+        cv.notify_all();
+    }
+}
+
+fn mark_worker_started(signal: &(Mutex<bool>, Condvar)) {
+    let mut done = signal.0.lock().unwrap_or_else(PoisonError::into_inner);
+    *done = false;
+}
+
+fn join_worker_bounded(
+    slot: &Mutex<Option<JoinHandle<()>>>,
+    signal: &(Mutex<bool>, Condvar),
+    deadline: Instant,
+) {
+    let Some(handle) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+        return;
+    };
+    let (lock, cv) = signal;
+    let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    while !*done {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            // Module is pinned and `SHUTDOWN` blocks publication; avoid blocking host exit.
+            return;
+        }
+        let (next, _) = cv
+            .wait_timeout(done, rem)
+            .unwrap_or_else(PoisonError::into_inner);
+        done = next;
+    }
+    drop(done);
+    let _ = handle.join();
+}
 
 struct HttpCancelToken {
     aborted: AtomicBool,
@@ -222,6 +268,9 @@ pub fn clear_pending_mod() {
 }
 
 fn set_pending_mod(notice: UpdateNotice) {
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
     *PENDING_MOD.lock().unwrap_or_else(PoisonError::into_inner) = Some(notice);
     HAS_PENDING_MOD.store(true, Ordering::Release);
 }
@@ -246,6 +295,9 @@ pub fn clear_pending_vise() {
 }
 
 fn set_pending_vise(notice: UpdateNotice) {
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
     *PENDING_VISE.lock().unwrap_or_else(PoisonError::into_inner) = Some(notice);
     HAS_PENDING_VISE.store(true, Ordering::Release);
 }
@@ -536,8 +588,8 @@ fn open_https_connection(host_str: &str) -> Option<(WinHttpHandle, WinHttpHandle
 fn fetch_remote_vise_compat() -> Option<(String, String)> {
     use windows_sys::Win32::Networking::WinHttp::{
         WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE,
+        WinHttpSendRequest, WinHttpSetOption, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
     if VISE_CANCEL.is_aborted() {
@@ -570,11 +622,18 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
         return None;
     }
 
+    let disable_redirects = WINHTTP_DISABLE_REDIRECTS;
     let mut status_code: u32 = 0;
     let mut status_len = size_of::<u32>() as u32;
     // SAFETY: `req` is exclusively owned by this worker thread and `status_code` is stack-local.
     let ok_200 = unsafe {
-        WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) != 0
+        WinHttpSetOption(
+            req,
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            (&raw const disable_redirects).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        ) != 0
+            && WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) != 0
             && WinHttpReceiveResponse(req, std::ptr::null_mut()) != 0
             && WinHttpQueryHeaders(
                 req,
@@ -622,7 +681,7 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
     }
     let Some((path, json)) = vise_manifest_candidates(plugin_dir)
         .into_iter()
-        .find_map(|p| std::fs::read_to_string(&p).ok().map(|text| (p, text)))
+        .find_map(|p| crate::read_bounded_utf8(&p, MAX_MANIFEST_BYTES).map(|text| (p, text)))
     else {
         log::line("NativeFirstPerson: vise-bundle.json not found; skipping VISE version check");
         return;
@@ -635,10 +694,13 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
         return;
     };
 
+    SHUTDOWN.store(false, Ordering::Release);
     VISE_CANCEL.reset();
+    mark_worker_started(&VISE_DONE);
     let handle = std::thread::Builder::new()
         .name("NativeFirstPerson-ViseCompat".into())
         .spawn(move || {
+            let _done_signal = DoneSignal(&VISE_DONE);
             let (min_ver, rec_ver, source) = if let Some((min_v, rec_v)) = fetch_remote_vise_compat()
             {
                 (min_v, rec_v, "remote")
@@ -817,10 +879,13 @@ pub fn start_async_if_enabled() {
         log::line("NativeFirstPerson: update check disabled in NativeFirstPerson.ini");
         return;
     }
+    SHUTDOWN.store(false, Ordering::Release);
     MOD_CANCEL.reset();
+    mark_worker_started(&MOD_DONE);
     let handle = std::thread::Builder::new()
         .name("NativeFirstPerson-Update".into())
         .spawn(|| {
+            let _done_signal = DoneSignal(&MOD_DONE);
             let current = env!("CARGO_PKG_VERSION");
             let Some(location) = fetch_latest_redirect_location() else {
                 if !MOD_CANCEL.aborted.load(Ordering::Acquire) {
@@ -853,25 +918,16 @@ pub fn start_async_if_enabled() {
     *MOD_WORKER.lock().unwrap_or_else(PoisonError::into_inner) = handle;
 }
 
-/// Aborts any in-flight `WinHTTP` requests, joins worker threads, and releases Win32 Event handles.
+/// Aborts any in-flight `WinHTTP` requests, waits briefly (up to 150 ms) for worker threads,
+/// and releases Win32 Event handles without stalling host shutdown.
 pub fn shutdown() {
+    SHUTDOWN.store(true, Ordering::Release);
     MOD_CANCEL.cancel();
     VISE_CANCEL.cancel();
 
-    let mod_handle = MOD_WORKER
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    if let Some(h) = mod_handle {
-        let _ = h.join();
-    }
-    let vise_handle = VISE_WORKER
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    if let Some(h) = vise_handle {
-        let _ = h.join();
-    }
+    let deadline = Instant::now() + SHUTDOWN_JOIN_CAP;
+    join_worker_bounded(&MOD_WORKER, &MOD_DONE, deadline);
+    join_worker_bounded(&VISE_WORKER, &VISE_DONE, deadline);
 
     let req = REQ_HANDLE.swap(0, Ordering::AcqRel);
     if req != 0 {

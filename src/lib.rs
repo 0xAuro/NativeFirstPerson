@@ -76,6 +76,45 @@ pub(crate) fn module_dir() -> Option<std::path::PathBuf> {
     plugin_dir_from_module_path(&path)
 }
 
+/// Loads a Windows system DLL strictly from `System32` (`LOAD_LIBRARY_SEARCH_SYSTEM32`),
+/// preventing DLL planting or binding to third-party proxy DLLs in the game directory.
+pub(crate) fn load_system32_dll(wide_nul_name: &[u16]) -> *mut std::ffi::c_void {
+    use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+
+    if wide_nul_name.last().copied() != Some(0) {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `wide_nul_name` is verified NUL-terminated UTF-16 and `LOAD_LIBRARY_SEARCH_SYSTEM32`
+    // restricts resolution strictly to Windows System32.
+    unsafe {
+        LoadLibraryExW(
+            wide_nul_name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }
+}
+
+/// Reads a regular UTF-8 text file bounded to `max_bytes`, rejecting non-regular files or
+/// files larger than `max_bytes` before allocating unbounded memory.
+pub(crate) fn read_bounded_utf8(path: &std::path::Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// Initializes sidecar logging and FOV configuration once outside the DLL loader lock.
 pub(crate) fn ensure_runtime_init() {
     static INIT: Once = Once::new();
@@ -91,6 +130,7 @@ pub(crate) fn ensure_runtime_init() {
             fov_sync::native_ini_path_for_dir,
         );
         fov_sync::init(native);
+        vise::preopen_toast_board();
         sony_hid::start();
         game_input::prewarm();
         feature_alert::init(dir.as_deref());
@@ -140,5 +180,27 @@ mod path_tests {
             .as_deref(),
             Some(Path::new(r"C:\game\plugins"))
         );
+    }
+
+    #[test]
+    fn read_bounded_utf8_enforces_size_limit_and_reads_valid_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfp_bounded_utf8_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.txt");
+        std::fs::write(&small, "hello world").unwrap();
+        assert_eq!(
+            super::read_bounded_utf8(&small, 11).as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(super::read_bounded_utf8(&small, 10), None);
+        assert_eq!(super::read_bounded_utf8(&dir, 1024), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
