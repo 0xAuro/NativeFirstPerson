@@ -139,7 +139,7 @@ fn title_is_gameplay_dominant() -> bool {
     }
 }
 
-#[allow(
+#[expect(
     clippy::fn_params_excessive_bools,
     reason = "pure truth-table predicate over independent gameplay camera transition flags"
 )]

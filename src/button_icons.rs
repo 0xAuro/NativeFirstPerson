@@ -1588,7 +1588,7 @@ unsafe fn record_and_release_on_failure(
     unsafe { destroy_batch(ctx, destroy_canvas, &released[..count], failed_cid) };
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "mirrors VISE canvas FFI callback parameters alongside icon geometry, tint, and clock"
 )]
@@ -1688,7 +1688,7 @@ unsafe fn draw_icon_with_cache(
     false
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "mirrors VISE canvas FFI callback parameters alongside icon geometry, tint, and clock"
 )]

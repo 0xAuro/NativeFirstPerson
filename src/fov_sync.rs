@@ -133,6 +133,7 @@ fn monotonic_ms() -> u64 {
     epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
+#[cfg(test)]
 fn should_flush_debounced(dirty: bool, now_ms: u64, deadline_ms: u64, force: bool) -> bool {
     dirty && (force || now_ms >= deadline_ms)
 }
@@ -322,6 +323,7 @@ fn flush_current_state_to_disk(target_gen: u64) {
 
 /// Persists any pending debounced INI updates once the debounce window elapses (or immediately
 /// when `force` is `true`, e.g. on pause-menu close or plugin shutdown).
+#[cfg(test)]
 pub fn flush_pending_ini_if_due(force: bool) {
     if INI_WRITER_RUNNING.load(Ordering::Acquire) {
         if force {
@@ -375,34 +377,11 @@ pub fn set_check_updates_live(enabled: bool) {
     schedule_ini_flush();
 }
 
-/// Updates all FOV slots in memory and persists them to `NativeFirstPerson.ini`.
-#[allow(
-    dead_code,
-    reason = "retained for immediate persistence callers and unit tests"
-)]
-pub fn set_fov_slots(foot: u8, vehicle: u8, third_person: u8, third_person_vehicle: u8) {
-    set_fov_slots_live(foot, vehicle, third_person, third_person_vehicle);
-    flush_pending_ini_if_due(true);
-}
-
 /// Updates `unlock_fov_cap` in memory and persists it to `NativeFirstPerson.ini`.
 /// Disabling the toggle clamps any stored FOV slots above `FOV_MAX` back to `FOV_MAX`.
-#[allow(
-    dead_code,
-    reason = "retained for immediate persistence callers and unit tests"
-)]
+#[cfg(test)]
 pub fn set_unlock_fov_cap(enabled: bool) {
     set_unlock_fov_cap_live(enabled);
-    flush_pending_ini_if_due(true);
-}
-
-/// Updates `check_updates` in memory and persists it to `NativeFirstPerson.ini`.
-#[allow(
-    dead_code,
-    reason = "retained for immediate persistence callers and unit tests"
-)]
-pub fn set_check_updates(enabled: bool) {
-    set_check_updates_live(enabled);
     flush_pending_ini_if_due(true);
 }
 
@@ -415,7 +394,7 @@ fn ini_header() -> &'static str {
      ; default = mod default (90 deg).\n"
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
     reason = "formats all eight canonical NativeFirstPerson.ini keys directly"
@@ -816,7 +795,7 @@ fn rewrite_ini_line_value(raw_line: &str, new_val: &str) -> String {
 
 /// Updates known INI keys in-place inside `existing` while preserving user comments,
 /// custom keys, UTF-8 BOM, and CRLF/LF line endings (inserting any missing template keys).
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
     reason = "rewrites all eight NativeFirstPerson.ini keys in-place"
@@ -1740,5 +1719,30 @@ mod tests {
         assert!(should_flush_debounced(true, 300, 300, false));
         assert!(should_flush_debounced(true, 350, 300, false));
         assert!(should_flush_debounced(true, 0, 300, true));
+    }
+
+    #[test]
+    fn readme_documents_every_example_ini_key() {
+        let example = include_str!("../NativeFirstPerson.ini.example");
+        let readme = include_str!("../README.md");
+        let mut key_count = 0usize;
+        for line in example.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((key, _)) = trimmed.split_once('=') {
+                let key = key.trim();
+                assert!(
+                    readme.contains(key),
+                    "NativeFirstPerson.ini.example key `{key}` is not documented in README.md"
+                );
+                key_count += 1;
+            }
+        }
+        assert!(
+            key_count >= 8,
+            "expected at least 8 keys in NativeFirstPerson.ini.example, found {key_count}"
+        );
     }
 }

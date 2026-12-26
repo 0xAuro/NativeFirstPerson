@@ -16,7 +16,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
@@ -25,6 +25,8 @@ concurrency:
 jobs:
   build-windows:
     runs-on: windows-latest
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
@@ -42,10 +44,14 @@ jobs:
       - name: Resolve tag and version
         id: ver
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF#refs/tags/}"
           fi
@@ -72,16 +78,19 @@ jobs:
             echo "release_exists=false" >> "$GITHUB_OUTPUT"
             echo "has_zip=false" >> "$GITHUB_OUTPUT"
           fi
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Skip if release exists
         id: gate
         shell: bash
+        env:
+          HAS_ZIP: ${{ steps.ver.outputs.has_zip }}
+          INPUT_FORCE: ${{ inputs.force }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VER: ${{ steps.ver.outputs.version }}
         run: |
-          if [[ "${{ steps.ver.outputs.has_zip }}" == "true" && "${{ inputs.force }}" != "true" ]]; then
+          if [[ "$HAS_ZIP" == "true" && "$INPUT_FORCE" != "true" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "Release ${{ steps.ver.outputs.tag }} already has NativeFirstPerson-v${{ steps.ver.outputs.version }}.zip — use workflow_dispatch with force=true to replace assets."
+            echo "Release ${TAG} already has NativeFirstPerson-v${VER}.zip — use workflow_dispatch with force=true to replace assets."
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -106,9 +115,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\NativeFirstPerson.dll dist\NativeFirstPerson.asi
           Copy-Item NativeFirstPerson.ini.example dist\NativeFirstPerson.ini
+          Copy-Item LICENSE dist\LICENSE
           $zip = "dist/NativeFirstPerson-v${env:VER}.zip"
           if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-          Compress-Archive -LiteralPath dist\NativeFirstPerson.asi, dist\NativeFirstPerson.ini -DestinationPath $zip
+          Compress-Archive -LiteralPath dist\NativeFirstPerson.asi, dist\NativeFirstPerson.ini, dist\LICENSE -DestinationPath $zip
           $bytes = (Get-Item -LiteralPath $zip).Length
           if ($bytes -ge 1MB) {
             $label = "{0:N1} MiB" -f ($bytes / 1MB)
@@ -123,6 +133,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
           VER: ${{ steps.ver.outputs.version }}
+          RELEASE_EXISTS: ${{ steps.ver.outputs.release_exists }}
           PYTHONUTF8: "1"
         shell: bash
         run: |
@@ -205,7 +216,7 @@ jobs:
             done
           }
 
-          if [[ "${{ steps.ver.outputs.release_exists }}" == "true" ]]; then
+          if [[ "$RELEASE_EXISTS" == "true" ]]; then
             delete_loose_release_assets
             gh release upload "$TAG" "$ZIP" --clobber
             delete_loose_release_assets
@@ -228,9 +239,11 @@ jobs:
     steps:
       - name: Require NFP GitHub App repository variable
         shell: bash
+        env:
+          APP_ID: ${{ vars.NFP_APP_ID }}
         run: |
           set -euo pipefail
-          if [[ -z "${{ vars.NFP_APP_ID }}" ]]; then
+          if [[ -z "$APP_ID" ]]; then
             echo "::error::Repository variable NFP_APP_ID is not set. sync-readme-badge must push to main with the nativefirstperson-release GitHub App token (ruleset bypass); GITHUB_TOKEN is not used." >&2
             exit 1
           fi
@@ -246,9 +259,10 @@ jobs:
         id: app-committer
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
           set -euo pipefail
-          slug="${{ steps.app-token.outputs.app-slug }}"
+          slug="$APP_SLUG"
           if [[ -z "$slug" ]]; then
             slug="nativefirstperson-release"
           fi
