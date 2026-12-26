@@ -17,8 +17,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleA, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
-    LoadLibraryA, LoadLibraryExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows_sys::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ,
@@ -882,14 +881,25 @@ impl GameInputSession {
     }
 }
 
+const WINMM_W: &[u16] = &[
+    b'w' as u16,
+    b'i' as u16,
+    b'n' as u16,
+    b'm' as u16,
+    b'm' as u16,
+    b'.' as u16,
+    b'd' as u16,
+    b'l' as u16,
+    b'l' as u16,
+    0,
+];
+
 fn resolve_joy_get_dev_caps_w() -> Option<JoyGetDevCapsWFn> {
     static FN: OnceLock<Option<JoyGetDevCapsWFn>> = OnceLock::new();
-    // SAFETY: resolves `joyGetDevCapsW` from `winmm.dll`; its ABI matches `JoyGetDevCapsWFn`.
+    // SAFETY: resolves `joyGetDevCapsW` strictly from System32 `winmm.dll`; its ABI matches
+    // `JoyGetDevCapsWFn`.
     *FN.get_or_init(|| unsafe {
-        let mut h = GetModuleHandleA(c"winmm.dll".as_ptr().cast());
-        if h.is_null() {
-            h = LoadLibraryA(c"winmm.dll".as_ptr().cast());
-        }
+        let h = crate::load_system32_dll(WINMM_W);
         if h.is_null() {
             return None;
         }
@@ -918,12 +928,10 @@ fn winmm_slot_is_sony(idx: u32) -> bool {
 
 fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
     static FN: OnceLock<Option<JoyGetPosExFn>> = OnceLock::new();
-    // SAFETY: resolves `joyGetPosEx` from `winmm.dll`; its ABI matches `JoyGetPosExFn`.
+    // SAFETY: resolves `joyGetPosEx` strictly from System32 `winmm.dll`; its ABI matches
+    // `JoyGetPosExFn`.
     *FN.get_or_init(|| unsafe {
-        let mut h = GetModuleHandleA(c"winmm.dll".as_ptr().cast());
-        if h.is_null() {
-            h = LoadLibraryA(c"winmm.dll".as_ptr().cast());
-        }
+        let h = crate::load_system32_dll(WINMM_W);
         if h.is_null() {
             return None;
         }
@@ -1019,11 +1027,7 @@ impl ComGuard {
         ];
         // SAFETY: loads `ole32.dll` strictly from System32 and resolves standard COM exports.
         let uninit = unsafe {
-            let h = LoadLibraryExW(
-                OLE32_W.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
+            let h = crate::load_system32_dll(OLE32_W);
             if h.is_null() {
                 None
             } else {
