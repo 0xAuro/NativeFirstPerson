@@ -8,6 +8,7 @@ mod feature_alert;
 mod firstperson;
 mod fov;
 mod fov_sync;
+mod game_input;
 mod hooks;
 mod log;
 mod pause_menu;
@@ -91,6 +92,7 @@ pub(crate) fn ensure_runtime_init() {
         );
         fov_sync::init(native);
         sony_hid::start();
+        game_input::prewarm();
         feature_alert::init(dir.as_deref());
         update_check::check_vise_version(dir.as_deref());
         update_check::start_async_if_enabled();

@@ -134,9 +134,32 @@ fn offsets(pad: Sony, report_id: u8, bluetooth: bool) -> Option<(usize, usize)> 
     }
 }
 
+/// Returns true when a Sony HID device is paired over Bluetooth based on its device path or
+/// HID descriptor input report byte length (> 64 bytes: `DualSense` BT = 78, `DualShock` 4 BT = 547).
+pub(crate) fn is_bluetooth_hid(path_key: &str, input_len: usize) -> bool {
+    path_key.contains("00001124-0000-1000-8000-00805f9b34fb")
+        || path_key.contains("00001812-0000-1000-8000-00805f9b34fb")
+        || path_key.contains("bthenum")
+        || input_len > 64
+}
+
 /// Parses one Sony HID input report into `XInput`-compatible button bits (including L1/R1).
 pub fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<u16> {
-    let (stick, at) = offsets(pad, *report.first()?, bluetooth)?;
+    let report_id = *report.first()?;
+    // Self-heal DualSense report 0x01 layout from packet length on newer Windows 11 BT stacks:
+    // USB report 0x01 is 64 bytes (buttons at offset 8), BT simple report 0x01 is 10 bytes (offset 5).
+    let effective_bt = if pad == Sony::DualSense && report_id == 0x01 {
+        if !bluetooth && (10..=16).contains(&report.len()) {
+            true
+        } else if bluetooth && report.len() >= 64 {
+            false
+        } else {
+            bluetooth
+        }
+    } else {
+        bluetooth
+    };
+    let (stick, at) = offsets(pad, report_id, effective_bt)?;
     if report.len() < stick + 2 || report.len() < at + 3 {
         return None;
     }
@@ -183,8 +206,8 @@ pub fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<u16> {
 
 mod reader {
     use super::{
-        parse, wanted, Duration, Instant, NonNull, Ordering, Sony, CONNECTED, LATEST, STOP,
-        WORKER_IDLE,
+        is_bluetooth_hid, parse, wanted, Duration, Instant, NonNull, Ordering, Sony, CONNECTED,
+        LATEST, STOP, WORKER_IDLE,
     };
     use windows_sys::core::GUID;
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -207,7 +230,6 @@ mod reader {
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
     const SCAN: Duration = Duration::from_secs(2);
-    const BLUETOOTH_HID: &str = "00001124-0000-1000-8000-00805f9b34fb";
     const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
     const HID_USAGE_JOYSTICK: u16 = 0x04;
     const HID_USAGE_GAMEPAD: u16 = 0x05;
@@ -220,20 +242,21 @@ mod reader {
         event: HANDLE,
         /// Raw heap allocations so no `&`/`&mut` `Box` aliases kernel overlapped writes.
         overlapped: NonNull<OVERLAPPED>,
-        buffer: NonNull<[u8; 128]>,
+        buffer: NonNull<u8>,
+        buffer_len: usize,
         pending: bool,
         state: u16,
     }
 
     impl Pad {
         fn start(&mut self) -> bool {
-            // SAFETY: `buffer` and `overlapped` are valid heap allocations owned by `self` and
-            // remain live until `Drop` cancels and waits on any pending overlapped read.
+            // SAFETY: `buffer` (of `buffer_len` bytes) and `overlapped` are valid heap allocations
+            // owned by `self` and remain live until `Drop` cancels and waits on pending I/O.
             let (ok, err) = unsafe {
                 let ok = ReadFile(
                     self.handle,
-                    self.buffer.as_ptr().cast::<u8>(),
-                    128,
+                    self.buffer.as_ptr(),
+                    self.buffer_len as u32,
                     std::ptr::null_mut(),
                     self.overlapped.as_ptr(),
                 );
@@ -267,8 +290,8 @@ mod reader {
                 // SAFETY: `pending == false`, so no kernel write to `buffer` is in flight.
                 let report = unsafe {
                     std::slice::from_raw_parts(
-                        self.buffer.as_ptr().cast::<u8>(),
-                        (read as usize).min(128),
+                        self.buffer.as_ptr(),
+                        (read as usize).min(self.buffer_len),
                     )
                 };
                 if let Some(state) = parse(self.kind, report, self.bluetooth) {
@@ -282,7 +305,7 @@ mod reader {
     impl Drop for Pad {
         fn drop(&mut self) {
             // SAFETY: cancels and waits for any pending overlapped read before closing handles
-            // and freeing the raw `OVERLAPPED` and `[u8; 128]` allocations.
+            // and freeing the raw `OVERLAPPED` and boxed byte slice allocations.
             unsafe {
                 if self.pending {
                     CancelIoEx(self.handle, self.overlapped.as_ptr());
@@ -293,7 +316,9 @@ mod reader {
                 CloseHandle(self.handle);
                 CloseHandle(self.event);
                 drop(Box::from_raw(self.overlapped.as_ptr()));
-                drop(Box::from_raw(self.buffer.as_ptr()));
+                let slice_ptr =
+                    std::ptr::slice_from_raw_parts_mut(self.buffer.as_ptr(), self.buffer_len);
+                drop(Box::from_raw(slice_ptr));
             }
         }
     }
@@ -421,19 +446,20 @@ mod reader {
         }
     }
 
-    unsafe fn is_gamepad_collection(probe: HANDLE) -> bool {
+    unsafe fn gamepad_hid_input_len(probe: HANDLE) -> Option<usize> {
         let mut preparsed = 0isize;
         // SAFETY: `probe` is a live HID handle; `preparsed` is freed immediately after `HidP_GetCaps`.
         unsafe {
             if !HidD_GetPreparsedData(probe, &raw mut preparsed) || preparsed == 0 {
-                return false;
+                return None;
             }
             let mut caps: HIDP_CAPS = std::mem::zeroed();
             let st = HidP_GetCaps(preparsed, &raw mut caps);
             HidD_FreePreparsedData(preparsed);
-            st == HIDP_STATUS_SUCCESS
+            (st == HIDP_STATUS_SUCCESS
                 && caps.UsagePage == HID_USAGE_PAGE_GENERIC
-                && matches!(caps.Usage, HID_USAGE_GAMEPAD | HID_USAGE_JOYSTICK)
+                && matches!(caps.Usage, HID_USAGE_GAMEPAD | HID_USAGE_JOYSTICK))
+            .then_some(usize::from(caps.InputReportByteLength))
         }
     }
 
@@ -457,10 +483,16 @@ mod reader {
             let mut attrs: HIDD_ATTRIBUTES = std::mem::zeroed();
             attrs.Size = size_of::<HIDD_ATTRIBUTES>() as u32;
             let ok = HidD_GetAttributes(probe, &raw mut attrs);
-            let kind = Sony::of(attrs.VendorID, attrs.ProductID)
-                .filter(|_| ok && is_gamepad_collection(probe));
+            let kind = ok
+                .then(|| Sony::of(attrs.VendorID, attrs.ProductID))
+                .flatten();
+            let input_len = if kind.is_some() {
+                gamepad_hid_input_len(probe)
+            } else {
+                None
+            };
             CloseHandle(probe);
-            let kind = kind?;
+            let (kind, input_len) = (kind?, input_len?);
             let handle = CreateFileW(
                 path.as_ptr(),
                 FILE_GENERIC_READ,
@@ -481,10 +513,16 @@ mod reader {
             let mut overlapped_box: Box<OVERLAPPED> = Box::new(std::mem::zeroed());
             overlapped_box.hEvent = event;
             let overlapped = NonNull::from(Box::leak(overlapped_box));
-            let buffer = NonNull::from(Box::leak(Box::new([0u8; 128])));
-            let bluetooth = path_key.contains(BLUETOOTH_HID)
-                || path_key.contains("00001812-0000-1000-8000-00805f9b34fb")
-                || path_key.contains("bthenum");
+            let buffer_len = input_len.max(128);
+            let raw_buf = Box::into_raw(vec![0u8; buffer_len].into_boxed_slice());
+            let Some(buffer) = NonNull::new(raw_buf.cast::<u8>()) else {
+                CloseHandle(handle);
+                CloseHandle(event);
+                drop(Box::from_raw(overlapped.as_ptr()));
+                drop(Box::from_raw(raw_buf));
+                return None;
+            };
+            let bluetooth = is_bluetooth_hid(&path_key, input_len);
             Some(Pad {
                 path_key,
                 kind,
@@ -493,6 +531,7 @@ mod reader {
                 event,
                 overlapped,
                 buffer,
+                buffer_len,
                 pending: false,
                 state: 0,
             })
@@ -543,7 +582,7 @@ mod tests {
         assert_eq!(parse(Sony::DualSense, &[0x31; 8], true), None);
         assert_eq!(parse(Sony::DualShock4, &[0x99; 64], false), None);
 
-        // Short Bluetooth 0x01 DualSense report + stick deflection.
+        // Short Bluetooth 0x01 DualSense report + stick deflection (and packet-length self-heal).
         let mut bt_short = [0u8; 10];
         bt_short[0] = 0x01;
         bt_short[1] = 10; // left stick X < 64
@@ -554,6 +593,31 @@ mod tests {
             parse(Sony::DualSense, &bt_short, true),
             Some(PAD_LEFT | PAD_DOWN | PAD_A | PAD_LB | PAD_RB)
         );
+        assert_eq!(
+            parse(Sony::DualSense, &bt_short, false),
+            Some(PAD_LEFT | PAD_DOWN | PAD_A | PAD_LB | PAD_RB)
+        );
+
+        // USB 64-byte DualSense report 0x01 self-heals if misclassified as Bluetooth.
+        let mut usb_64 = [0u8; 64];
+        usb_64[0] = 0x01;
+        usb_64[1] = 128;
+        usb_64[2] = 128;
+        usb_64[8] = 0x08 | 0x40; // circle
+        usb_64[9] = 0x02; // R1
+        assert_eq!(parse(Sony::DualSense, &usb_64, true), Some(PAD_B | PAD_RB));
+
+        assert!(is_bluetooth_hid(
+            r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&054c",
+            78
+        ));
+        assert!(is_bluetooth_hid(
+            r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_vid&054c",
+            64
+        ));
+        assert!(is_bluetooth_hid(r"\\?\hid#bthenum#dev_054c", 64));
+        assert!(is_bluetooth_hid(r"\\?\hid#vid_054c&pid_09cc", 547));
+        assert!(!is_bluetooth_hid(r"\\?\hid#vid_054c&pid_0ce6", 64));
     }
 
     #[test]

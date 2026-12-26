@@ -1170,6 +1170,7 @@ pub fn try_install_with_base(base: usize, image_size: usize, from_vise: bool, ho
     if !from_vise && !hooks::title_base_matches_public(base, image_size) {
         return;
     }
+    crate::game_input::set_target_image_base(base as u64);
 
     emit_log(
         host,
@@ -1283,6 +1284,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
             fov_sync::check_updates_enabled(),
         );
     }
+    pause_menu::capture_open_focus();
     PAD_POLLER
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -4223,6 +4225,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
     fov_sync::stop_ini_writer();
     feature_alert::flush_pending_seen();
     crate::sony_hid::stop();
+    crate::game_input::stop(true);
     update_check::shutdown();
     *TOAST_STATE.lock().unwrap_or_else(PoisonError::into_inner) = None;
     *VISE_TOAST_STATE
