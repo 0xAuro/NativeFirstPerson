@@ -1344,37 +1344,142 @@ impl IconId {
     }
 }
 
+const MAX_LIVE_ICONS: usize = 6;
+
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    canvas_id: u32,
+    last_frame: u64,
+}
+
 struct IconCache {
     ctx_key: usize,
-    ids: [u32; ICON_COUNT],
+    frame: u64,
+    entries: [CacheEntry; ICON_COUNT],
 }
 
 impl IconCache {
     const fn new() -> Self {
         Self {
             ctx_key: 0,
-            ids: [0; ICON_COUNT],
+            frame: 1,
+            entries: [CacheEntry {
+                canvas_id: 0,
+                last_frame: 0,
+            }; ICON_COUNT],
+        }
+    }
+
+    fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1).max(1);
+    }
+
+    fn reset_if_ctx_changed(&mut self, ctx_key: usize) {
+        if self.ctx_key != ctx_key {
+            self.ctx_key = ctx_key;
+            self.entries = [CacheEntry {
+                canvas_id: 0,
+                last_frame: 0,
+            }; ICON_COUNT];
         }
     }
 
     fn slot(&mut self, ctx_key: usize, idx: usize) -> u32 {
-        if self.ctx_key != ctx_key {
-            self.ctx_key = ctx_key;
-            self.ids = [0; ICON_COUNT];
+        self.reset_if_ctx_changed(ctx_key);
+        let e = &mut self.entries[idx];
+        if e.canvas_id != 0 {
+            e.last_frame = self.frame;
         }
-        self.ids[idx]
+        e.canvas_id
     }
 
-    fn insert(&mut self, ctx_key: usize, idx: usize, canvas_id: u32) {
-        if self.ctx_key != ctx_key {
-            self.ctx_key = ctx_key;
-            self.ids = [0; ICON_COUNT];
+    fn insert(&mut self, ctx_key: usize, idx: usize, canvas_id: u32) -> Option<u32> {
+        self.reset_if_ctx_changed(ctx_key);
+        let mut evicted = None;
+        let live = self.entries.iter().filter(|e| e.canvas_id != 0).count();
+        if self.entries[idx].canvas_id == 0 && live >= MAX_LIVE_ICONS {
+            let mut victim: Option<(usize, u64)> = None;
+            for (i, e) in self.entries.iter().enumerate() {
+                if i != idx
+                    && e.canvas_id != 0
+                    && e.last_frame != self.frame
+                    && victim.is_none_or(|(_, f)| e.last_frame < f)
+                {
+                    victim = Some((i, e.last_frame));
+                }
+            }
+            if let Some((vi, _)) = victim {
+                evicted = Some(self.entries[vi].canvas_id);
+                self.entries[vi] = CacheEntry {
+                    canvas_id: 0,
+                    last_frame: 0,
+                };
+            }
         }
-        self.ids[idx] = canvas_id;
+        self.entries[idx] = CacheEntry {
+            canvas_id,
+            last_frame: self.frame,
+        };
+        evicted
+    }
+
+    fn invalidate(&mut self, ctx_key: usize, idx: usize, expected_cid: u32) {
+        if self.ctx_key == ctx_key && self.entries[idx].canvas_id == expected_cid {
+            self.entries[idx] = CacheEntry {
+                canvas_id: 0,
+                last_frame: 0,
+            };
+        }
+    }
+
+    fn take_all_for_ctx(&mut self, ctx_key: usize) -> ([u32; ICON_COUNT], usize) {
+        let mut out = [0u32; ICON_COUNT];
+        let mut count = 0usize;
+        if self.ctx_key == ctx_key {
+            for e in &mut self.entries {
+                if e.canvas_id != 0 {
+                    out[count] = e.canvas_id;
+                    count += 1;
+                    *e = CacheEntry {
+                        canvas_id: 0,
+                        last_frame: 0,
+                    };
+                }
+            }
+        }
+        (out, count)
     }
 }
 
 static CACHE: Mutex<IconCache> = Mutex::new(IconCache::new());
+
+/// Advances the icon cache frame counter so LRU eviction never destroys an icon drawn earlier
+/// on the same DX12 frame.
+pub fn begin_frame() {
+    CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .begin_frame();
+}
+
+/// Releases all cached icon canvases for `ctx` when the pause page closes so VISE's shared
+/// canvas budget is returned to other plugins.
+///
+/// # Safety
+/// `ctx` and `destroy_canvas` must belong to the active VISE draw callback.
+pub unsafe fn release_all(ctx: *mut c_void, destroy_canvas: Option<DestroyCanvasFn>) {
+    let ctx_key = ctx as usize;
+    let (ids, count) = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_all_for_ctx(ctx_key);
+    if let Some(destroy_fn) = destroy_canvas {
+        for &cid in &ids[..count] {
+            // SAFETY: each `cid` was created on `ctx` and removed from `CACHE` above.
+            unsafe { destroy_fn(ctx, cid) };
+        }
+    }
+}
 
 pub type CreateCanvasFn = unsafe extern "C" fn(*mut c_void, u32, u32) -> u32;
 pub type UpdateCanvasFn = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, u32) -> i32;
@@ -1436,10 +1541,14 @@ pub unsafe fn draw_icon(
             let updated =
                 unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), ICON_SIZE * 4) };
             if updated != 0 {
-                CACHE
+                let evicted = CACHE
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(ctx_key, idx, new_id);
+                if let (Some(old_id), Some(destroy_fn)) = (evicted, destroy_canvas) {
+                    // SAFETY: `old_id` was evicted from an earlier frame on the same `ctx`.
+                    unsafe { destroy_fn(ctx, old_id) };
+                }
                 cid = new_id;
             } else if let Some(destroy_fn) = destroy_canvas {
                 // SAFETY: `new_id` was created on `ctx` and failed upload.
@@ -1452,7 +1561,18 @@ pub unsafe fn draw_icon(
     }
     let s = size.round();
     // SAFETY: `ctx`, `draw_fn`, and `cid` are valid for the active VISE draw callback.
-    unsafe { draw_fn(ctx, cid, x.round(), y.round(), s, s, r, g, b, a) != 0 }
+    let drawn = unsafe { draw_fn(ctx, cid, x.round(), y.round(), s, s, r, g, b, a) != 0 };
+    if !drawn {
+        CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate(ctx_key, idx, cid);
+        if let Some(destroy_fn) = destroy_canvas {
+            // SAFETY: `cid` failed to draw and was invalidated from `CACHE`.
+            unsafe { destroy_fn(ctx, cid) };
+        }
+    }
+    drawn
 }
 
 #[cfg(test)]
@@ -1514,6 +1634,21 @@ mod tests {
 
         cache.insert(0x1000, IconId::KeyEnter as usize, 7);
         assert_eq!(cache.slot(0x1000, IconId::KeyEnter as usize), 7);
+
+        // Failed draw invalidates the stale canvas ID immediately.
+        cache.invalidate(0x1000, IconId::KeyEnter as usize, 7);
+        assert_eq!(cache.slot(0x1000, IconId::KeyEnter as usize), 0);
+
+        // LRU eviction bounds live canvases while protecting same-frame draws.
+        cache.begin_frame();
+        assert_eq!(cache.insert(0x1000, 0, 10), None);
+        for i in 1..MAX_LIVE_ICONS {
+            cache.begin_frame();
+            assert_eq!(cache.insert(0x1000, i, 10 + i as u32), None);
+        }
+        cache.begin_frame();
+        assert_eq!(cache.insert(0x1000, MAX_LIVE_ICONS, 99), Some(10));
+        assert_eq!(cache.slot(0x1000, 0), 0);
 
         // New overlay context invalidates stale canvas IDs.
         assert_eq!(cache.slot(0x2000, IconId::KeyEnter as usize), 0);

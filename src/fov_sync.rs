@@ -4,8 +4,9 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::log;
 
@@ -40,6 +41,26 @@ static POLL_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
 static PENDING_INI_FLUSH: AtomicBool = AtomicBool::new(false);
 static PENDING_INI_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+static CONFIG_GEN: AtomicU64 = AtomicU64::new(0);
+
+struct IniWriterState {
+    dirty: bool,
+    force_now: bool,
+    deadline: Option<Instant>,
+    stop: bool,
+}
+
+static INI_WRITER_STATE: (Mutex<IniWriterState>, Condvar) = (
+    Mutex::new(IniWriterState {
+        dirty: false,
+        force_now: false,
+        deadline: None,
+        stop: false,
+    }),
+    Condvar::new(),
+);
+static INI_WRITER_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static INI_WRITER_RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub fn check_updates_enabled() -> bool {
     CHECK_UPDATES.load(Ordering::Relaxed)
@@ -88,6 +109,15 @@ pub fn third_person_vehicle_slot() -> u8 {
     THIRD_PERSON_VEHICLE.load(Ordering::Relaxed)
 }
 
+/// Returns `true` when on-foot vs in-vehicle state can affect the effective FOV.
+pub fn fov_varies_by_vehicle() -> bool {
+    let fp_diff = effective_slot(on_foot_slot(), DEFAULT_ON_FOOT)
+        != effective_slot(in_vehicle_slot(), DEFAULT_IN_VEHICLE);
+    let tp_veh = third_person_vehicle_slot();
+    let tp_diff = tp_veh != 0 && tp_veh != third_person_slot();
+    fp_diff || tp_diff
+}
+
 fn sanitize_slot(slot: u8) -> u8 {
     if slot == 0 {
         0
@@ -109,6 +139,143 @@ fn schedule_ini_flush() {
     let deadline = monotonic_ms().saturating_add(INI_FLUSH_DEBOUNCE_MS);
     PENDING_INI_DEADLINE_MS.store(deadline, Ordering::Relaxed);
     PENDING_INI_FLUSH.store(true, Ordering::Release);
+    if INI_WRITER_RUNNING.load(Ordering::Acquire) {
+        let (lock, cv) = &INI_WRITER_STATE;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.dirty = true;
+        st.deadline = Some(Instant::now() + Duration::from_millis(INI_FLUSH_DEBOUNCE_MS));
+        cv.notify_one();
+    }
+}
+
+fn ini_writer_loop() {
+    let (lock, cv) = &INI_WRITER_STATE;
+    loop {
+        let should_write;
+        let stopping;
+        {
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if st.stop {
+                    should_write = st.dirty || PENDING_INI_FLUSH.load(Ordering::Acquire);
+                    st.dirty = false;
+                    st.force_now = false;
+                    st.deadline = None;
+                    stopping = true;
+                    break;
+                }
+                if !st.dirty {
+                    st = cv
+                        .wait(st)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
+                if st.force_now {
+                    should_write = true;
+                    st.dirty = false;
+                    st.force_now = false;
+                    st.deadline = None;
+                    stopping = false;
+                    break;
+                }
+                let now = Instant::now();
+                let wait = st
+                    .deadline
+                    .map_or(Duration::ZERO, |d| d.saturating_duration_since(now));
+                if wait.is_zero() {
+                    should_write = true;
+                    st.dirty = false;
+                    st.deadline = None;
+                    stopping = false;
+                    break;
+                }
+                let (next_st, _) = cv
+                    .wait_timeout(st, wait)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st = next_st;
+            }
+        }
+        if should_write {
+            PENDING_INI_FLUSH.store(false, Ordering::Release);
+            flush_current_state_to_disk();
+        }
+        if stopping {
+            break;
+        }
+    }
+}
+
+/// Starts the dedicated coalescing background INI writer thread so DX12 `on_hud` never performs
+/// synchronous disk writes or `sync_all`.
+pub fn start_ini_writer() {
+    let mut thread_guard = INI_WRITER_THREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if thread_guard.is_some() {
+        return;
+    }
+    {
+        let (lock, _) = &INI_WRITER_STATE;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.stop = false;
+    }
+    if let Ok(handle) = std::thread::Builder::new()
+        .name("nfp-ini-writer".into())
+        .spawn(ini_writer_loop)
+    {
+        INI_WRITER_RUNNING.store(true, Ordering::Release);
+        *thread_guard = Some(handle);
+    }
+}
+
+/// Non-blocking nudge for the background INI writer (safe to call from the DX12 Present thread).
+pub fn request_ini_flush_now() {
+    if !PENDING_INI_FLUSH.load(Ordering::Acquire) {
+        return;
+    }
+    if INI_WRITER_RUNNING.load(Ordering::Acquire) {
+        let (lock, cv) = &INI_WRITER_STATE;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.dirty = true;
+        st.force_now = true;
+        cv.notify_one();
+    } else if PENDING_INI_FLUSH.swap(false, Ordering::AcqRel) {
+        flush_current_state_to_disk();
+    }
+}
+
+/// Flushes any pending INI changes and joins the background writer thread on plugin shutdown.
+pub fn stop_ini_writer() {
+    let handle = {
+        let mut thread_guard = INI_WRITER_THREAD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        INI_WRITER_RUNNING.store(false, Ordering::Release);
+        {
+            let (lock, cv) = &INI_WRITER_STATE;
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.stop = true;
+            st.force_now = true;
+            cv.notify_all();
+        }
+        thread_guard.take()
+    };
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+    if PENDING_INI_FLUSH.swap(false, Ordering::AcqRel) {
+        flush_current_state_to_disk();
+    }
 }
 
 fn flush_current_state_to_disk() {
@@ -128,6 +295,12 @@ fn flush_current_state_to_disk() {
 /// Persists any pending debounced INI updates once the debounce window elapses (or immediately
 /// when `force` is `true`, e.g. on pause-menu close or plugin shutdown).
 pub fn flush_pending_ini_if_due(force: bool) {
+    if INI_WRITER_RUNNING.load(Ordering::Acquire) {
+        if force {
+            request_ini_flush_now();
+        }
+        return;
+    }
     let dirty = PENDING_INI_FLUSH.load(Ordering::Acquire);
     let deadline = PENDING_INI_DEADLINE_MS.load(Ordering::Relaxed);
     if !should_flush_debounced(dirty, monotonic_ms(), deadline, force) {
@@ -148,6 +321,7 @@ pub fn set_fov_slots_live(foot: u8, vehicle: u8, third_person: u8, third_person_
     IN_VEHICLE.store(v, Ordering::Relaxed);
     THIRD_PERSON.store(tp, Ordering::Relaxed);
     THIRD_PERSON_VEHICLE.store(tp_v, Ordering::Relaxed);
+    CONFIG_GEN.fetch_add(1, Ordering::Release);
     schedule_ini_flush();
 }
 
@@ -163,12 +337,14 @@ pub fn set_unlock_fov_cap_live(enabled: bool) {
     IN_VEHICLE.store(v, Ordering::Relaxed);
     THIRD_PERSON.store(tp, Ordering::Relaxed);
     THIRD_PERSON_VEHICLE.store(tp_v, Ordering::Relaxed);
+    CONFIG_GEN.fetch_add(1, Ordering::Release);
     schedule_ini_flush();
 }
 
 /// Updates `check_updates` in memory immediately and schedules a debounced INI disk write.
 pub fn set_check_updates_live(enabled: bool) {
     CHECK_UPDATES.store(enabled, Ordering::Relaxed);
+    CONFIG_GEN.fetch_add(1, Ordering::Release);
     schedule_ini_flush();
 }
 
@@ -807,7 +983,7 @@ fn parse_ini_fov_slots(body: &str, cap: u8) -> (u8, u8, u8, u8, bool) {
     )
 }
 
-fn load_native_ini(path: &Path) -> bool {
+fn load_native_ini_checked(path: &Path, expected_gen: Option<u64>) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
@@ -819,6 +995,14 @@ fn load_native_ini(path: &Path) -> bool {
         FOV_MAX
     };
     let (foot_deg, veh_deg, tp_deg, tp_veh_deg, invalid) = parse_ini_fov_slots(body, cap);
+
+    if let Some(gen_before) = expected_gen {
+        if CONFIG_GEN.load(Ordering::Acquire) != gen_before
+            || PENDING_INI_FLUSH.load(Ordering::Acquire)
+        {
+            return false;
+        }
+    }
 
     ON_FOOT.store(foot_deg, Ordering::Relaxed);
     IN_VEHICLE.store(veh_deg, Ordering::Relaxed);
@@ -836,6 +1020,11 @@ fn load_native_ini(path: &Path) -> bool {
     true
 }
 
+#[cfg(test)]
+fn load_native_ini(path: &Path) -> bool {
+    load_native_ini_checked(path, None)
+}
+
 fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
@@ -844,6 +1033,7 @@ fn reload_native_if_changed(force: bool) {
     if !force && PENDING_INI_FLUSH.load(Ordering::Acquire) {
         return;
     }
+    let gen_before = (!force).then(|| CONFIG_GEN.load(Ordering::Acquire));
     let mut guard = NATIVE_WATCH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -854,7 +1044,7 @@ fn reload_native_if_changed(force: bool) {
     if !force && (mtime.is_none() || watch.mtime == mtime) {
         return;
     }
-    if load_native_ini(&watch.path) {
+    if load_native_ini_checked(&watch.path, gen_before) {
         watch.mtime = file_mtime(&watch.path);
     }
 }
@@ -928,6 +1118,7 @@ fn mirror_settings_to_native(foot: u8, vehicle: u8) {
     );
     ON_FOOT.store(foot, Ordering::Relaxed);
     IN_VEHICLE.store(vehicle, Ordering::Relaxed);
+    CONFIG_GEN.fetch_add(1, Ordering::Release);
     watch.mtime = file_mtime(&watch.path);
 }
 
@@ -1071,6 +1262,7 @@ pub fn init(native_ini: PathBuf) {
 
     let _ = POLL_EPOCH.get_or_init(Instant::now);
     LAST_POLL_MS.store(0, Ordering::Relaxed);
+    start_ini_writer();
 
     log::line(&format!(
         "NativeFirstPerson: FOV native ini (foot={}, vehicle={}); settings={}",

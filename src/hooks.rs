@@ -81,14 +81,89 @@ pub(crate) fn ptr_ok(addr: u64) -> bool {
     (0x10000..0x0000_7FFF_FFFF_0000).contains(&addr)
 }
 
-pub fn title_base_matches_public(base: usize) -> bool {
-    title_base_matches(base)
+/// Checks via `VirtualQuery` that `[addr, addr + len)` lies entirely within committed,
+/// readable (non-guard, non-noaccess) pages.
+pub(crate) fn range_readable(addr: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
+        PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+
+    if len == 0 || !ptr_ok(addr as u64) {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut cur = addr;
+    while cur < end {
+        // SAFETY: `MEMORY_BASIC_INFORMATION` is a plain C struct safe to zero-initialize.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries virtual memory state for `[cur, end)`.
+        if unsafe {
+            VirtualQuery(
+                cur as _,
+                &raw mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } == 0
+        {
+            return false;
+        }
+        if mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+            return false;
+        }
+        let base_prot = mbi.Protect & 0xFF;
+        let readable = matches!(
+            base_prot,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
+        );
+        if !readable {
+            return false;
+        }
+        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        if region_end <= cur {
+            return false;
+        }
+        cur = region_end;
+    }
+    true
 }
 
-fn title_base_matches(base: usize) -> bool {
+pub(crate) fn rva_in_image(base: usize, image_size: usize, rva: usize, len: usize) -> bool {
+    let Some(rva_end) = rva.checked_add(len) else {
+        return false;
+    };
+    if image_size != 0 && rva_end > image_size {
+        return false;
+    }
+    let Some(addr) = base.checked_add(rva) else {
+        return false;
+    };
+    range_readable(addr, len)
+}
+
+pub fn title_base_matches_public(base: usize, image_size: usize) -> bool {
+    title_base_matches_with_size(base, image_size)
+}
+
+fn title_base_matches_with_size(base: usize, image_size: usize) -> bool {
+    if !rva_in_image(base, image_size, HOOKS.view_state_pre_toggle_call, 5) {
+        return false;
+    }
     let site = base + HOOKS.view_state_pre_toggle_call;
     let target = base + HOOKS.view_state_pre_toggle_target;
     call_targets(site, target)
+}
+
+fn title_base_matches(base: usize) -> bool {
+    title_base_matches_with_size(base, 0)
 }
 
 /// VISE maps the title image as a loaded module (see `vise.log` `matched target image`).
@@ -204,8 +279,10 @@ pub(crate) fn rel32_call_target(code: &[u8], site: usize) -> Option<usize> {
 }
 
 pub(crate) fn call_targets(site: usize, target: usize) -> bool {
-    // SAFETY: callers only invoke `call_targets` on committed readable code pages inside the
-    // mapped title image.
+    if !range_readable(site, 5) {
+        return false;
+    }
+    // SAFETY: `range_readable(site, 5)` verified all 5 bytes lie in committed readable pages.
     let code = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
     crate::callhook::is_call_to(code, site, target)
 }

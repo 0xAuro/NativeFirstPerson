@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -26,8 +27,9 @@ const REPO_HOST: &str = "github.com";
 const LATEST_RELEASE_PATH: &str = "/0xAuro/NativeFirstPerson/releases/latest";
 const RAW_HOST: &str = "raw.githubusercontent.com";
 const VISE_COMPAT_PATH: &str = "/0xAuro/NativeFirstPerson/main/vise-compat.json";
-const TIMEOUT_MS: i32 = 3000;
+const TIMEOUT_MS: i32 = 1800;
 const MAX_COMPAT_BYTES: usize = 4096;
+const REQUESTERS_CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// Compiled-in fallback minimum VISE version (overridden live by `vise-compat.json` when online).
 pub const MIN_VISE_VERSION: &str = "0.9.10";
@@ -171,108 +173,34 @@ static MOD_WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static VISE_WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static REQ_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static CLAIM_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static REQUESTERS_CACHE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 
 struct HttpCancelToken {
     aborted: AtomicBool,
-    req_handle: Mutex<usize>,
 }
 
 impl HttpCancelToken {
     const fn new() -> Self {
         Self {
             aborted: AtomicBool::new(false),
-            req_handle: Mutex::new(0),
         }
     }
 
     fn reset(&self) {
         self.aborted.store(false, Ordering::Release);
-        *self
-            .req_handle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = 0;
     }
 
-    fn register(&self, req: *mut c_void) -> bool {
-        let mut guard = self
-            .req_handle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if self.aborted.load(Ordering::Acquire) {
-            return false;
-        }
-        *guard = req as usize;
-        true
-    }
-
-    fn close_if_owned(&self, req: *mut c_void) {
-        let should_close = {
-            let mut guard = self
-                .req_handle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if *guard == req as usize {
-                *guard = 0;
-                true
-            } else {
-                false
-            }
-        };
-        if should_close && !req.is_null() {
-            // SAFETY: `req` is an open WinHTTP handle whose ownership was just claimed.
-            unsafe {
-                windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(req);
-            }
-        }
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
     }
 
     fn cancel(&self) {
         self.aborted.store(true, Ordering::Release);
-        let handle = {
-            let mut guard = self
-                .req_handle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            std::mem::replace(&mut *guard, 0)
-        };
-        if handle != 0 {
-            // SAFETY: `handle` is an open WinHTTP handle whose ownership was just taken.
-            unsafe {
-                windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(handle as *mut c_void);
-            }
-        }
     }
 }
 
 static MOD_CANCEL: HttpCancelToken = HttpCancelToken::new();
 static VISE_CANCEL: HttpCancelToken = HttpCancelToken::new();
-
-struct TrackedRequest<'a> {
-    raw: *mut c_void,
-    token: &'a HttpCancelToken,
-}
-
-impl<'a> TrackedRequest<'a> {
-    fn register(raw: *mut c_void, token: &'a HttpCancelToken) -> Option<Self> {
-        if raw.is_null() {
-            return None;
-        }
-        if !token.register(raw) {
-            // SAFETY: `raw` is a newly opened WinHTTP handle not stored elsewhere.
-            unsafe {
-                windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(raw);
-            }
-            return None;
-        }
-        Some(Self { raw, token })
-    }
-}
-
-impl Drop for TrackedRequest<'_> {
-    fn drop(&mut self) {
-        self.token.close_if_owned(self.raw);
-    }
-}
 
 pub fn has_pending_mod() -> bool {
     HAS_PENDING_MOD.load(Ordering::Acquire)
@@ -416,15 +344,21 @@ pub(crate) fn extract_json_string(json: &str, key: &str) -> Option<String> {
 
 fn vise_manifest_candidates(plugin_dir: Option<&Path>) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
-    if let Some(dir) = plugin_dir {
-        if let Some(parent) = dir.parent() {
-            out.push(parent.join("vise-bundle.json"));
+    let mut push_unique = |p: std::path::PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
         }
-        out.push(dir.join("vise-bundle.json"));
+    };
+    if let Some(dir) = plugin_dir {
+        for ancestor in dir.ancestors().take(4) {
+            if !ancestor.as_os_str().is_empty() {
+                push_unique(ancestor.join("vise-bundle.json"));
+            }
+        }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
-            out.push(parent.join("vise-bundle.json"));
+            push_unique(parent.join("vise-bundle.json"));
         }
     }
     out
@@ -455,6 +389,16 @@ fn register_vise_requester(short_id: &str) {
 
 pub fn vise_requesters_line() -> String {
     const SYNCHRONIZE: u32 = 0x0010_0000;
+    {
+        let guard = REQUESTERS_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, line)) = guard.as_ref() {
+            if at.elapsed() < REQUESTERS_CACHE_TTL {
+                return line.clone();
+            }
+        }
+    }
     // SAFETY: `GetCurrentProcessId` takes no pointers and is always safe to call.
     let pid = unsafe { GetCurrentProcessId() };
     let mut names = Vec::new();
@@ -477,7 +421,11 @@ pub fn vise_requesters_line() -> String {
     if names.is_empty() {
         names.push("NativeFirstPerson");
     }
-    format!("Requested by: {}", names.join(", "))
+    let line = format!("Requested by: {}", names.join(", "));
+    *REQUESTERS_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), line.clone()));
+    line
 }
 
 fn claim_vise_warning_once() -> bool {
@@ -542,17 +490,14 @@ pub(crate) fn evaluate_vise_compat(
     }
 }
 
-fn fetch_remote_vise_compat() -> Option<(String, String)> {
+fn open_https_connection(host_str: &str) -> Option<(WinHttpHandle, WinHttpHandle)> {
     use windows_sys::Win32::Networking::WinHttp::{
-        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-        INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE,
+        WinHttpConnect, WinHttpOpen, WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
     };
 
     let agent = wide_nul(concat!("NativeFirstPerson/", env!("CARGO_PKG_VERSION")));
-    // SAFETY: `agent` is NUL-terminated UTF-16 and the returned session is owned by `WinHttpHandle`.
+    // SAFETY: `agent` is NUL-terminated UTF-16 and returned handle is owned by `WinHttpHandle`.
     let session = unsafe {
         let mut s = WinHttpOpen(
             agent.as_ptr(),
@@ -575,8 +520,8 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
     if session.is_null() {
         return None;
     }
-    let _session = WinHttpHandle(session);
-    let host = wide_nul(RAW_HOST);
+    let session_guard = WinHttpHandle(session);
+    let host = wide_nul(host_str);
     // SAFETY: `session` is valid and `host` is NUL-terminated UTF-16.
     let conn = unsafe {
         WinHttpSetTimeouts(session, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
@@ -585,14 +530,30 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
     if conn.is_null() {
         return None;
     }
-    let _conn = WinHttpHandle(conn);
+    Some((session_guard, WinHttpHandle(conn)))
+}
 
+fn fetch_remote_vise_compat() -> Option<(String, String)> {
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    if VISE_CANCEL.is_aborted() {
+        return None;
+    }
+    let (_session, conn_guard) = open_https_connection(RAW_HOST)?;
+    if VISE_CANCEL.is_aborted() {
+        return None;
+    }
     let verb = wide_nul("GET");
     let path = wide_nul(VISE_COMPAT_PATH);
-    // SAFETY: `conn` is valid and `verb`/`path` are NUL-terminated UTF-16 strings.
-    let raw_req = unsafe {
+    // SAFETY: `conn_guard.0` is valid and `verb`/`path` are NUL-terminated UTF-16 strings; handle
+    // stays exclusively owned by this worker thread via `WinHttpHandle`.
+    let req = unsafe {
         WinHttpOpenRequest(
-            conn,
+            conn_guard.0,
             verb.as_ptr(),
             path.as_ptr(),
             std::ptr::null(),
@@ -601,13 +562,17 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
             WINHTTP_FLAG_SECURE,
         )
     };
-    let tracked = TrackedRequest::register(raw_req, &VISE_CANCEL)?;
-    let req = tracked.raw;
+    if req.is_null() {
+        return None;
+    }
+    let _req = WinHttpHandle(req);
+    if VISE_CANCEL.is_aborted() {
+        return None;
+    }
 
     let mut status_code: u32 = 0;
     let mut status_len = size_of::<u32>() as u32;
-    // SAFETY: `req` is a live WinHTTP request tracked by `VISE_CANCEL` and `status_code` is a
-    // valid stack output slot.
+    // SAFETY: `req` is exclusively owned by this worker thread and `status_code` is stack-local.
     let ok_200 = unsafe {
         WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) != 0
             && WinHttpReceiveResponse(req, std::ptr::null_mut()) != 0
@@ -621,13 +586,13 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
             ) != 0
             && status_code == 200
     };
-    if !ok_200 {
+    if !ok_200 || VISE_CANCEL.is_aborted() {
         return None;
     }
 
     let mut body = Vec::new();
     let mut chunk = [0u8; 1024];
-    while body.len() < MAX_COMPAT_BYTES {
+    while body.len() < MAX_COMPAT_BYTES && !VISE_CANCEL.is_aborted() {
         let to_read = chunk.len().min(MAX_COMPAT_BYTES - body.len()) as u32;
         let mut read = 0u32;
         // SAFETY: `chunk` has capacity `>= to_read` bytes and `req` is open for reading.
@@ -738,11 +703,10 @@ pub(crate) fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// Extracts the release tag (without leading `v`) from a GitHub `/releases/tag/<tag>` URL.
+/// Extracts the release tag (without leading `v`) from an authoritative GitHub release redirect URL.
 pub(crate) fn version_from_redirect_location(location: &str) -> Option<String> {
-    const MARKER: &str = "/releases/tag/";
-    let idx = location.find(MARKER)?;
-    let rest = &location[idx + MARKER.len()..];
+    const EXPECTED_PREFIX: &str = "https://github.com/0xAuro/NativeFirstPerson/releases/tag/";
+    let rest = location.trim().strip_prefix(EXPECTED_PREFIX)?;
     let raw_tag = rest.split(['?', '#', '/']).next()?.trim();
     let (maj, min, pat) = parse_semver(raw_tag)?;
     Some(format!("{maj}.{min}.{pat}"))
@@ -767,55 +731,26 @@ impl Drop for WinHttpHandle {
 
 fn fetch_latest_redirect_location() -> Option<String> {
     use windows_sys::Win32::Networking::WinHttp::{
-        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
-        INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_LOCATION,
+        WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest,
+        WinHttpSetOption, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+        WINHTTP_QUERY_STATUS_CODE,
     };
 
-    let agent = wide_nul(concat!("NativeFirstPerson/", env!("CARGO_PKG_VERSION")));
-    // SAFETY: `agent` is NUL-terminated UTF-16 and the returned session is owned by `WinHttpHandle`.
-    let session = unsafe {
-        let mut s = WinHttpOpen(
-            agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-        );
-        if s.is_null() {
-            s = WinHttpOpen(
-                agent.as_ptr(),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-            );
-        }
-        s
-    };
-    if session.is_null() {
+    if MOD_CANCEL.is_aborted() {
         return None;
     }
-    let _session = WinHttpHandle(session);
-    let host = wide_nul(REPO_HOST);
-    // SAFETY: `session` is valid and `host` is NUL-terminated UTF-16.
-    let conn = unsafe {
-        WinHttpSetTimeouts(session, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
-        WinHttpConnect(session, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)
-    };
-    if conn.is_null() {
+    let (_session, conn_guard) = open_https_connection(REPO_HOST)?;
+    if MOD_CANCEL.is_aborted() {
         return None;
     }
-    let _conn = WinHttpHandle(conn);
-
     let verb = wide_nul("HEAD");
     let path = wide_nul(LATEST_RELEASE_PATH);
-    // SAFETY: `conn` is valid and `verb`/`path` are NUL-terminated UTF-16 strings.
-    let raw_req = unsafe {
+    // SAFETY: `conn_guard.0` is valid and `verb`/`path` are NUL-terminated UTF-16 strings; handle
+    // stays exclusively owned by this worker thread via `WinHttpHandle`.
+    let req = unsafe {
         WinHttpOpenRequest(
-            conn,
+            conn_guard.0,
             verb.as_ptr(),
             path.as_ptr(),
             std::ptr::null(),
@@ -824,15 +759,21 @@ fn fetch_latest_redirect_location() -> Option<String> {
             WINHTTP_FLAG_SECURE,
         )
     };
-    let tracked = TrackedRequest::register(raw_req, &MOD_CANCEL)?;
-    let req = tracked.raw;
+    if req.is_null() {
+        return None;
+    }
+    let _req = WinHttpHandle(req);
+    if MOD_CANCEL.is_aborted() {
+        return None;
+    }
 
-    // Disable redirects so we read the 302 Location header directly (no JSON / API rate limit).
+    // Disable redirects so we read the 3xx Location header directly (no JSON / API rate limit).
     let disable_redirects = WINHTTP_DISABLE_REDIRECTS;
+    let mut status_code: u32 = 0;
+    let mut status_len = size_of::<u32>() as u32;
     let mut buf = [0u16; 512];
     let mut bytes = size_of_val(&buf) as u32;
-    // SAFETY: `req` is a live WinHTTP request tracked by `MOD_CANCEL`, and `disable_redirects` /
-    // `buf` match their passed byte lengths.
+    // SAFETY: `req` is exclusively owned by this worker thread and output buffers match lengths.
     let ok = unsafe {
         WinHttpSetOption(
             req,
@@ -844,6 +785,15 @@ fn fetch_latest_redirect_location() -> Option<String> {
             && WinHttpReceiveResponse(req, std::ptr::null_mut()) != 0
             && WinHttpQueryHeaders(
                 req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                (&raw mut status_code).cast::<c_void>(),
+                &raw mut status_len,
+                std::ptr::null_mut(),
+            ) != 0
+            && (301..=308).contains(&status_code)
+            && WinHttpQueryHeaders(
+                req,
                 WINHTTP_QUERY_LOCATION,
                 std::ptr::null(),
                 buf.as_mut_ptr().cast::<c_void>(),
@@ -851,7 +801,7 @@ fn fetch_latest_redirect_location() -> Option<String> {
                 std::ptr::null_mut(),
             ) != 0
     };
-    if !ok {
+    if !ok || MOD_CANCEL.is_aborted() {
         return None;
     }
     let chars = (bytes as usize) / size_of::<u16>();
@@ -937,6 +887,9 @@ pub fn shutdown() {
             CloseHandle(claim as *mut c_void);
         }
     }
+    *REQUESTERS_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
     MOD_CHECK_STARTED.store(false, Ordering::Release);
 }
 
@@ -978,6 +931,25 @@ mod tests {
             version_from_redirect_location("https://github.com/0xAuro/NativeFirstPerson/releases"),
             None
         );
+        assert_eq!(
+            version_from_redirect_location(
+                "https://evil.example/0xAuro/NativeFirstPerson/releases/tag/v9.9.9"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn manifest_candidates_walk_nested_vise_1_package_ancestors() {
+        let nested = Path::new(r"C:\game\plugins\NativeFirstPerson");
+        let cands = vise_manifest_candidates(Some(nested));
+        assert!(cands.contains(&std::path::PathBuf::from(
+            r"C:\game\plugins\NativeFirstPerson\vise-bundle.json"
+        )));
+        assert!(cands.contains(&std::path::PathBuf::from(
+            r"C:\game\plugins\vise-bundle.json"
+        )));
+        assert!(cands.contains(&std::path::PathBuf::from(r"C:\game\vise-bundle.json")));
     }
 
     #[test]
@@ -1083,12 +1055,11 @@ mod tests {
     #[test]
     fn cancel_token_notice_presentation_and_idle_shutdown() {
         let tok = HttpCancelToken::new();
-        assert!(tok.register(std::ptr::null_mut()));
+        assert!(!tok.is_aborted());
         tok.cancel();
-        assert!(!tok.register(std::ptr::null_mut()));
+        assert!(tok.is_aborted());
         tok.reset();
-        assert!(tok.register(std::ptr::null_mut()));
-        tok.close_if_owned(std::ptr::null_mut());
+        assert!(!tok.is_aborted());
 
         for notice in [
             UpdateNotice::ModUpdate {

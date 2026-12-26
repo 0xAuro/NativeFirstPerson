@@ -1,25 +1,28 @@
 //! Self-contained x86-64 `call rel32` redirect and byte-patch helpers.
 //!
 //! Each redirected call site jumps to a position-independent thunk placed on a
-//! page within `rel32` reach of the call site. The thunk preserves volatile
-//! GPRs, RFLAGS, and XMM0..XMM5, invokes a `Before` callback on a 16-byte
-//! aligned stack with Win64 shadow space, restores registers, and tail-jumps
-//! to the original target.
+//! page within `rel32` reach of the call site. Thunk allocation and protection
+//! happen **before** pausing other threads (`prepare_redirect`), while only the
+//! minimal verified byte commit (`commit_redirect` / `commit_byte_patch`) runs
+//! under thread suspension.
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Once, PoisonError};
 
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+};
 use windows_sys::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
+    VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
+    MEM_FREE, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// Allocation-free error returned by low-level hook operations so callers inside
-/// `thread_pause::with_other_threads_paused` never touch the process heap lock.
+/// `thread_pause::with_other_threads_paused_guarding` never touch the process heap lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookError {
     ThunkTooLarge,
@@ -79,6 +82,97 @@ pub type Before = unsafe extern "C" fn(*mut Regs);
 /// an [`after_stub`]. Receives the callee's `rax` and a slot to write the real
 /// return address into.
 pub type After = unsafe extern "C" fn(u64, *mut u64);
+
+/// Record of a committed 5-byte code patch, used for rollback on partial install failure
+/// and restoration on plugin shutdown/hot-reload.
+#[derive(Clone, Copy, Debug)]
+pub struct CommittedPatch {
+    pub site: usize,
+    pub original: [u8; 5],
+    pub patched: [u8; 5],
+}
+
+/// A pre-allocated, RX-protected redirect thunk ready to commit inside thread suspension.
+pub struct PreparedRedirect {
+    site: usize,
+    thunk: usize,
+    original: [u8; 5],
+    patched: [u8; 5],
+    committed: bool,
+}
+
+impl PreparedRedirect {
+    pub fn site(&self) -> usize {
+        self.site
+    }
+}
+
+impl Drop for PreparedRedirect {
+    fn drop(&mut self) {
+        if !self.committed && self.thunk != 0 {
+            // SAFETY: `self.thunk` was allocated by `place_near` and never exposed to any thread.
+            unsafe { free_page(self.thunk) };
+        }
+    }
+}
+
+static COMMITTED_PATCHES: Mutex<Vec<CommittedPatch>> = Mutex::new(Vec::new());
+
+/// Pins this DLL in the host process before the first code patch is committed so VISE
+/// hot-reload / `FreeLibrary` cannot unmap live thunk targets or in-flight `after_stub` frames.
+pub fn pin_self_module() {
+    static PINNED: Once = Once::new();
+    PINNED.call_once(|| {
+        let mut hmod = std::ptr::null_mut();
+        // SAFETY: passes a valid code address inside this module and an aligned output pointer.
+        unsafe {
+            let _ = GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                pin_self_module as *const u16,
+                &raw mut hmod,
+            );
+        }
+    });
+}
+
+/// Records committed patches for clean byte restoration on `vise_plugin_shutdown`.
+pub fn record_committed_patches(patches: &[CommittedPatch]) {
+    let mut guard = COMMITTED_PATCHES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.extend_from_slice(patches);
+}
+
+/// Restores all recorded code patches whose bytes still match what we wrote, enabling
+/// a hot-reloaded generation to re-install cleanly while our pinned thunks stay valid for
+/// any thread already returning from a call.
+pub fn restore_all_committed_patches() {
+    let patches: Vec<CommittedPatch> = {
+        let mut guard = COMMITTED_PATCHES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    };
+    if patches.is_empty() {
+        return;
+    }
+    let mut guarded = [(0usize, 0usize); 16];
+    let n = patches.len().min(guarded.len());
+    for (dst, p) in guarded.iter_mut().zip(patches.iter()).take(n) {
+        *dst = (p.site, 5);
+    }
+    let _ = crate::thread_pause::with_other_threads_paused_guarding(&guarded[..n], || {
+        for p in &patches {
+            // SAFETY: `p.site` was verified mapped executable code and threads are paused.
+            unsafe {
+                let current = std::slice::from_raw_parts(p.site as *const u8, 5);
+                if current == p.patched {
+                    let _ = write_code_5(p.site, &p.original);
+                }
+            }
+        }
+    });
+}
 
 /// Returns `true` if the 5 bytes in `code` at `site` encode `call rel32` to `target`.
 pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
@@ -152,35 +246,92 @@ fn after_code_stack(after: usize) -> ([u8; AFTER_THUNK_CAP], usize) {
     (buf, n)
 }
 
+fn try_alloc_at(addr: usize) -> Option<*mut u8> {
+    // SAFETY: probes a single 4096-byte committed RW page at `addr`; null means unavailable.
+    let ptr = unsafe {
+        VirtualAlloc(
+            addr as *const _,
+            4096,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+    };
+    (!ptr.is_null()).then_some(ptr.cast::<u8>())
+}
+
 fn alloc_near_page(near_to: usize) -> Result<*mut u8, HookError> {
     const GRANULARITY: usize = 0x1_0000;
     const MAX_DELTA: usize = 0x7000_0000;
-    let base = near_to & !(GRANULARITY - 1);
-    let mut delta = GRANULARITY;
-    while delta <= MAX_DELTA {
-        for cand in [base.checked_add(delta), base.checked_sub(delta)] {
-            let Some(addr) = cand else {
-                continue;
-            };
-            if addr < GRANULARITY {
-                continue;
-            }
-            // SAFETY: probes a single committed RW page near `near_to`; null indicates address
-            // unavailable and is retried on the next 64 KiB step.
-            let ptr = unsafe {
-                VirtualAlloc(
-                    addr as *const _,
-                    4096,
-                    MEM_RESERVE | MEM_COMMIT,
-                    PAGE_READWRITE,
-                )
-            };
-            if !ptr.is_null() {
-                return Ok(ptr.cast::<u8>());
+    let lo_bound = near_to.saturating_sub(MAX_DELTA).max(GRANULARITY);
+    let hi_bound = near_to.saturating_add(MAX_DELTA);
+
+    // Search forward from `near_to` skipping whole occupied regions via `VirtualQuery`.
+    let mut cursor = (near_to.saturating_add(GRANULARITY)) & !(GRANULARITY - 1);
+    while cursor < hi_bound {
+        // SAFETY: `MEMORY_BASIC_INFORMATION` is a POD struct safe to zero-initialize.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries virtual memory state at `cursor`.
+        if unsafe {
+            VirtualQuery(
+                cursor as _,
+                &raw mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } == 0
+        {
+            break;
+        }
+        let reg_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        if mbi.State == MEM_FREE {
+            let aligned = cursor.div_ceil(GRANULARITY).saturating_mul(GRANULARITY);
+            if aligned < reg_end && aligned <= hi_bound {
+                if let Some(p) = try_alloc_at(aligned) {
+                    return Ok(p);
+                }
             }
         }
-        delta += GRANULARITY;
+        let next = reg_end.div_ceil(GRANULARITY).saturating_mul(GRANULARITY);
+        if next <= cursor {
+            break;
+        }
+        cursor = next;
     }
+
+    // Search backward from `near_to` skipping whole occupied regions via `VirtualQuery`.
+    let mut back = (near_to & !(GRANULARITY - 1)).saturating_sub(GRANULARITY);
+    while back >= lo_bound {
+        // SAFETY: `MEMORY_BASIC_INFORMATION` is a POD struct safe to zero-initialize.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries virtual memory state at `back`.
+        if unsafe {
+            VirtualQuery(
+                back as _,
+                &raw mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } == 0
+        {
+            break;
+        }
+        let reg_base = mbi.BaseAddress as usize;
+        if mbi.State == MEM_FREE {
+            let aligned = back & !(GRANULARITY - 1);
+            if aligned >= reg_base && aligned >= lo_bound {
+                if let Some(p) = try_alloc_at(aligned) {
+                    return Ok(p);
+                }
+            }
+        }
+        if reg_base < lo_bound.saturating_add(GRANULARITY) {
+            break;
+        }
+        let next = (reg_base & !(GRANULARITY - 1)).saturating_sub(GRANULARITY);
+        if next >= back {
+            break;
+        }
+        back = next;
+    }
+
     Err(HookError::NoNearPage { near_to })
 }
 
@@ -191,11 +342,7 @@ unsafe fn free_page(page: usize) {
     }
 }
 
-fn place(near_to: usize, code: &[u8]) -> Result<usize, HookError> {
-    if code.len() > 4096 {
-        return Err(HookError::ThunkTooLarge);
-    }
-    let page = alloc_near_page(near_to)?;
+fn finalize_code_page(page: *mut u8, code: &[u8]) -> Result<usize, HookError> {
     let mut old = 0;
     // SAFETY: `page` is a freshly allocated 4096-byte RW page with `code.len() <= 4096`; we copy
     // the thunk bytes, flip protection to RX, and flush the instruction cache (freeing on error).
@@ -211,18 +358,56 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize, HookError> {
     Ok(page as usize)
 }
 
-unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<(), HookError> {
+fn place_near(near_to: usize, code: &[u8]) -> Result<usize, HookError> {
+    if code.len() > 4096 {
+        return Err(HookError::ThunkTooLarge);
+    }
+    let page = alloc_near_page(near_to)?;
+    finalize_code_page(page, code)
+}
+
+fn place_anywhere(code: &[u8]) -> Result<usize, HookError> {
+    if code.len() > 4096 {
+        return Err(HookError::ThunkTooLarge);
+    }
+    // SAFETY: allocates a fresh 4096-byte committed RW page anywhere in address space.
+    let ptr = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            4096,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+    };
+    if ptr.is_null() {
+        return Err(HookError::NoNearPage { near_to: 0 });
+    }
+    finalize_code_page(ptr.cast::<u8>(), code)
+}
+
+/// Writes 5 bytes at `at` while other threads are paused, using a single aligned 64-bit
+/// atomic store whenever `[at, at + 5)` sits within one 8-byte aligned qword.
+unsafe fn write_code_5(at: usize, bytes: &[u8; 5]) -> Result<(), HookError> {
     let mut old = 0;
-    // SAFETY: caller guarantees `at` is mapped code while other threads are paused; we temporarily
-    // mark the range RWX, write `bytes`, restore original protection, and flush icache.
+    // SAFETY: caller guarantees `at` is mapped code while other threads are paused.
     unsafe {
-        if VirtualProtect(at as _, bytes.len(), PAGE_EXECUTE_READWRITE, &raw mut old) == 0 {
+        if VirtualProtect(at as _, 5, PAGE_EXECUTE_READWRITE, &raw mut old) == 0 {
             let win32_err = GetLastError();
             return Err(HookError::ProtectCodeFailed { win32_err });
         }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-        VirtualProtect(at as _, bytes.len(), old, &raw mut old);
-        FlushInstructionCache(GetCurrentProcess(), at as _, bytes.len());
+        let aligned = at & !7usize;
+        let offset = at - aligned;
+        if offset <= 3 {
+            let slot = &*(aligned as *const AtomicU64);
+            let cur = slot.load(Ordering::Acquire);
+            let mut q = cur.to_le_bytes();
+            q[offset..offset + 5].copy_from_slice(bytes);
+            slot.store(u64::from_le_bytes(q), Ordering::Release);
+        } else {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, 5);
+        }
+        VirtualProtect(at as _, 5, old, &raw mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as _, 5);
     }
     Ok(())
 }
@@ -234,73 +419,108 @@ fn rel32(from_end: usize, to: usize) -> Result<[u8; 4], HookError> {
         .map_err(|_| HookError::OutOfRel32Reach)
 }
 
-/// Redirects the `call target` at `site` to a thunk that runs `before` then jumps to `target`.
-///
-/// Performs zero user-mode heap allocations so it is safe to call while other threads are paused.
+/// Validates `site` and allocates/protects the redirect thunk **before** pausing threads.
 ///
 /// # Safety
-/// `site` must point to mapped executable code while no other thread executes it.
-pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Result<(), HookError> {
-    // SAFETY: caller guarantees `site` points to at least 5 bytes of mapped code.
+/// `site` must point to at least 5 bytes of committed readable executable code.
+pub unsafe fn prepare_redirect(
+    site: usize,
+    target: usize,
+    before: Before,
+) -> Result<PreparedRedirect, HookError> {
+    // SAFETY: caller guarantees `site` points to at least 5 readable code bytes.
     let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
     if !is_call_to(found, site, target) {
         return Err(HookError::CallTargetMismatch { site, target });
     }
+    let mut original = [0u8; 5];
+    original.copy_from_slice(found);
     let (thunk_buf, thunk_len) = before_thunk_stack(before as usize, &[], target)?;
-    let thunk = place(site, &thunk_buf[..thunk_len])?;
+    let thunk = place_near(site, &thunk_buf[..thunk_len])?;
     let disp = match rel32(site + 5, thunk) {
         Ok(d) => d,
         Err(e) => {
-            // SAFETY: `thunk` was allocated by `place` above and has not been exposed yet.
+            // SAFETY: `thunk` was allocated above and has not been exposed to any thread.
             unsafe { free_page(thunk) };
             return Err(e);
         }
     };
-    let mut call = [0u8; 5];
-    call[0] = 0xE8;
-    call[1..5].copy_from_slice(&disp);
-    // SAFETY: caller guarantees `site` is mapped code while no other thread executes it.
-    if let Err(e) = unsafe { write_code(site, &call) } {
-        // SAFETY: `write_code` failed, so `thunk` is unreachable and owned exclusively here.
-        unsafe { free_page(thunk) };
-        return Err(e);
-    }
-    Ok(())
+    let mut patched = [0u8; 5];
+    patched[0] = 0xE8;
+    patched[1..5].copy_from_slice(&disp);
+    Ok(PreparedRedirect {
+        site,
+        thunk,
+        original,
+        patched,
+        committed: false,
+    })
 }
 
-/// Replaces `expected` bytes at `at` with `new`, refusing if the bytes differ.
-///
-/// Performs zero user-mode heap allocations so it is safe to call while other threads are paused.
+/// Commits a [`PreparedRedirect`] inside thread suspension with zero heap allocations.
 ///
 /// # Safety
-/// `at` must point to mapped code while no other thread executes it.
-pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<(), HookError> {
-    // SAFETY: caller guarantees `at` points to mapped code of at least `expected.len()` bytes.
-    let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
+/// Must be called while all other threads in this process are paused and outside `[site, site+5)`.
+pub unsafe fn commit_redirect(
+    prepared: &mut PreparedRedirect,
+) -> Result<CommittedPatch, HookError> {
+    // SAFETY: caller paused other threads and verified `prepared.site` is mapped code.
+    let current = unsafe { std::slice::from_raw_parts(prepared.site as *const u8, 5) };
+    if current != prepared.original {
+        return Err(HookError::BytePatchMismatch { at: prepared.site });
+    }
+    // SAFETY: caller paused other threads and guarded `[site, site+5)`.
+    unsafe { write_code_5(prepared.site, &prepared.patched) }?;
+    prepared.committed = true;
+    Ok(CommittedPatch {
+        site: prepared.site,
+        original: prepared.original,
+        patched: prepared.patched,
+    })
+}
+
+/// Replaces `expected` 5 bytes at `at` with `new`, refusing if the bytes differ.
+///
+/// # Safety
+/// `at` must point to mapped code while all other threads are paused.
+pub unsafe fn commit_byte_patch(
+    at: usize,
+    expected: &[u8; 5],
+    new: &[u8; 5],
+) -> Result<CommittedPatch, HookError> {
+    // SAFETY: caller guarantees `at` points to mapped code of at least 5 bytes.
+    let found = unsafe { std::slice::from_raw_parts(at as *const u8, 5) };
     if found != expected {
         return Err(HookError::BytePatchMismatch { at });
     }
-    // SAFETY: caller guarantees `at` is mapped code while no other thread executes it.
-    unsafe { write_code(at, new) }
+    // SAFETY: caller paused other threads and guarded `[at, at+5)`.
+    unsafe { write_code_5(at, new) }?;
+    Ok(CommittedPatch {
+        site: at,
+        original: *expected,
+        patched: *new,
+    })
 }
 
-/// Allocates (once per callback) a return stub that invokes `after` and returns to the real caller.
+/// Rolls back a previously committed 5-byte patch inside thread suspension.
+///
+/// # Safety
+/// Must be called while all other threads are paused.
+pub unsafe fn rollback_patch(patch: CommittedPatch) {
+    // SAFETY: `patch.site` was verified mapped code and threads are paused.
+    let _ = unsafe { write_code_5(patch.site, &patch.original) };
+}
+
+/// Allocates (once per callback) a return stub anywhere in address space that invokes `after`
+/// and returns to the real caller.
 pub fn after_stub(after: After) -> Result<usize, HookError> {
     static MADE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-    static NEAR: AtomicUsize = AtomicUsize::new(0);
-    let mut made = MADE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(&(_, stub)) = made.iter().find(|m| m.0 == after as usize) {
         return Ok(stub);
     }
-    let near_to = match NEAR.load(Ordering::Relaxed) {
-        0 => after as usize,
-        n => n,
-    };
     let (buf, len) = after_code_stack(after as usize);
-    let stub = place(near_to, &buf[..len])?;
-    NEAR.store(stub, Ordering::Relaxed);
+    let stub = place_anywhere(&buf[..len])?;
     made.push((after as usize, stub));
     Ok(stub)
 }
