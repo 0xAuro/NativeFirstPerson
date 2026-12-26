@@ -739,6 +739,7 @@ struct ToastBoardEntry {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct ToastBoard {
     version: u32,
     _pad: u32,
@@ -753,7 +754,17 @@ struct ToastBoardHandle {
 }
 
 static TOAST_BOARD: Mutex<Option<ToastBoardHandle>> = Mutex::new(None);
+static TOAST_BOARD_OPEN_TRIED: AtomicBool = AtomicBool::new(false);
 static HUD_FIRST_SEEN: OnceLock<Instant> = OnceLock::new();
+
+/// Pre-opens the cross-plugin shared-memory toast board during runtime init so DX12 Present
+/// never issues `CreateMutexW`/`CreateFileMappingW` syscalls or retries failed opens per frame.
+pub(crate) fn preopen_toast_board() {
+    let mut guard = TOAST_BOARD.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.is_none() && !TOAST_BOARD_OPEN_TRIED.swap(true, Ordering::AcqRel) {
+        *guard = open_toast_board();
+    }
+}
 
 fn open_toast_board() -> Option<ToastBoardHandle> {
     const PAGE_READWRITE: u32 = 0x04;
@@ -801,6 +812,7 @@ fn open_toast_board() -> Option<ToastBoardHandle> {
 }
 
 fn close_toast_board() {
+    TOAST_BOARD_OPEN_TRIED.store(false, Ordering::Release);
     if let Some(h) = TOAST_BOARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -821,14 +833,29 @@ fn close_toast_board() {
     }
 }
 
+fn sanitize_toast_height(height_px: f32) -> f32 {
+    if height_px.is_finite() {
+        height_px.clamp(40.0, 600.0)
+    } else {
+        85.0
+    }
+}
+
 fn board_expire_stale(board: &mut ToastBoard, now_ms: u64) -> bool {
     if board.version == 0 {
         board.version = 1;
     } else if board.version != 1 {
         return false;
     }
+    if board.high_prio_wait_until_ms > now_ms.saturating_add(2_000) {
+        board.high_prio_wait_until_ms = 0;
+    }
+    let max_future_hb = now_ms.saturating_add(1_000);
     for e in &mut board.entries {
-        if e.active != 0 && now_ms.saturating_sub(e.heartbeat_ms) > TOAST_STALE_MS {
+        if e.active != 0
+            && (e.heartbeat_ms > max_future_hb
+                || now_ms.saturating_sub(e.heartbeat_ms) > TOAST_STALE_MS)
+        {
             e.active = 0;
         }
     }
@@ -861,7 +888,7 @@ fn board_try_acquire_in(
             owner_key,
             started_ms: now_ms,
             heartbeat_ms: now_ms,
-            height_px: initial_height,
+            height_px: sanitize_toast_height(initial_height),
             _pad: 0,
         };
         return true;
@@ -880,10 +907,11 @@ fn board_target_y_in(
     base_y: f32,
     gap_px: f32,
 ) -> f32 {
+    let clamped_h = sanitize_toast_height(height_px);
     for e in &mut board.entries {
         if e.active != 0 && e.owner_key == owner_key {
             e.heartbeat_ms = now_ms;
-            e.height_px = height_px;
+            e.height_px = clamped_h;
         }
     }
     let mut active = [ToastBoardEntry {
@@ -908,7 +936,7 @@ fn board_target_y_in(
         if e.owner_key == owner_key {
             break;
         }
-        y += e.height_px.max(40.0) + gap_px;
+        y += sanitize_toast_height(e.height_px) + gap_px;
     }
     y
 }
@@ -925,20 +953,26 @@ fn with_toast_board<R>(timeout_ms: u32, f: impl FnOnce(&mut ToastBoard, u64) -> 
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_ABANDONED: u32 = 0x0000_0080;
     let mut guard = TOAST_BOARD.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.is_none() {
+    if guard.is_none() && !TOAST_BOARD_OPEN_TRIED.swap(true, Ordering::AcqRel) {
         *guard = open_toast_board();
     }
     let h = guard.as_ref()?;
-    // SAFETY: `h.mutex` serializes access to the `ToastBoard` shared view `h.board` and is always
-    // released before returning.
+    // SAFETY: `h.mutex` serializes access to the `ToastBoard` shared view `h.board`. Access uses
+    // volatile read/write of a local copy instead of forming `&mut ToastBoard` over shared memory,
+    // and the mutex is always released before returning.
     unsafe {
         let wait = WaitForSingleObject(h.mutex as HANDLE, timeout_ms);
         if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
             return None;
         }
         let now_ms = GetTickCount64();
-        let board = &mut *(h.board as *mut ToastBoard);
-        let result = board_expire_stale(board, now_ms).then(|| f(board, now_ms));
+        let board_ptr = h.board as *mut ToastBoard;
+        let mut local = std::ptr::read_volatile(board_ptr);
+        let result = board_expire_stale(&mut local, now_ms).then(|| {
+            let out = f(&mut local, now_ms);
+            std::ptr::write_volatile(board_ptr, local);
+            out
+        });
         ReleaseMutex(h.mutex as HANDLE);
         result
     }
@@ -958,8 +992,8 @@ fn board_update_and_target_y(owner_key: u64, height_px: f32, base_y: f32, gap_px
     .unwrap_or(base_y)
 }
 
-fn board_release(owner_key: u64) {
-    let _ = with_toast_board(50, |board, _now| board_release_in(board, owner_key));
+fn board_release(owner_key: u64, wait_ms: u32) {
+    let _ = with_toast_board(wait_ms, |board, _now| board_release_in(board, owner_key));
 }
 
 struct ToastActiveState {
@@ -967,6 +1001,7 @@ struct ToastActiveState {
     last_frame: Instant,
     owner_key: u64,
     smooth_y: Option<f32>,
+    released: bool,
 }
 
 impl ToastActiveState {
@@ -980,7 +1015,15 @@ impl ToastActiveState {
             last_frame: now,
             owner_key,
             smooth_y: None,
+            released: false,
         })
+    }
+
+    fn release_on_shutdown(&mut self) {
+        if !self.released {
+            self.released = true;
+            board_release(self.owner_key, 10);
+        }
     }
 
     fn advance_y(&mut self, card_h: f32, base_y: f32, gap_px: f32) -> f32 {
@@ -1007,8 +1050,19 @@ impl ToastActiveState {
 
 impl Drop for ToastActiveState {
     fn drop(&mut self) {
-        board_release(self.owner_key);
+        if !self.released {
+            self.released = true;
+            board_release(self.owner_key, 0);
+        }
     }
+}
+
+fn clear_toast_state_on_shutdown(slot: &Mutex<Option<ToastActiveState>>) {
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(st) = guard.as_mut() {
+        st.release_on_shutdown();
+    }
+    *guard = None;
 }
 
 static TOAST_STATE: Mutex<Option<ToastActiveState>> = Mutex::new(None);
@@ -4388,13 +4442,9 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
     crate::sony_hid::stop();
     crate::game_input::stop(true);
     update_check::shutdown();
-    *TOAST_STATE.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    *VISE_TOAST_STATE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = None;
-    *FEATURE_TOAST_STATE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = None;
+    clear_toast_state_on_shutdown(&TOAST_STATE);
+    clear_toast_state_on_shutdown(&VISE_TOAST_STATE);
+    clear_toast_state_on_shutdown(&FEATURE_TOAST_STATE);
     close_toast_board();
     // SAFETY: `host` is still valid for logging during `vise_plugin_shutdown`.
     unsafe { vise_log(host, VISE_LOG_INFO, "NativeFirstPerson: shutdown") };
@@ -4487,6 +4537,67 @@ mod toast_board_tests {
 
         b.version = 2;
         assert!(!board_expire_stale(&mut b, 5000));
+    }
+
+    #[test]
+    fn board_sanitizes_untrusted_heights_future_heartbeats_and_wait_deadlines() {
+        let mut b = empty_board();
+        // Peer wrote NaN and +Inf heights into shared memory.
+        b.entries[0] = ToastBoardEntry {
+            active: 1,
+            priority: TOAST_PRIO_VISE,
+            owner_key: 1,
+            started_ms: 10,
+            heartbeat_ms: 100,
+            height_px: f32::NAN,
+            _pad: 0,
+        };
+        b.entries[1] = ToastBoardEntry {
+            active: 1,
+            priority: TOAST_PRIO_MOD,
+            owner_key: 2,
+            started_ms: 20,
+            heartbeat_ms: 100,
+            height_px: f32::INFINITY,
+            _pad: 0,
+        };
+        b.entries[2] = ToastBoardEntry {
+            active: 1,
+            priority: TOAST_PRIO_FEATURE,
+            owner_key: 3,
+            started_ms: 30,
+            heartbeat_ms: 100,
+            height_px: 10_000.0,
+            _pad: 0,
+        };
+        assert!(board_try_acquire_in(
+            &mut b,
+            100,
+            4,
+            TOAST_PRIO_FEATURE,
+            80.0
+        ));
+        let y = board_target_y_in(&mut b, 105, 4, 80.0, 200.0, 10.0);
+        // NaN -> 85.0, +Inf -> 85.0, 10_000.0 -> clamped to 600.0.
+        assert!(y.is_finite());
+        assert_eq!(y, 200.0 + (85.0 + 10.0) + (85.0 + 10.0) + (600.0 + 10.0));
+
+        // Corrupt future heartbeat (`u64::MAX`) expires immediately.
+        b.entries[0].heartbeat_ms = u64::MAX;
+        assert!(board_expire_stale(&mut b, 500));
+        assert_eq!(b.entries[0].active, 0);
+
+        // Corrupt `high_prio_wait_until_ms = u64::MAX` resets to 0 so feature toasts recover.
+        b.high_prio_wait_until_ms = u64::MAX;
+        assert!(board_expire_stale(&mut b, 500));
+        assert_eq!(b.high_prio_wait_until_ms, 0);
+        assert!(board_try_acquire_in(
+            &mut b,
+            500,
+            99,
+            TOAST_PRIO_FEATURE,
+            80.0
+        ));
     }
 
     #[test]

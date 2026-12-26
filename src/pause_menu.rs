@@ -5,11 +5,6 @@ use std::sync::atomic::{AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, 
 use std::sync::OnceLock;
 use std::time::Instant;
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
-}
-
 use crate::fov_sync::{
     self, DEFAULT_IN_VEHICLE, DEFAULT_ON_FOOT, FOV_MAX, FOV_MAX_UNLOCKED, FOV_MIN,
 };
@@ -771,53 +766,66 @@ impl KeyboardPoller {
     }
 }
 
-fn system32_xinput_wide() -> Option<Vec<u16>> {
-    let mut buf = [0u16; 260];
-    // SAFETY: `buf` is a writable UTF-16 buffer of length `buf.len()`.
-    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if len == 0 || len >= buf.len() {
-        return None;
-    }
-    let mut out = buf[..len].to_vec();
-    if out.last().copied() != Some(u16::from(b'\\')) {
-        out.push(u16::from(b'\\'));
-    }
-    out.extend("xinput1_4.dll\0".encode_utf16());
-    Some(out)
-}
-
 fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
     static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
     *FN.get_or_init(|| {
-        use windows_sys::Win32::System::LibraryLoader::{
-            GetModuleHandleA, GetModuleHandleW, GetProcAddress, LoadLibraryA, LoadLibraryW,
-        };
-        // SAFETY: resolves standard `XInputGetState` export from Windows System32 XInput first
-        // (avoiding host/proxy XInput shims and non-C: Windows installs), then standard names.
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+        const XINPUT_1_4_W: &[u16] = &[
+            b'x' as u16,
+            b'i' as u16,
+            b'n' as u16,
+            b'p' as u16,
+            b'u' as u16,
+            b't' as u16,
+            b'1' as u16,
+            b'_' as u16,
+            b'4' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        const XINPUT_1_3_W: &[u16] = &[
+            b'x' as u16,
+            b'i' as u16,
+            b'n' as u16,
+            b'p' as u16,
+            b'u' as u16,
+            b't' as u16,
+            b'1' as u16,
+            b'_' as u16,
+            b'3' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        const XINPUT_9_1_0_W: &[u16] = &[
+            b'x' as u16,
+            b'i' as u16,
+            b'n' as u16,
+            b'p' as u16,
+            b'u' as u16,
+            b't' as u16,
+            b'9' as u16,
+            b'_' as u16,
+            b'1' as u16,
+            b'_' as u16,
+            b'0' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        // SAFETY: resolves standard `XInputGetState` strictly from Windows System32 so root
+        // host/proxy XInput shims are never loaded by mistake.
         unsafe {
-            if let Some(sys_path) = system32_xinput_wide() {
-                let mut h = GetModuleHandleW(sys_path.as_ptr());
-                if h.is_null() {
-                    h = LoadLibraryW(sys_path.as_ptr());
-                }
-                if !h.is_null() {
-                    if let Some(f) = GetProcAddress(h, c"XInputGetState".as_ptr().cast()) {
-                        return Some(std::mem::transmute::<
-                            unsafe extern "system" fn() -> isize,
-                            XInputGetStateFn,
-                        >(f));
-                    }
-                }
-            }
-            for dll in [
-                b"xinput1_4.dll\0".as_slice(),
-                b"xinput1_3.dll\0".as_slice(),
-                b"xinput9_1_0.dll\0".as_slice(),
-            ] {
-                let mut h = GetModuleHandleA(dll.as_ptr());
-                if h.is_null() {
-                    h = LoadLibraryA(dll.as_ptr());
-                }
+            for dll in [XINPUT_1_4_W, XINPUT_1_3_W, XINPUT_9_1_0_W] {
+                let h = crate::load_system32_dll(dll);
                 if h.is_null() {
                     continue;
                 }

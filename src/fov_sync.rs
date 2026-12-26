@@ -13,6 +13,7 @@ use crate::log;
 const TITLE_STORAGE: &str = "7952987A";
 const POLL_INTERVAL_MS: u64 = 250;
 const INI_FLUSH_DEBOUNCE_MS: u64 = 300;
+const MAX_INI_BYTES: u64 = 256 * 1024;
 
 pub const FOV_MIN: u8 = 70;
 pub const FOV_MAX: u8 = 120;
@@ -882,8 +883,8 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8, third_person: u8, third_person_
     let warn_vise = WARN_OUTDATED_VISE.load(Ordering::Relaxed);
     let pm = PAUSE_MENU.load(Ordering::Relaxed);
 
-    let body = match std::fs::read_to_string(path) {
-        Ok(existing) if !existing.trim().is_empty() => update_existing_ini_text(
+    let body = match crate::read_bounded_utf8(path, MAX_INI_BYTES) {
+        Some(existing) if !existing.trim().is_empty() => update_existing_ini_text(
             &existing,
             foot,
             vehicle,
@@ -1010,7 +1011,7 @@ fn parse_ini_fov_slots(body: &str, cap: u8) -> (u8, u8, u8, u8, bool) {
 }
 
 fn load_native_ini_checked(path: &Path, expected_gen: Option<u64>) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Some(text) = crate::read_bounded_utf8(path, MAX_INI_BYTES) else {
         return false;
     };
     let body = text.trim_start_matches('\u{FEFF}');
@@ -1197,7 +1198,7 @@ fn mirror_settings_to_native(foot: u8, vehicle: u8) {
 }
 
 fn load_settings_ini(path: &Path, allow_empty: bool) -> Result<Option<u8>, ()> {
-    let text = std::fs::read_to_string(path).map_err(|_| ())?;
+    let text = crate::read_bounded_utf8(path, MAX_INI_BYTES).ok_or(())?;
     if !allow_empty && text.trim().is_empty() {
         return Err(());
     }
@@ -1282,7 +1283,7 @@ pub fn init(native_ini: PathBuf) {
             true,
         );
         let _ = write_text_file_atomic(&native_ini, &initial);
-    } else if let Ok(existing) = std::fs::read_to_string(&native_ini) {
+    } else if let Some(existing) = crate::read_bounded_utf8(&native_ini, MAX_INI_BYTES) {
         if let Some(synced) = sync_ini_keys(&existing, DEPRECATED_KEYS) {
             if write_text_file_atomic(&native_ini, &synced.text).is_ok() {
                 if !synced.added.is_empty() {
