@@ -54,11 +54,25 @@ pub(crate) fn module_file_path(module: usize) -> Option<std::path::PathBuf> {
     }
 }
 
+pub(crate) fn plugin_dir_from_module_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let parent = path.parent()?;
+    if parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(".vise-hot"))
+    {
+        return parent
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| Some(parent.to_path_buf()));
+    }
+    Some(parent.to_path_buf())
+}
+
 fn module_dir() -> Option<std::path::PathBuf> {
     let h = MODULE.load(Ordering::Acquire);
-    module_file_path(h)?
-        .parent()
-        .map(std::path::Path::to_path_buf)
+    let path = module_file_path(h)?;
+    plugin_dir_from_module_path(&path)
 }
 
 /// Initializes sidecar logging and FOV configuration once outside the DLL loader lock.
@@ -76,6 +90,7 @@ pub(crate) fn ensure_runtime_init() {
             fov_sync::native_ini_path_for_dir,
         );
         fov_sync::init(native);
+        sony_hid::start();
         feature_alert::init(dir.as_deref());
         update_check::check_vise_version(dir.as_deref());
         update_check::start_async_if_enabled();
@@ -101,4 +116,27 @@ pub unsafe extern "system" fn DllMain(
         }
     }
     1
+}
+
+#[cfg(test)]
+mod path_tests {
+    use std::path::Path;
+
+    use super::plugin_dir_from_module_path;
+
+    #[test]
+    fn plugin_dir_strips_vise_hot_shadow_folder() {
+        assert_eq!(
+            plugin_dir_from_module_path(Path::new(r"C:\game\plugins\NativeFirstPerson.asi"))
+                .as_deref(),
+            Some(Path::new(r"C:\game\plugins"))
+        );
+        assert_eq!(
+            plugin_dir_from_module_path(Path::new(
+                r"C:\game\plugins\.vise-hot\NativeFirstPerson.1.2.asi"
+            ))
+            .as_deref(),
+            Some(Path::new(r"C:\game\plugins"))
+        );
+    }
 }

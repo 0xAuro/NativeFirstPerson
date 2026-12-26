@@ -47,6 +47,8 @@ struct PendingQueue {
 
 static HAS_PENDING: AtomicBool = AtomicBool::new(false);
 static PENDING: Mutex<Option<PendingQueue>> = Mutex::new(None);
+static HAS_PENDING_SEEN: AtomicBool = AtomicBool::new(false);
+static PENDING_SEEN: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
 
 /// Returns `<plugin_dir>/NativeSeries/NativeFirstPerson/seen_features.txt`.
 pub fn state_path(plugin_dir: &Path) -> PathBuf {
@@ -183,7 +185,7 @@ pub fn peek_pending() -> Option<UpdateNotice> {
     })
 }
 
-/// Marks the front pending feature alert as seen on disk once it starts displaying.
+/// Enqueues the front pending feature alert to be persisted as seen off the DX12 render thread.
 pub fn mark_shown() {
     let entry = {
         let guard = PENDING
@@ -191,9 +193,29 @@ pub fn mark_shown() {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .as_ref()
-            .and_then(|q| q.entries.front().map(|f| (f.id, q.path.clone())))
+            .and_then(|q| q.entries.front().map(|f| (q.path.clone(), f.id)))
     };
-    if let Some((id, path)) = entry {
+    if let Some((path, id)) = entry {
+        PENDING_SEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((path, id));
+        HAS_PENDING_SEEN.store(true, Ordering::Release);
+    }
+}
+
+/// Flushes any queued seen-feature IDs to disk (called from `on_tick` and plugin shutdown).
+pub fn flush_pending_seen() {
+    if !HAS_PENDING_SEEN.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let batch = {
+        let mut guard = PENDING_SEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    };
+    for (path, id) in batch {
         if let Err(err) = record_seen(&path, id) {
             log::line(&format!(
                 "NativeFirstPerson: failed to write seen feature state: {err}"

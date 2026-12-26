@@ -2,12 +2,12 @@
 //! `install_view_state` + native 1P/3P camera prompt (`0x5596_A781`). Wired from
 //! `apps/larp/src/hooks.rs` `first_person` → `larp_hle::firstperson::install_view_state`.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-use crate::callhook::{self, Regs};
-use crate::hooks::{call_targets, ptr_ok, NativeFirstPersonHooks};
+use crate::callhook::{self, CommittedPatch, HookError, PreparedRedirect, Regs};
+use crate::hooks::{call_targets, ptr_ok, rva_in_image, NativeFirstPersonHooks};
 
 const THIRD_PERSON: u32 = 0;
 const FIRST_PERSON: u32 = 2;
@@ -22,8 +22,9 @@ const GP_FP_ACTIVE_AT: usize = 0xBEC;
 const GP_SWITCHED_TO_TP_AT: usize = 0xBF1;
 const GP_SWITCHED_TO_FP_AT: usize = 0xBF2;
 
-const PATCH_AT: &[u8] = &[0xB8, 0x98, 0x01, 0x00, 0x00];
-const PATCH_TO: &[u8] = &[0xB8, 0x01, 0x00, 0x00, 0x00];
+const PATCH_AT: [u8; 5] = [0xB8, 0x98, 0x01, 0x00, 0x00];
+const PATCH_TO: [u8; 5] = [0xB8, 0x01, 0x00, 0x00, 0x00];
+const VS_CALL_SLOTS: usize = 8;
 
 struct ViewStateRuntime {
     layout: crate::hooks::ViewStateLayout,
@@ -44,7 +45,43 @@ static APPLIED: AtomicBool = AtomicBool::new(false);
 static VS_RT: OnceLock<ViewStateRuntime> = OnceLock::new();
 
 thread_local! {
-    static VS_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    /// Fixed-capacity stack of `(caller_rsp, orig_ret, view_state_ptr)` matched by `caller_rsp`
+    /// on return so camera-thread hooks perform zero heap allocations and tolerate stack unwinds.
+    static VS_CALLS: Cell<[(u64, u64, u64); VS_CALL_SLOTS]> =
+        const { Cell::new([(0, 0, 0); VS_CALL_SLOTS]) };
+    static VS_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+fn push_call_frame(
+    slots: &mut [(u64, u64, u64); VS_CALL_SLOTS],
+    depth: &mut usize,
+    caller_rsp: u64,
+    ret: u64,
+    vs: u64,
+) -> bool {
+    if *depth >= VS_CALL_SLOTS {
+        return false;
+    }
+    slots[*depth] = (caller_rsp, ret, vs);
+    *depth += 1;
+    true
+}
+
+fn pop_matching_call(
+    slots: &mut [(u64, u64, u64); VS_CALL_SLOTS],
+    depth: &mut usize,
+    slot_rsp: u64,
+) -> Option<(u64, u64)> {
+    let mut i = *depth;
+    while i > 0 {
+        i -= 1;
+        if slots[i].0 == slot_rsp {
+            let (_, ret, vs) = slots[i];
+            *depth = i;
+            return Some((ret, vs));
+        }
+    }
+    None
 }
 
 struct ViewStateOps {
@@ -253,15 +290,13 @@ unsafe fn step_view_state(
         // Mirror `view_state::Update`'s native prompt guards before syncing option state,
         // then let the title's own prompt handler apply the toggle right below.
         if (ops.native_fp_pressed)() {
-            if director_override == 0 {
-                if mode == THIRD_PERSON {
-                    if !blocked_for_entry {
-                        on_flag.store(true, Ordering::Release);
-                        applied_flag.store(true, Ordering::Relaxed);
-                    }
-                } else {
+            if gameplay_dominant && director_override == 0 {
+                if mode == FIRST_PERSON {
                     on_flag.store(false, Ordering::Release);
                     applied_flag.store(false, Ordering::Relaxed);
+                } else if !suppressed {
+                    on_flag.store(true, Ordering::Release);
+                    applied_flag.store(true, Ordering::Relaxed);
                 }
             }
             return;
@@ -309,12 +344,36 @@ unsafe extern "C" fn view_state_pre_toggle_entered(regs: *mut Regs) {
     if !ptr_ok(regs.rcx) {
         return;
     }
-    VS_CALLS.with(|c| c.borrow_mut().push((regs.ret, regs.rcx)));
-    regs.ret = rt.after_stub as u64;
+    let caller_rsp = (&raw const regs.ret) as u64;
+    let pushed = VS_DEPTH.with(|depth_cell| {
+        VS_CALLS.with(|slots_cell| {
+            let mut slots = slots_cell.get();
+            let mut depth = depth_cell.get();
+            let ok = push_call_frame(&mut slots, &mut depth, caller_rsp, regs.ret, regs.rcx);
+            if ok {
+                slots_cell.set(slots);
+                depth_cell.set(depth);
+            }
+            ok
+        })
+    });
+    if pushed {
+        regs.ret = rt.after_stub as u64;
+    }
 }
 
 unsafe extern "C" fn view_state_pre_toggle_returned(_rax: u64, slot: *mut u64) {
-    let Some((ret, vs)) = VS_CALLS.with(|c| c.borrow_mut().pop()) else {
+    let slot_rsp = slot as u64;
+    let matched = VS_DEPTH.with(|depth_cell| {
+        VS_CALLS.with(|slots_cell| {
+            let mut slots = slots_cell.get();
+            let mut depth = depth_cell.get();
+            let res = pop_matching_call(&mut slots, &mut depth, slot_rsp);
+            depth_cell.set(depth);
+            res
+        })
+    });
+    let Some((ret, vs)) = matched else {
         std::process::abort();
     };
     // SAFETY: `after_stub` passes a valid stack slot pointer for the saved return address.
@@ -358,11 +417,34 @@ unsafe extern "C" fn register_prompt_entered(regs: *mut Regs) {
     }
 }
 
-/// Validates every hook/patch site before any title bytes are modified.
+/// Validates every hook/patch site and global pointer before any title bytes are modified.
 ///
 /// # Safety
 /// Mapped title image at `base`.
-pub unsafe fn precheck_view_state(base: usize, p: &NativeFirstPersonHooks) -> Result<(), String> {
+pub unsafe fn precheck_view_state(
+    base: usize,
+    image_size: usize,
+    p: &NativeFirstPersonHooks,
+) -> Result<(), String> {
+    let required_ranges = [
+        (p.view_state_pre_toggle_call, 5usize),
+        (p.native_prompt_allow_patch, PATCH_AT.len()),
+        (p.register_prompt_call, 5),
+        (p.cam_postfx_start_call, 5),
+        (p.prompt_mgr, 8),
+        (p.dominant_director, 8),
+        (p.gameplay_director, 8),
+        (p.prompt_fired, 1),
+        (p.set_view_mode, 1),
+        (p.get_pref_dist, 1),
+        (p.apply_dist_mode, 1),
+        (p.update_presets, 1),
+    ];
+    for (rva, len) in required_ranges {
+        if !rva_in_image(base, image_size, rva, len) {
+            return Err(format!("title+{rva:#x} ({len}B) outside readable image"));
+        }
+    }
     if !call_targets(
         base + p.view_state_pre_toggle_call,
         base + p.view_state_pre_toggle_target,
@@ -373,7 +455,7 @@ pub unsafe fn precheck_view_state(base: usize, p: &NativeFirstPersonHooks) -> Re
         ));
     }
     let patch_site = base + p.native_prompt_allow_patch;
-    // SAFETY: caller guarantees `base` points to the mapped title image.
+    // SAFETY: `rva_in_image` verified `patch_site` is committed and readable.
     let found = unsafe { std::slice::from_raw_parts(patch_site as *const u8, PATCH_AT.len()) };
     if found != PATCH_AT && found != PATCH_TO {
         return Err(format!(
@@ -402,8 +484,34 @@ pub unsafe fn precheck_view_state(base: usize, p: &NativeFirstPersonHooks) -> Re
     Ok(())
 }
 
-/// Allocates the return stub and initializes runtime addresses before pausing threads.
-pub fn prepare_view_state(base: usize, p: &NativeFirstPersonHooks) -> Result<(), String> {
+/// Pre-allocated view-state hook thunks ready to commit atomically inside thread suspension.
+pub struct PreparedViewState {
+    pre_toggle: PreparedRedirect,
+    register_prompt: PreparedRedirect,
+    cam_postfx: PreparedRedirect,
+    patch_site: usize,
+    need_byte_patch: bool,
+}
+
+impl PreparedViewState {
+    pub fn guarded_sites(&self) -> [(usize, usize); 4] {
+        [
+            (self.pre_toggle.site(), 5),
+            (self.patch_site, PATCH_AT.len()),
+            (self.register_prompt.site(), 5),
+            (self.cam_postfx.site(), 5),
+        ]
+    }
+}
+
+/// Allocates the return stub and all redirect thunks before pausing other threads.
+///
+/// # Safety
+/// Mapped title image at `base` previously validated by [`precheck_view_state`].
+pub unsafe fn prepare_view_state_patches(
+    base: usize,
+    p: &NativeFirstPersonHooks,
+) -> Result<PreparedViewState, String> {
     let after_stub = callhook::after_stub(view_state_pre_toggle_returned)
         .map_err(|e| format!("after_stub failed: {e}"))?;
     let _ = VS_RT.set(ViewStateRuntime {
@@ -419,50 +527,119 @@ pub fn prepare_view_state(base: usize, p: &NativeFirstPersonHooks) -> Result<(),
         dominant_director: base + p.dominant_director,
         gameplay_director: base + p.gameplay_director,
     });
-    Ok(())
-}
-
-/// Applies all pre-validated view-state hooks and byte patches.
-///
-/// # Safety
-/// Mapped title at `base`; caller must have run [`precheck_view_state`] and
-/// [`prepare_view_state`] and paused other threads.
-pub unsafe fn install_view_state_hooks(base: usize, p: &NativeFirstPersonHooks) -> bool {
-    let site = base + p.view_state_pre_toggle_call;
-    let target = base + p.view_state_pre_toggle_target;
-    let patch_site = base + p.native_prompt_allow_patch;
-    // SAFETY: caller prechecked every hook/patch site and paused all other threads.
-    unsafe {
-        if callhook::redirect_call(site, target, view_state_pre_toggle_entered).is_err() {
-            return false;
-        }
-        let found = std::slice::from_raw_parts(patch_site as *const u8, PATCH_AT.len());
-        if found != PATCH_TO && callhook::patch_bytes(patch_site, PATCH_AT, PATCH_TO).is_err() {
-            return false;
-        }
-        if callhook::redirect_call(
+    // SAFETY: caller validated all three call sites via `precheck_view_state`.
+    let pre_toggle = unsafe {
+        callhook::prepare_redirect(
+            base + p.view_state_pre_toggle_call,
+            base + p.view_state_pre_toggle_target,
+            view_state_pre_toggle_entered,
+        )
+    }
+    .map_err(|e| format!("prepare pre_toggle failed: {e}"))?;
+    // SAFETY: caller validated `register_prompt_call` via `precheck_view_state`.
+    let register_prompt = unsafe {
+        callhook::prepare_redirect(
             base + p.register_prompt_call,
             base + p.register_prompt_target,
             register_prompt_entered,
         )
-        .is_err()
-        {
-            return false;
-        }
-        callhook::redirect_call(
+    }
+    .map_err(|e| format!("prepare register_prompt failed: {e}"))?;
+    // SAFETY: caller validated `cam_postfx_start_call` via `precheck_view_state`.
+    let cam_postfx = unsafe {
+        callhook::prepare_redirect(
             base + p.cam_postfx_start_call,
             base + p.cam_postfx_start_target,
             cam_postfx_start_entered,
         )
-        .is_ok()
     }
+    .map_err(|e| format!("prepare cam_postfx failed: {e}"))?;
+    let patch_site = base + p.native_prompt_allow_patch;
+    // SAFETY: `precheck_view_state` verified `patch_site` is committed and readable.
+    let found = unsafe { std::slice::from_raw_parts(patch_site as *const u8, PATCH_AT.len()) };
+    Ok(PreparedViewState {
+        pre_toggle,
+        register_prompt,
+        cam_postfx,
+        patch_site,
+        need_byte_patch: found != PATCH_TO,
+    })
+}
+
+/// Commits all prepared view-state hooks inside thread suspension with rollback on partial failure.
+///
+/// # Safety
+/// Must be called while all other threads are paused and outside `prepared.guarded_sites()`.
+pub unsafe fn commit_view_state_patches(
+    prepared: &mut PreparedViewState,
+) -> Result<([CommittedPatch; 4], usize), HookError> {
+    let empty = CommittedPatch {
+        site: 0,
+        original: [0; 5],
+        patched: [0; 5],
+    };
+    let mut committed = [empty; 4];
+    let mut count = 0usize;
+
+    let rollback = |items: &[CommittedPatch], n: usize| {
+        for &p in items[..n].iter().rev() {
+            // SAFETY: caller holds thread suspension over all committed patch sites.
+            unsafe { callhook::rollback_patch(p) };
+        }
+    };
+
+    // SAFETY: caller holds thread suspension over all guarded sites.
+    let pre = unsafe { callhook::commit_redirect(&mut prepared.pre_toggle) }?;
+    committed[count] = pre;
+    count += 1;
+    if prepared.need_byte_patch {
+        // SAFETY: caller holds thread suspension over `prepared.patch_site`.
+        match unsafe { callhook::commit_byte_patch(prepared.patch_site, &PATCH_AT, &PATCH_TO) } {
+            Ok(p) => {
+                committed[count] = p;
+                count += 1;
+            }
+            Err(e) => {
+                rollback(&committed, count);
+                return Err(e);
+            }
+        }
+    }
+    // SAFETY: caller holds thread suspension over `prepared.register_prompt`.
+    match unsafe { callhook::commit_redirect(&mut prepared.register_prompt) } {
+        Ok(p) => {
+            committed[count] = p;
+            count += 1;
+        }
+        Err(e) => {
+            rollback(&committed, count);
+            return Err(e);
+        }
+    }
+    // SAFETY: caller holds thread suspension over `prepared.cam_postfx`.
+    match unsafe { callhook::commit_redirect(&mut prepared.cam_postfx) } {
+        Ok(p) => {
+            committed[count] = p;
+            count += 1;
+        }
+        Err(e) => {
+            rollback(&committed, count);
+            return Err(e);
+        }
+    }
+    Ok((committed, count))
+}
+
+pub fn reset_runtime_flags() {
+    ON.store(false, Ordering::Release);
+    APPLIED.store(false, Ordering::Release);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hooks::HOOKS;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         static MOCK_DOMINANT: Cell<bool> = const { Cell::new(true) };
@@ -656,5 +833,44 @@ mod tests {
         on_flag.store(true, Ordering::Release);
         run_mock_step(&mut vs, &on_flag, &applied_flag);
         assert!(MOCK_SET_CALLS.with(|c| c.borrow().is_empty()));
+
+        // Prompt pressed while not gameplay dominant is ignored (even in 3P).
+        on_flag.store(false, Ordering::Release);
+        applied_flag.store(false, Ordering::Release);
+        vs[HOOKS.view_state_layout.suspended_fp_at] = 0;
+        MOCK_DOMINANT.with(|c| c.set(false));
+        MOCK_PRESSED.with(|c| c.set(true));
+        run_mock_step(&mut vs, &on_flag, &applied_flag);
+        assert!(!on_flag.load(Ordering::Acquire));
+
+        // Prompt pressed while in FIRST_PERSON toggles OFF cleanly.
+        MOCK_DOMINANT.with(|c| c.set(true));
+        on_flag.store(true, Ordering::Release);
+        applied_flag.store(true, Ordering::Release);
+        // SAFETY: `vs` is 0x100 bytes covering `mode_at`.
+        unsafe {
+            vs.as_mut_ptr()
+                .add(HOOKS.view_state_layout.mode_at)
+                .cast::<u32>()
+                .write_unaligned(FIRST_PERSON);
+        }
+        run_mock_step(&mut vs, &on_flag, &applied_flag);
+        assert!(!on_flag.load(Ordering::Acquire));
+        assert!(!applied_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn call_frame_stack_recovers_from_unwound_inner_frames() {
+        let mut slots = [(0u64, 0u64, 0u64); VS_CALL_SLOTS];
+        let mut depth = 0usize;
+        assert!(push_call_frame(&mut slots, &mut depth, 0x1000, 0xA, 0x11));
+        assert!(push_call_frame(&mut slots, &mut depth, 0x0F00, 0xB, 0x22));
+        // Inner frame 0x0F00 unwound via SEH; outer frame 0x1000 still matches and clears stale depth.
+        assert_eq!(
+            pop_matching_call(&mut slots, &mut depth, 0x1000),
+            Some((0xA, 0x11))
+        );
+        assert_eq!(depth, 0);
+        assert_eq!(pop_matching_call(&mut slots, &mut depth, 0x1000), None);
     }
 }

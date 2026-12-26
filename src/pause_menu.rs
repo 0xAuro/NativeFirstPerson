@@ -1,9 +1,14 @@
 //! Native Pause Menu settings page state and gamepad/keyboard navigation.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+}
 
 use crate::fov_sync::{
     self, DEFAULT_IN_VEHICLE, DEFAULT_ON_FOOT, FOV_MAX, FOV_MAX_UNLOCKED, FOV_MIN,
@@ -502,17 +507,46 @@ impl KeyboardPoller {
     }
 }
 
+fn system32_xinput_wide() -> Option<Vec<u16>> {
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is a writable UTF-16 buffer of length `buf.len()`.
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let mut out = buf[..len].to_vec();
+    if out.last().copied() != Some(u16::from(b'\\')) {
+        out.push(u16::from(b'\\'));
+    }
+    out.extend("xinput1_4.dll\0".encode_utf16());
+    Some(out)
+}
+
 fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
     static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
     *FN.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{
-            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+            GetModuleHandleA, GetModuleHandleW, GetProcAddress, LoadLibraryA, LoadLibraryW,
         };
-        // SAFETY: resolves standard `XInputGetState` export from Windows XInput DLLs.
+        // SAFETY: resolves standard `XInputGetState` export from Windows System32 XInput first
+        // (avoiding host/proxy XInput shims and non-C: Windows installs), then standard names.
         unsafe {
+            if let Some(sys_path) = system32_xinput_wide() {
+                let mut h = GetModuleHandleW(sys_path.as_ptr());
+                if h.is_null() {
+                    h = LoadLibraryW(sys_path.as_ptr());
+                }
+                if !h.is_null() {
+                    if let Some(f) = GetProcAddress(h, c"XInputGetState".as_ptr().cast()) {
+                        return Some(std::mem::transmute::<
+                            unsafe extern "system" fn() -> isize,
+                            XInputGetStateFn,
+                        >(f));
+                    }
+                }
+            }
             for dll in [
                 b"xinput1_4.dll\0".as_slice(),
-                b"C:\\Windows\\System32\\xinput1_4.dll\0".as_slice(),
                 b"xinput1_3.dll\0".as_slice(),
                 b"xinput9_1_0.dll\0".as_slice(),
             ] {
@@ -558,14 +592,24 @@ struct JoyInfoEx {
 }
 
 type JoyGetPosExFn = unsafe extern "system" fn(u32, *mut JoyInfoEx) -> u32;
+type JoyGetDevCapsWFn = unsafe extern "system" fn(usize, *mut u8, u32) -> u32;
 
-fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
-    static FN: OnceLock<Option<JoyGetPosExFn>> = OnceLock::new();
-    *FN.get_or_init(|| {
+const JOYCAPSW_SIZE: u32 = 728;
+const SONY_VENDOR_ID: u16 = 0x054C;
+
+#[derive(Clone, Copy)]
+struct WinmmApi {
+    get_pos_ex: JoyGetPosExFn,
+    get_dev_caps_w: Option<JoyGetDevCapsWFn>,
+}
+
+fn resolve_winmm_api() -> Option<WinmmApi> {
+    static API: OnceLock<Option<WinmmApi>> = OnceLock::new();
+    *API.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{
             GetModuleHandleA, GetProcAddress, LoadLibraryA,
         };
-        // SAFETY: resolves `joyGetPosEx` from `winmm.dll`; its ABI matches `JoyGetPosExFn`.
+        // SAFETY: resolves `joyGetPosEx` and `joyGetDevCapsW` from `winmm.dll`.
         unsafe {
             let mut h = GetModuleHandleA(c"winmm.dll".as_ptr().cast());
             if h.is_null() {
@@ -574,11 +618,17 @@ fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
             if h.is_null() {
                 return None;
             }
-            let p = GetProcAddress(h, c"joyGetPosEx".as_ptr().cast())?;
-            Some(std::mem::transmute::<
-                unsafe extern "system" fn() -> isize,
-                JoyGetPosExFn,
-            >(p))
+            let p_pos = GetProcAddress(h, c"joyGetPosEx".as_ptr().cast())?;
+            let p_caps = GetProcAddress(h, c"joyGetDevCapsW".as_ptr().cast());
+            Some(WinmmApi {
+                get_pos_ex: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    JoyGetPosExFn,
+                >(p_pos),
+                get_dev_caps_w: p_caps.map(|f| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, JoyGetDevCapsWFn>(f)
+                }),
+            })
         }
     })
 }
@@ -589,9 +639,61 @@ static WINMM_NEXT_PROBE_MS: [AtomicI64; 4] = [
     AtomicI64::new(0),
     AtomicI64::new(0),
 ];
+/// Cached vendor classification per `winmm` slot (`0 = unknown`, `1 = standard`, `2 = Sony`).
+static WINMM_VENDOR_KIND: [AtomicU8; 4] = [
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+];
+
+/// Maps `winmm` `JOYINFOEX::dwButtons` to navigation bits using the device's HID vendor layout.
+/// Sony pads expose Cross/Circle on buttons 2/3 (`0x0002`/`0x0004`), while standard pads expose
+/// A/B on buttons 1/2 (`0x0001`/`0x0002`).
+pub(crate) const fn winmm_buttons_to_mask(dw_buttons: u32, is_sony: bool) -> u16 {
+    let mut mask = 0u16;
+    if is_sony {
+        if (dw_buttons & 0x0002) != 0 {
+            mask |= PAD_A;
+        }
+        if (dw_buttons & 0x0004) != 0 {
+            mask |= PAD_B;
+        }
+    } else {
+        if (dw_buttons & 0x0001) != 0 {
+            mask |= PAD_A;
+        }
+        if (dw_buttons & 0x0002) != 0 {
+            mask |= PAD_B;
+        }
+    }
+    if (dw_buttons & 0x0010) != 0 {
+        mask |= PAD_LB;
+    }
+    if (dw_buttons & 0x0020) != 0 {
+        mask |= PAD_RB;
+    }
+    mask
+}
+
+fn winmm_slot_is_sony(idx: u32, caps_fn: Option<JoyGetDevCapsWFn>) -> bool {
+    let slot = &WINMM_VENDOR_KIND[idx as usize];
+    let cached = slot.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    let is_sony = caps_fn.is_some_and(|f| {
+        let mut raw = [0u8; JOYCAPSW_SIZE as usize];
+        // SAFETY: `raw` is sized to `JOYCAPSW_SIZE` (728 bytes) as required by `joyGetDevCapsW`.
+        let ok = unsafe { f(idx as usize, raw.as_mut_ptr(), JOYCAPSW_SIZE) == 0 };
+        ok && u16::from_le_bytes([raw[0], raw[1]]) == SONY_VENDOR_ID
+    });
+    slot.store(if is_sony { 2 } else { 1 }, Ordering::Relaxed);
+    is_sony
+}
 
 fn poll_winmm_mask() -> u16 {
-    let Some(joy_get_pos_ex) = resolve_joy_get_pos_ex() else {
+    let Some(api) = resolve_winmm_api() else {
         return 0;
     };
     let now_ms = xinput_now_ms();
@@ -607,11 +709,12 @@ fn poll_winmm_mask() -> u16 {
             ..Default::default()
         };
         // SAFETY: `info.dw_size` equals `size_of::<JoyInfoEx>()` as required by `joyGetPosEx`.
-        if unsafe { joy_get_pos_ex(idx, &raw mut info) } != 0 {
+        if unsafe { (api.get_pos_ex)(idx, &raw mut info) } != 0 {
             WINMM_NEXT_PROBE_MS[idx as usize].store(
                 now_ms.saturating_add(XINPUT_EMPTY_RETRY_MS),
                 Ordering::Relaxed,
             );
+            WINMM_VENDOR_KIND[idx as usize].store(0, Ordering::Relaxed);
             continue;
         }
         WINMM_NEXT_PROBE_MS[idx as usize].store(0, Ordering::Relaxed);
@@ -637,18 +740,8 @@ fn poll_winmm_mask() -> u16 {
                 mask |= PAD_RIGHT;
             }
         }
-        if (info.dw_buttons & 0x0002) != 0 {
-            mask |= PAD_A;
-        }
-        if (info.dw_buttons & 0x0004) != 0 {
-            mask |= PAD_B;
-        }
-        if (info.dw_buttons & 0x0010) != 0 {
-            mask |= PAD_LB;
-        }
-        if (info.dw_buttons & 0x0020) != 0 {
-            mask |= PAD_RB;
-        }
+        let is_sony = winmm_slot_is_sony(idx, api.get_dev_caps_w);
+        mask |= winmm_buttons_to_mask(info.dw_buttons, is_sony);
     }
     mask
 }
@@ -689,7 +782,8 @@ impl GamepadKind {
     }
 }
 
-static LAST_GAMEPAD_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static LAST_GAMEPAD_KIND: AtomicU8 = AtomicU8::new(0);
+static LAST_SDL_ACTIVE_ID: AtomicU32 = AtomicU32::new(0);
 
 pub fn last_gamepad_kind() -> GamepadKind {
     GamepadKind::from_u8(LAST_GAMEPAD_KIND.load(Ordering::Relaxed))
@@ -699,8 +793,6 @@ pub fn last_gamepad_kind() -> GamepadKind {
 struct Sdl3PadApi {
     get_gamepads: unsafe extern "C" fn(*mut i32) -> *mut u32,
     get_gamepad_from_id: unsafe extern "C" fn(u32) -> *mut c_void,
-    open_gamepad: unsafe extern "C" fn(u32) -> *mut c_void,
-    close_gamepad: unsafe extern "C" fn(*mut c_void),
     get_button: unsafe extern "C" fn(*mut c_void, i32) -> bool,
     get_axis: unsafe extern "C" fn(*mut c_void, i32) -> i16,
     get_type: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
@@ -723,8 +815,6 @@ fn resolve_sdl3_pad_api() -> Option<Sdl3PadApi> {
             }
             let p_get_gamepads = GetProcAddress(h, c"SDL_GetGamepads".as_ptr().cast())?;
             let p_from_id = GetProcAddress(h, c"SDL_GetGamepadFromID".as_ptr().cast())?;
-            let p_open = GetProcAddress(h, c"SDL_OpenGamepad".as_ptr().cast())?;
-            let p_close = GetProcAddress(h, c"SDL_CloseGamepad".as_ptr().cast())?;
             let p_btn = GetProcAddress(h, c"SDL_GetGamepadButton".as_ptr().cast())?;
             let p_axis = GetProcAddress(h, c"SDL_GetGamepadAxis".as_ptr().cast())?;
             let p_type = GetProcAddress(h, c"SDL_GetGamepadType".as_ptr().cast());
@@ -738,14 +828,6 @@ fn resolve_sdl3_pad_api() -> Option<Sdl3PadApi> {
                     unsafe extern "system" fn() -> isize,
                     unsafe extern "C" fn(u32) -> *mut c_void,
                 >(p_from_id),
-                open_gamepad: std::mem::transmute::<
-                    unsafe extern "system" fn() -> isize,
-                    unsafe extern "C" fn(u32) -> *mut c_void,
-                >(p_open),
-                close_gamepad: std::mem::transmute::<
-                    unsafe extern "system" fn() -> isize,
-                    unsafe extern "C" fn(*mut c_void),
-                >(p_close),
                 get_button: std::mem::transmute::<
                     unsafe extern "system" fn() -> isize,
                     unsafe extern "C" fn(*mut c_void, i32) -> bool,
@@ -769,13 +851,62 @@ fn resolve_sdl3_pad_api() -> Option<Sdl3PadApi> {
     })
 }
 
+unsafe fn sample_sdl3_pad(api: &Sdl3PadApi, pad: *mut c_void) -> u16 {
+    let mut pad_mask = 0u16;
+    // SAFETY: `pad` is a live SDL3 gamepad handle obtained from `SDL_GetGamepadFromID`.
+    unsafe {
+        // SDL3 SDL_GamepadButton values:
+        // 0=SOUTH, 1=EAST, 9=LEFT_SHOULDER, 10=RIGHT_SHOULDER,
+        // 11=DPAD_UP, 12=DPAD_DOWN, 13=DPAD_LEFT, 14=DPAD_RIGHT.
+        if (api.get_button)(pad, 0) {
+            pad_mask |= PAD_A;
+        }
+        if (api.get_button)(pad, 1) {
+            pad_mask |= PAD_B;
+        }
+        if (api.get_button)(pad, 9) {
+            pad_mask |= PAD_LB;
+        }
+        if (api.get_button)(pad, 10) {
+            pad_mask |= PAD_RB;
+        }
+        if (api.get_button)(pad, 11) {
+            pad_mask |= PAD_UP;
+        }
+        if (api.get_button)(pad, 12) {
+            pad_mask |= PAD_DOWN;
+        }
+        if (api.get_button)(pad, 13) {
+            pad_mask |= PAD_LEFT;
+        }
+        if (api.get_button)(pad, 14) {
+            pad_mask |= PAD_RIGHT;
+        }
+        // SDL3 axes: 0=LEFTX, 1=LEFTY (negative is UP, positive is DOWN).
+        let lx = (api.get_axis)(pad, 0);
+        let ly = (api.get_axis)(pad, 1);
+        if ly < -STICK_DEADZONE {
+            pad_mask |= PAD_UP;
+        } else if ly > STICK_DEADZONE {
+            pad_mask |= PAD_DOWN;
+        }
+        if lx < -STICK_DEADZONE {
+            pad_mask |= PAD_LEFT;
+        } else if lx > STICK_DEADZONE {
+            pad_mask |= PAD_RIGHT;
+        }
+    }
+    pad_mask
+}
+
 fn poll_sdl3_mask() -> (u16, bool) {
     let Some(api) = resolve_sdl3_pad_api() else {
         return (0, false);
     };
     let mut count = 0i32;
     // SAFETY: `SDL_GetGamepads` returns an SDL-owned `u32` slice of length `count` freed via
-    // `sdl_free` below; every opened gamepad handle is closed before returning.
+    // `sdl_free` below; we only read already-opened handles via `SDL_GetGamepadFromID` so the
+    // DX12 Present thread never performs blocking `SDL_OpenGamepad`/`SDL_CloseGamepad` churn.
     unsafe {
         let ids = (api.get_gamepads)(&raw mut count);
         if ids.is_null() || count <= 0 {
@@ -785,72 +916,37 @@ fn poll_sdl3_mask() -> (u16, bool) {
             return (0, false);
         }
         let slice = std::slice::from_raw_parts(ids, count as usize);
+        let last_active = LAST_SDL_ACTIVE_ID.load(Ordering::Relaxed);
         let mut mask = 0u16;
-        for (idx, &id) in slice.iter().enumerate() {
-            let existing = (api.get_gamepad_from_id)(id);
-            let (pad, owned) = if existing.is_null() {
-                let opened = (api.open_gamepad)(id);
-                if opened.is_null() {
-                    continue;
-                }
-                (opened, true)
-            } else {
-                (existing, false)
-            };
-            let mut pad_mask = 0u16;
-            // SDL3 SDL_GamepadButton values:
-            // 0=SOUTH, 1=EAST, 9=LEFT_SHOULDER, 10=RIGHT_SHOULDER,
-            // 11=DPAD_UP, 12=DPAD_DOWN, 13=DPAD_LEFT, 14=DPAD_RIGHT.
-            if (api.get_button)(pad, 0) {
-                pad_mask |= PAD_A;
+        let mut any_opened = false;
+        let mut fallback_kind: Option<GamepadKind> = None;
+        for &id in slice {
+            let pad = (api.get_gamepad_from_id)(id);
+            if pad.is_null() {
+                continue;
             }
-            if (api.get_button)(pad, 1) {
-                pad_mask |= PAD_B;
-            }
-            if (api.get_button)(pad, 9) {
-                pad_mask |= PAD_LB;
-            }
-            if (api.get_button)(pad, 10) {
-                pad_mask |= PAD_RB;
-            }
-            if (api.get_button)(pad, 11) {
-                pad_mask |= PAD_UP;
-            }
-            if (api.get_button)(pad, 12) {
-                pad_mask |= PAD_DOWN;
-            }
-            if (api.get_button)(pad, 13) {
-                pad_mask |= PAD_LEFT;
-            }
-            if (api.get_button)(pad, 14) {
-                pad_mask |= PAD_RIGHT;
-            }
-            // SDL3 axes: 0=LEFTX, 1=LEFTY (negative is UP, positive is DOWN).
-            let lx = (api.get_axis)(pad, 0);
-            let ly = (api.get_axis)(pad, 1);
-            if ly < -STICK_DEADZONE {
-                pad_mask |= PAD_UP;
-            } else if ly > STICK_DEADZONE {
-                pad_mask |= PAD_DOWN;
-            }
-            if lx < -STICK_DEADZONE {
-                pad_mask |= PAD_LEFT;
-            } else if lx > STICK_DEADZONE {
-                pad_mask |= PAD_RIGHT;
-            }
+            any_opened = true;
+            let pad_mask = sample_sdl3_pad(&api, pad);
             if let Some(get_type) = api.get_type {
-                if pad_mask != 0 || idx == 0 {
-                    let kind = GamepadKind::from_sdl_type(get_type(pad));
+                let kind = GamepadKind::from_sdl_type(get_type(pad));
+                if pad_mask != 0 {
+                    LAST_SDL_ACTIVE_ID.store(id, Ordering::Relaxed);
                     LAST_GAMEPAD_KIND.store(kind as u8, Ordering::Relaxed);
+                } else if id == last_active || fallback_kind.is_none() {
+                    fallback_kind = Some(kind);
                 }
             }
             mask |= pad_mask;
-            if owned {
-                (api.close_gamepad)(pad);
+        }
+        if mask == 0 {
+            if let Some(kind) = fallback_kind {
+                if last_active == 0 || !slice.contains(&last_active) {
+                    LAST_GAMEPAD_KIND.store(kind as u8, Ordering::Relaxed);
+                }
             }
         }
         (api.sdl_free)(ids.cast::<c_void>());
-        (mask, true)
+        (mask, any_opened)
     }
 }
 
@@ -951,15 +1047,13 @@ pub fn detect_opening_device_is_gamepad(already_initialized: bool) -> Option<boo
             LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
             return Some(true);
         }
-        if !sdl_conn {
-            let (xi_mask, xi_conn) = poll_xinput_mask();
-            if xi_mask != 0 {
-                LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
-                return Some(true);
-            }
-            if !sony_conn && !xi_conn && poll_winmm_mask() != 0 {
-                return Some(true);
-            }
+        let (xi_mask, xi_conn) = poll_xinput_mask();
+        if xi_mask != 0 {
+            LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
+            return Some(true);
+        }
+        if !sdl_conn && !sony_conn && !xi_conn && poll_winmm_mask() != 0 {
+            return Some(true);
         }
     }
     if already_initialized {
@@ -978,10 +1072,15 @@ pub fn is_back_input_held() -> bool {
     if (sdl_mask & PAD_B) != 0 {
         return true;
     }
-    if (crate::sony_hid::buttons().0 & PAD_B) != 0 {
+    let (sony_mask, sony_connected) = crate::sony_hid::buttons();
+    if (sony_mask & PAD_B) != 0 {
         return true;
     }
-    if !sdl_connected && (poll_xinput_mask().0 & PAD_B) != 0 {
+    let (xi_mask, xi_connected) = poll_xinput_mask();
+    if (xi_mask & PAD_B) != 0 {
+        return true;
+    }
+    if !sdl_connected && !sony_connected && !xi_connected && (poll_winmm_mask() & PAD_B) != 0 {
         return true;
     }
     // SAFETY: `GetAsyncKeyState` only reads instantaneous virtual-key state.
@@ -1025,13 +1124,9 @@ impl GamepadPoller {
             return None;
         }
         let (sdl_mask, sdl_connected) = poll_sdl3_mask();
-        // Skip XInput probing whenever SDL3 already sees a controller: empty XInput slots can
-        // stall 30-67 ms each on Windows and cause a noticeable hitch on the pause page.
-        let (xi_mask, xi_connected) = if sdl_connected {
-            (0, false)
-        } else {
-            poll_xinput_mask()
-        };
+        // Always merge XInput alongside SDL3 (empty XInput slots are 2 s throttled via
+        // `XINPUT_NEXT_PROBE_MS`, so an idle/virtual SDL3 device never masks a live XInput pad).
+        let (xi_mask, xi_connected) = poll_xinput_mask();
         let (sony_mask, sony_connected) = crate::sony_hid::buttons();
         if sony_mask != 0 || (sony_connected && !sdl_connected && !xi_connected) {
             LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
@@ -1411,5 +1506,12 @@ mod tests {
         assert!(kp.accept_from_vise_key(0x70)); // Unpolled VK
         kp.last_polled[0] = Some(Instant::now());
         assert!(!kp.accept_from_vise_key(0x26)); // Suppressed duplicate within 80 ms
+
+        // Vendor-aware winmm button mapping: Sony Cross/Circle (0x02/0x04) vs standard A/B (0x01/0x02).
+        assert_eq!(winmm_buttons_to_mask(0x0002, true), PAD_A);
+        assert_eq!(winmm_buttons_to_mask(0x0004, true), PAD_B);
+        assert_eq!(winmm_buttons_to_mask(0x0001, false), PAD_A);
+        assert_eq!(winmm_buttons_to_mask(0x0002, false), PAD_B);
+        assert_eq!(winmm_buttons_to_mask(0x0030, false), PAD_LB | PAD_RB);
     }
 }

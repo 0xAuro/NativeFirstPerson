@@ -1,10 +1,12 @@
 //! First-person FOV at the title's final camera handoff (from `apps/larp/first_person_fov.rs`).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
-use crate::callhook::{self, Regs};
+use crate::callhook::{self, CommittedPatch, PreparedRedirect, Regs};
 use crate::fov_sync;
-use crate::hooks::{ptr_ok, rel32_call_target, CLASS_IN_VEHICLE, CLASS_ON_FOOT, HOOKS};
+use crate::hooks::{
+    ptr_ok, rel32_call_target, rva_in_image, CLASS_IN_VEHICLE, CLASS_ON_FOOT, HOOKS,
+};
 use crate::log;
 
 const PUBLISH_CALL: usize = 0x00c6_cb20;
@@ -28,12 +30,51 @@ static LAST_APPLY_LOG: [AtomicU32; 4] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
+/// Lock-free log mailbox drained on script `on_tick` so `before_publish` never touches disk or heap.
+/// Bit 63 = pending, bits 0..32 = class, bits 32..40 = horizontal deg, bits 40..42 = `mode_idx`.
+static PENDING_APPLY_LOG: AtomicU64 = AtomicU64::new(0);
+static PENDING_SKIP_LOG: AtomicBool = AtomicBool::new(false);
+static PENDING_SKIP_LENS: AtomicU32 = AtomicU32::new(0);
+static PENDING_SKIP_NATIVE: AtomicU32 = AtomicU32::new(0);
+static PENDING_SKIP_WANT: AtomicU8 = AtomicU8::new(0);
 static LAST_SKIP_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Cached player vehicle state from VISE script natives: `0` = unknown, `1` = on foot, `2` = in vehicle.
 static NATIVE_IN_VEHICLE: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_player_in_vehicle(in_vehicle: bool) {
     NATIVE_IN_VEHICLE.store(if in_vehicle { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+pub fn clear_player_in_vehicle() {
+    NATIVE_IN_VEHICLE.store(0, Ordering::Relaxed);
+}
+
+/// Drains any pending FOV transition log entries recorded on the camera publish hook.
+pub fn drain_pending_logs() {
+    let packed = PENDING_APPLY_LOG.swap(0, Ordering::AcqRel);
+    if (packed & (1u64 << 63)) != 0 {
+        let class = packed as u32;
+        let deg = ((packed >> 32) & 0xFF) as u8;
+        let mode_idx = ((packed >> 40) & 0x3) as usize;
+        let (is_fp, in_veh) = match mode_idx {
+            0 => (true, false),
+            1 => (true, true),
+            2 => (false, false),
+            _ => (false, true),
+        };
+        log::line(&format!(
+            "NativeFirstPerson: fov apply {}={deg} (class={class:#x})",
+            apply_label(is_fp, in_veh)
+        ));
+    }
+    if PENDING_SKIP_LOG.swap(false, Ordering::AcqRel) {
+        let lens = f32::from_bits(PENDING_SKIP_LENS.load(Ordering::Relaxed));
+        let native = f32::from_bits(PENDING_SKIP_NATIVE.load(Ordering::Relaxed));
+        let want = PENDING_SKIP_WANT.load(Ordering::Relaxed);
+        log::line(&format!(
+            "NativeFirstPerson: fov skip stack={lens:.2} director_native={native:.2} (want horiz={want})"
+        ));
+    }
 }
 
 fn resolve_in_vehicle(native_state: u8, fallback: bool) -> bool {
@@ -175,10 +216,10 @@ fn apply(
     }
     if lens.to_bits() != native.to_bits() {
         if !LAST_SKIP_ACTIVE.swap(true, Ordering::Relaxed) {
-            log::line(&format!(
-                "NativeFirstPerson: fov skip stack={:.2} director_native={:.2} (want horiz={})",
-                *lens, native, horizontal as u8
-            ));
+            PENDING_SKIP_LENS.store(lens.to_bits(), Ordering::Relaxed);
+            PENDING_SKIP_NATIVE.store(native.to_bits(), Ordering::Relaxed);
+            PENDING_SKIP_WANT.store(horizontal as u8, Ordering::Relaxed);
+            PENDING_SKIP_LOG.store(true, Ordering::Release);
         }
         return;
     }
@@ -193,11 +234,11 @@ fn apply(
     };
     let bits = horizontal.to_bits();
     if LAST_APPLY_LOG[mode_idx].swap(bits, Ordering::Relaxed) != bits {
-        log::line(&format!(
-            "NativeFirstPerson: fov apply {}={} (class={class:#x})",
-            apply_label(is_first_person, in_vehicle),
-            horizontal as u8
-        ));
+        let packed = (1u64 << 63)
+            | ((mode_idx as u64) << 40)
+            | (u64::from(horizontal as u8) << 32)
+            | u64::from(class);
+        PENDING_APPLY_LOG.store(packed, Ordering::Release);
     }
 }
 
@@ -239,7 +280,7 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
 ///
 /// # Safety
 /// Mapped title image at `base`.
-pub unsafe fn precheck(base: usize) -> Option<usize> {
+pub unsafe fn precheck(base: usize, image_size: usize) -> Option<usize> {
     const CHECKS: &[(usize, &[u8])] = &[
         (PUBLISH_CALL - 8, &[0x48, 0x8d, 0x8c, 0x24, 0xd0, 1, 0, 0]),
         (0x00f5_202a, &[0xe8, 0x81, 0xd8, 0x45, 0x04]),
@@ -247,7 +288,13 @@ pub unsafe fn precheck(base: usize) -> Option<usize> {
         (VIEW_STATE, &[0x48, 0x83, 0xec, 0x28, 0xe8, 0xa7, 0, 0, 0]),
     ];
     for &(rva, expected) in CHECKS {
-        // SAFETY: caller guarantees `base` points to the mapped title image.
+        if !rva_in_image(base, image_size, rva, expected.len()) {
+            log::line(&format!(
+                "NativeFirstPerson: FOV byte check out of bounds at title+{rva:#x}"
+            ));
+            return None;
+        }
+        // SAFETY: `rva_in_image` verified the range lies in committed readable pages.
         let got = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
         if got != expected {
             log::line(&format!(
@@ -256,9 +303,20 @@ pub unsafe fn precheck(base: usize) -> Option<usize> {
             return None;
         }
     }
+    if !rva_in_image(base, image_size, PUBLISH_CALL, 5)
+        || !rva_in_image(base, image_size, HOOKS.gameplay_director, 8)
+        || !rva_in_image(base, image_size, HOOKS.dominant_director, 8)
+        || !rva_in_image(base, image_size, DIRECTORS, 4)
+        || !rva_in_image(base, image_size, CAMERA, 8)
+        || !rva_in_image(base, image_size, CAMERA_CLASS, 4)
+        || !rva_in_image(base, image_size, CAMERAS, 4)
+    {
+        log::line("NativeFirstPerson: FOV globals/call site out of readable image bounds");
+        return None;
+    }
 
     let site = base + PUBLISH_CALL;
-    // SAFETY: caller guarantees `site` is inside the mapped title `.text` section.
+    // SAFETY: `rva_in_image` verified all 5 bytes at `site` are committed and readable.
     let call = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
     let Some(publish) = rel32_call_target(call, site) else {
         log::line(&format!(
@@ -276,18 +334,35 @@ pub unsafe fn precheck(base: usize) -> Option<usize> {
     Some(publish)
 }
 
-/// Installs the FOV hook after [`precheck`] succeeds.
-///
-/// Performs zero heap allocations so it is safe to call inside `with_other_threads_paused`.
+/// Prepares (allocates + protects) the FOV redirect thunk **before** pausing threads.
 ///
 /// # Safety
-/// Mapped title image at `base`, other threads paused, and `publish` returned by [`precheck`].
-pub unsafe fn install_checked(base: usize, publish: usize) -> Result<(), callhook::HookError> {
+/// Mapped title image at `base` verified via [`precheck`].
+pub unsafe fn prepare_install(
+    base: usize,
+    publish: usize,
+) -> Result<PreparedRedirect, callhook::HookError> {
     let site = base + PUBLISH_CALL;
-    // SAFETY: caller paused other threads and verified `site`/`publish` via `precheck`.
-    unsafe { callhook::redirect_call(site, publish, before_publish) }?;
+    // SAFETY: caller verified `site` and `publish` via `precheck`.
+    unsafe { callhook::prepare_redirect(site, publish, before_publish) }
+}
+
+/// Commits the prepared FOV redirect inside thread suspension with zero heap allocations.
+///
+/// # Safety
+/// Must be called while all other threads are paused.
+pub unsafe fn commit_install(
+    base: usize,
+    prepared: &mut PreparedRedirect,
+) -> Result<CommittedPatch, callhook::HookError> {
+    // SAFETY: caller paused other threads and guarded `prepared.site()`.
+    let patch = unsafe { callhook::commit_redirect(prepared) }?;
     BASE.store(base, Ordering::Release);
-    Ok(())
+    Ok(patch)
+}
+
+pub fn reset_base() {
+    BASE.store(0, Ordering::Release);
 }
 
 pub fn publish_call_rva() -> usize {
