@@ -13,11 +13,11 @@ use crate::vise::{
     PAD_POLLER, PAUSE_ANIM, PAUSE_PAGE, PAUSE_PAGE_OPEN, PAUSE_PAGE_VISIBLE,
 };
 use crate::vise_abi::{
-    draw_crisp_text, icon_for_single, measure_crisp_text_w, monotonic_ms, try_draw_game_backdrop,
-    try_draw_gradient, try_draw_icon, view_of, with_clip_rect, DrawView, Rect, Rgba,
-    BACK_RELEASE_MAX_WAIT_S, BACK_RELEASE_SETTLE_S, PAUSE_FADE_IN_S, PAUSE_FADE_OUT_S,
-    VISE_BACKDROP_SETTINGS, VISE_FONT_BOLD, VISE_FONT_REGULAR, VISE_GRADIENT_HORIZONTAL,
-    VISE_GRADIENT_VERTICAL, VISE_TEXT_ALIGN_CENTER, VISE_TEXT_ALIGN_LEFT, VISE_TEXT_ALIGN_RIGHT,
+    draw_crisp_text, icon_for_single, measure_crisp_text_w, monotonic_ms, try_draw_gradient,
+    try_draw_icon, view_of, with_clip_rect, DrawView, Rect, Rgba, BACK_RELEASE_MAX_WAIT_S,
+    BACK_RELEASE_SETTLE_S, PAUSE_FADE_IN_S, PAUSE_FADE_OUT_S, VISE_FONT_BOLD, VISE_FONT_REGULAR,
+    VISE_GRADIENT_HORIZONTAL, VISE_GRADIENT_VERTICAL, VISE_TEXT_ALIGN_CENTER, VISE_TEXT_ALIGN_LEFT,
+    VISE_TEXT_ALIGN_RIGHT,
 };
 
 #[derive(Clone, Copy)]
@@ -36,8 +36,8 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Draws the native Settings palm-tree backdrop via VISE ABI 1.11 `draw_game_backdrop`
-/// when available, falling back to the smooth warm plum-magenta gradient on older hosts.
+/// Draws a smooth warm plum-magenta backdrop using VISE ABI 1.10 `draw_rect_gradient`
+/// when available, with a banded fallback on older hosts.
 unsafe fn draw_vice_backdrop(d: &DrawView, alpha: f32) {
     const BANDS: usize = 128;
     let vw = d.viewport_width;
@@ -46,20 +46,6 @@ unsafe fn draw_vice_backdrop(d: &DrawView, alpha: f32) {
     let (r1, g1, b1) = (0.298f32, 0.149f32, 0.341f32); // #4C2657
                                                        // SAFETY: `d` is the active VISE draw context for this frame.
     unsafe {
-        if try_draw_game_backdrop(
-            d,
-            VISE_BACKDROP_SETTINGS,
-            0.0,
-            0.0,
-            vw,
-            vh,
-            1.0,
-            1.0,
-            1.0,
-            alpha,
-        ) {
-            return;
-        }
         if try_draw_gradient(
             d,
             0.0,

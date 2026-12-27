@@ -143,11 +143,6 @@ pub(crate) type ViseDrawRectGradientFn = unsafe extern "C" fn(
 );
 pub(crate) type VisePushClipRectFn = unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32);
 pub(crate) type VisePopClipRectFn = unsafe extern "C" fn(*mut c_void);
-pub(crate) type ViseDrawGameBackdropFn =
-    unsafe extern "C" fn(*mut c_void, u32, f32, f32, f32, f32, f32, f32, f32, f32) -> i32;
-
-/// Native Settings palm-tree backdrop preset for ABI 1.11 `draw_game_backdrop`.
-pub(crate) const VISE_BACKDROP_SETTINGS: u32 = 0;
 
 #[repr(C)]
 pub(crate) struct ViseDrawApi {
@@ -171,8 +166,6 @@ pub(crate) struct ViseDrawApi {
     pub(crate) update_canvas: Option<button_icons::UpdateCanvasFn>,
     pub(crate) draw_canvas: Option<button_icons::DrawCanvasFn>,
     pub(crate) destroy_canvas: Option<button_icons::DestroyCanvasFn>,
-    // ABI 1.11: present when size >= offset_of!(ViseDrawApi, draw_game_backdrop) + 8.
-    pub(crate) draw_game_backdrop: Option<ViseDrawGameBackdropFn>,
 }
 
 /// Size-checked raw-pointer view over `ViseDrawApi`, avoiding `&ViseDrawApi` creation on ABI
@@ -410,13 +403,6 @@ impl DrawView {
             destroy_canvas
         ))
     }
-
-    pub(crate) fn draw_game_backdrop(&self) -> Option<ViseDrawGameBackdropFn> {
-        self.read_opt::<ViseDrawGameBackdropFn>(std::mem::offset_of!(
-            ViseDrawApi,
-            draw_game_backdrop
-        ))
-    }
 }
 
 pub(crate) unsafe fn with_clip_rect(
@@ -506,31 +492,6 @@ pub(crate) fn icon_for_single(
             _ => None,
         },
     }
-}
-
-/// Draws a native game menu backdrop preset when the VISE host exposes ABI 1.11
-/// `draw_game_backdrop` and the requested preset is loaded.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors VISE ABI 1.11 draw_game_backdrop signature"
-)]
-pub(crate) unsafe fn try_draw_game_backdrop(
-    draw: &DrawView,
-    preset: u32,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-) -> bool {
-    if let Some(f) = draw.draw_game_backdrop() {
-        // SAFETY: `draw.draw_game_backdrop()` verified struct size and non-null pointer.
-        return unsafe { f(draw.ctx, preset, x, y, w, h, r, g, b, a) } != 0;
-    }
-    false
 }
 
 /// Draws a hardware linear gradient when the VISE host exposes ABI 1.10 `draw_rect_gradient`.
@@ -785,74 +746,5 @@ mod tests {
         assert!(view.draw_text_px().is_none());
         assert!(view.draw_rect_gradient().is_none());
         assert!(view.create_canvas().is_none());
-        assert!(view.draw_game_backdrop().is_none());
-    }
-
-    #[test]
-    fn draw_view_guards_abi_111_game_backdrop_by_struct_size() {
-        unsafe extern "C" fn stub_backdrop(
-            _ctx: *mut c_void,
-            _preset: u32,
-            _x: f32,
-            _y: f32,
-            _w: f32,
-            _h: f32,
-            _r: f32,
-            _g: f32,
-            _b: f32,
-            _a: f32,
-        ) -> i32 {
-            1
-        }
-
-        // ABI 1.10 struct ending right after `destroy_canvas` must not expose `draw_game_backdrop`.
-        let abi110_size = std::mem::offset_of!(ViseDrawApi, destroy_canvas) + size_of::<usize>();
-        let mut storage = vec![0u64; size_of::<ViseDrawApi>().div_ceil(8)];
-        let width_off = std::mem::offset_of!(ViseDrawApi, viewport_width);
-        let height_off = std::mem::offset_of!(ViseDrawApi, viewport_height);
-        let backdrop_off = std::mem::offset_of!(ViseDrawApi, draw_game_backdrop);
-        // SAFETY: `storage` is 8-byte aligned and sized for full `ViseDrawApi`.
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(
-                storage.as_mut_ptr().cast::<u8>(),
-                size_of::<ViseDrawApi>(),
-            )
-        };
-        bytes[0..4].copy_from_slice(&(abi110_size as u32).to_le_bytes());
-        bytes[width_off..width_off + 4].copy_from_slice(&1920.0f32.to_le_bytes());
-        bytes[height_off..height_off + 4].copy_from_slice(&1080.0f32.to_le_bytes());
-        let fn_ptr = stub_backdrop as *const () as usize;
-        bytes[backdrop_off..backdrop_off + size_of::<usize>()]
-            .copy_from_slice(&fn_ptr.to_le_bytes());
-
-        // SAFETY: `storage` is valid for `abi110_size` bytes.
-        let v110 = unsafe { DrawView::from_raw(storage.as_ptr().cast::<ViseDrawApi>()) }
-            .expect("ABI 1.10 draw table must be accepted");
-        assert!(v110.has_canvas());
-        assert!(v110.draw_game_backdrop().is_none());
-
-        // Bumping size to full ABI 1.11 exposes `draw_game_backdrop`.
-        let abi111_size =
-            std::mem::offset_of!(ViseDrawApi, draw_game_backdrop) + size_of::<usize>();
-        bytes[0..4].copy_from_slice(&(abi111_size as u32).to_le_bytes());
-        // SAFETY: `storage` is valid for `abi111_size` bytes.
-        let v111 = unsafe { DrawView::from_raw(storage.as_ptr().cast::<ViseDrawApi>()) }
-            .expect("ABI 1.11 draw table must be accepted");
-        assert!(v111.draw_game_backdrop().is_some());
-        // SAFETY: `stub_backdrop` ignores `ctx` and returns 1.
-        assert!(unsafe {
-            try_draw_game_backdrop(
-                &v111,
-                VISE_BACKDROP_SETTINGS,
-                0.0,
-                0.0,
-                1920.0,
-                1080.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-            )
-        });
     }
 }
