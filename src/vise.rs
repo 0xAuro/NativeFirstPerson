@@ -14,6 +14,7 @@ use crate::feature_alert;
 use crate::fov_sync;
 use crate::hooks;
 use crate::log;
+use crate::native_settings;
 use crate::pause_menu::{self, GamepadPoller, KeyboardPoller, MouseTracker, PausePageState};
 use crate::thread_pause;
 pub(crate) use crate::toast_board::preopen_toast_board;
@@ -307,6 +308,9 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
     if HOST_ABI_MINOR.load(Ordering::Relaxed) < 9 && !is_gameplay_paused() {
         return 0;
     }
+    if native_settings::try_open_from_live_config() {
+        return 1;
+    }
     {
         let mut st = PAUSE_PAGE.lock().unwrap_or_else(PoisonError::into_inner);
         st.open_with(
@@ -500,6 +504,7 @@ fn sync_pause_entry_registration() {
 unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     note_hud_seen();
     HUD_SEEN_FOR_INSTALL.store(true, Ordering::Release);
+    native_settings::poll_if_active();
     // SAFETY: `draw` is provided by the VISE host for this frame; `DrawView::from_raw` checks
     // `size` before reading any field so ABI 1.4-1.9 hosts never read past their struct.
     let Some(d) = (unsafe { DrawView::from_raw(draw) }) else {
@@ -745,6 +750,7 @@ fn script_vm_ready_for_install(
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     let now_ms = monotonic_ms();
     LAST_TICK_MS.store(now_ms, Ordering::Relaxed);
+    native_settings::on_tick_resumed();
     if PAUSE_PAGE_VISIBLE.load(Ordering::Acquire) {
         close_pause_page_now();
     }
@@ -1035,6 +1041,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
     let was_page_visible = PAUSE_PAGE_VISIBLE.swap(false, Ordering::AcqRel);
     PAUSE_PAGE_OPEN.store(false, Ordering::Release);
     NEED_ICON_RELEASE.store(false, Ordering::Release);
+    native_settings::shutdown();
     release_cached_icons_via_ui_bridge();
 
     // 1. Unregister all host callbacks before tearing down internal state or restoring hooks.

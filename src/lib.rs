@@ -13,6 +13,7 @@ mod game_input;
 mod hooks;
 mod log;
 mod mem_probe;
+mod native_settings;
 mod pad_bits;
 mod pause_menu;
 mod sony_hid;
