@@ -10,7 +10,7 @@ body:
     id: version
     attributes:
       label: NativeFirstPerson version
-      placeholder: e.g. v0.6.1
+      placeholder: e.g. v0.7.0
     validations:
       required: true
   - type: input
@@ -18,7 +18,7 @@ body:
     attributes:
       label: Host runtime / port and VISE version
       description: Which VISE version and host runtime / port you are using.
-      placeholder: e.g. VISE v1.1.0
+      placeholder: e.g. VISE v1.2.0
     validations:
       required: true
   - type: dropdown
