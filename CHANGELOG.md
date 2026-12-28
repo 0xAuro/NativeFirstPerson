@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0](https://github.com/0xAuro/NativeFirstPerson/compare/v0.6.1...v0.7.0) (2026-12-28)
+
+
+### Features
+
+* redesign the in-game FOV settings menu using the native game settings screen with tabs, sliders, toggles, and built-in Restore Default / Restore All support (automatically falls back on older VISE builds) ([f16d70e](https://github.com/0xAuro/NativeFirstPerson/commit/f16d70e8692d4cd5c84f09a185b3cd76a05a478ac6d8855c95fd2c7692ae1cac))
+
 ## [0.6.1](https://github.com/0xAuro/NativeFirstPerson/compare/v0.6.0...v0.6.1) (2026-12-27)
 
 
