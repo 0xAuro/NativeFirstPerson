@@ -117,12 +117,27 @@ pub fn find_matching_profile(base: usize, image_size: usize) -> Option<&'static 
         if p.expected_image_size != 0 && image_size != 0 && image_size != p.expected_image_size {
             return false;
         }
-        if !rva_in_image(base, image_size, p.hooks.view_state_pre_toggle_call, 5) {
-            return false;
+        let pre_toggle_ok = rva_in_image(base, image_size, p.hooks.view_state_pre_toggle_call, 5)
+            && call_targets(
+                base + p.hooks.view_state_pre_toggle_call,
+                base + p.hooks.view_state_pre_toggle_target,
+            );
+        if pre_toggle_ok {
+            return true;
         }
-        let site = base + p.hooks.view_state_pre_toggle_call;
-        let target = base + p.hooks.view_state_pre_toggle_target;
-        call_targets(site, target)
+        // An external hook may have already redirected `view_state_pre_toggle_call`; fall back
+        // to verifying two independent call sites in the same title build.
+        let register_ok = rva_in_image(base, image_size, p.hooks.register_prompt_call, 5)
+            && call_targets(
+                base + p.hooks.register_prompt_call,
+                base + p.hooks.register_prompt_target,
+            );
+        let postfx_ok = rva_in_image(base, image_size, p.hooks.cam_postfx_start_call, 5)
+            && call_targets(
+                base + p.hooks.cam_postfx_start_call,
+                base + p.hooks.cam_postfx_start_target,
+            );
+        register_ok && postfx_ok
     })
 }
 

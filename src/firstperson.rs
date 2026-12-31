@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use crate::callhook::{self, CommittedPatch, HookError, PreparedRedirect, Regs};
-use crate::hooks::{call_targets, ptr_ok, rva_in_image, NativeFirstPersonHooks};
+use crate::hooks::{ptr_ok, rel32_call_target, rva_in_image, NativeFirstPersonHooks};
 
 const THIRD_PERSON: u32 = 0;
 const FIRST_PERSON: u32 = 2;
@@ -509,6 +509,57 @@ fn log_external_camera_selector_if_present(base: usize, image_size: usize) {
     }
 }
 
+/// Live call targets resolved by [`precheck_view_state`] so view-state hooks can chain cleanly
+/// over external `call rel32` detours already installed at those sites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedViewStateTargets {
+    pub pre_toggle: usize,
+    pub register_prompt: usize,
+    pub cam_postfx: usize,
+}
+
+/// Decodes a 5-byte `call rel32` instruction and notes whether it was already redirected away
+/// from `expected_target` by an external hook.
+fn resolve_call_bytes(
+    code: &[u8],
+    site: usize,
+    site_rva: usize,
+    expected_target: usize,
+    name: &str,
+) -> Result<(usize, bool), String> {
+    let Some(target) = rel32_call_target(code, site) else {
+        return Err(format!(
+            "{name} mismatch at title+{site_rva:#x} (bytes {code:02x?})"
+        ));
+    };
+    Ok((target, target != expected_target))
+}
+
+/// Reads and resolves a pre-validated 5-byte `call rel32` site, logging when chaining over an
+/// external hook whose target differs from `expected_target_rva`.
+///
+/// # Safety
+/// Caller verified `[base + site_rva, base + site_rva + 5)` is committed and readable.
+unsafe fn resolve_view_state_call(
+    base: usize,
+    site_rva: usize,
+    expected_target_rva: usize,
+    name: &str,
+) -> Result<usize, String> {
+    let site = base + site_rva;
+    // SAFETY: caller verified `rva_in_image(base, image_size, site_rva, 5)`.
+    let code = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    let (target, chained) =
+        resolve_call_bytes(code, site, site_rva, base + expected_target_rva, name)?;
+    if chained {
+        crate::log::line(&format!(
+            "NativeFirstPerson: {name} at title+{site_rva:#x} targets {target:#x} (title+{:#x}), chaining over external hook (ref title+{expected_target_rva:#x})",
+            target.saturating_sub(base)
+        ));
+    }
+    Ok(target)
+}
+
 /// Validates every hook/patch site and global pointer before any title bytes are modified.
 ///
 /// # Safety
@@ -517,7 +568,7 @@ pub unsafe fn precheck_view_state(
     base: usize,
     image_size: usize,
     p: &NativeFirstPersonHooks,
-) -> Result<(), String> {
+) -> Result<ResolvedViewStateTargets, String> {
     log_external_camera_selector_if_present(base, image_size);
     let required_ranges = [
         (p.view_state_pre_toggle_call, 5usize),
@@ -538,15 +589,15 @@ pub unsafe fn precheck_view_state(
             return Err(format!("title+{rva:#x} ({len}B) outside readable image"));
         }
     }
-    if !call_targets(
-        base + p.view_state_pre_toggle_call,
-        base + p.view_state_pre_toggle_target,
-    ) {
-        return Err(format!(
-            "view_state_pre_toggle_call mismatch at title+{:#x}",
-            p.view_state_pre_toggle_call
-        ));
-    }
+    // SAFETY: `required_ranges` verified 5 readable bytes at `view_state_pre_toggle_call`.
+    let pre_toggle = unsafe {
+        resolve_view_state_call(
+            base,
+            p.view_state_pre_toggle_call,
+            p.view_state_pre_toggle_target,
+            "view_state_pre_toggle_call",
+        )?
+    };
     let patch_site = base + p.native_prompt_allow_patch;
     // SAFETY: `rva_in_image` verified `patch_site` is committed and readable.
     let found = unsafe { std::slice::from_raw_parts(patch_site as *const u8, PATCH_AT.len()) };
@@ -556,25 +607,29 @@ pub unsafe fn precheck_view_state(
             p.native_prompt_allow_patch
         ));
     }
-    if !call_targets(
-        base + p.register_prompt_call,
-        base + p.register_prompt_target,
-    ) {
-        return Err(format!(
-            "register_prompt_call mismatch at title+{:#x}",
-            p.register_prompt_call
-        ));
-    }
-    if !call_targets(
-        base + p.cam_postfx_start_call,
-        base + p.cam_postfx_start_target,
-    ) {
-        return Err(format!(
-            "cam_postfx_start_call mismatch at title+{:#x}",
-            p.cam_postfx_start_call
-        ));
-    }
-    Ok(())
+    // SAFETY: `required_ranges` verified 5 readable bytes at `register_prompt_call`.
+    let register_prompt = unsafe {
+        resolve_view_state_call(
+            base,
+            p.register_prompt_call,
+            p.register_prompt_target,
+            "register_prompt_call",
+        )?
+    };
+    // SAFETY: `required_ranges` verified 5 readable bytes at `cam_postfx_start_call`.
+    let cam_postfx = unsafe {
+        resolve_view_state_call(
+            base,
+            p.cam_postfx_start_call,
+            p.cam_postfx_start_target,
+            "cam_postfx_start_call",
+        )?
+    };
+    Ok(ResolvedViewStateTargets {
+        pre_toggle,
+        register_prompt,
+        cam_postfx,
+    })
 }
 
 /// Pre-allocated view-state hook thunks ready to commit atomically inside thread suspension.
@@ -604,6 +659,7 @@ impl PreparedViewState {
 pub unsafe fn prepare_view_state_patches(
     base: usize,
     p: &NativeFirstPersonHooks,
+    targets: ResolvedViewStateTargets,
 ) -> Result<PreparedViewState, String> {
     let after_stub = callhook::after_stub(view_state_pre_toggle_returned)
         .map_err(|e| format!("after_stub failed: {e}"))?;
@@ -625,7 +681,7 @@ pub unsafe fn prepare_view_state_patches(
     let pre_toggle = unsafe {
         callhook::prepare_redirect(
             base + p.view_state_pre_toggle_call,
-            base + p.view_state_pre_toggle_target,
+            targets.pre_toggle,
             view_state_pre_toggle_entered,
         )
     }
@@ -634,7 +690,7 @@ pub unsafe fn prepare_view_state_patches(
     let register_prompt = unsafe {
         callhook::prepare_redirect(
             base + p.register_prompt_call,
-            base + p.register_prompt_target,
+            targets.register_prompt,
             register_prompt_entered,
         )
     }
@@ -643,7 +699,7 @@ pub unsafe fn prepare_view_state_patches(
     let cam_postfx = unsafe {
         callhook::prepare_redirect(
             base + p.cam_postfx_start_call,
-            base + p.cam_postfx_start_target,
+            targets.cam_postfx,
             cam_postfx_start_entered,
         )
     }
@@ -1023,5 +1079,31 @@ mod tests {
         run_mock_step_full(&mut vs, &on_flag, &applied_flag, &ext_ticks, &ext_active);
         assert!(MOCK_SET_CALLS.with(|c| c.borrow().is_empty()));
         assert!(!applied_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn resolve_call_bytes_accepts_direct_and_chained_calls_and_rejects_non_call() {
+        let site = 0x1000_4000usize;
+        let expected = 0x1000_5005usize;
+        let mut direct = [0xE8, 0, 0, 0, 0];
+        direct[1..5].copy_from_slice(&0x1000i32.to_le_bytes());
+        assert_eq!(
+            resolve_call_bytes(&direct, site, 0x4000, expected, "pre_toggle"),
+            Ok((expected, false))
+        );
+
+        let mut chained = [0xE8, 0, 0, 0, 0];
+        chained[1..5].copy_from_slice(&(-0x2000i32).to_le_bytes());
+        assert_eq!(
+            resolve_call_bytes(&chained, site, 0x4000, expected, "pre_toggle"),
+            Ok((site + 5 - 0x2000, true))
+        );
+
+        let jmp = [0xE9, 0x10, 0x20, 0x30, 0x40];
+        let err = resolve_call_bytes(&jmp, site, 0x4000, expected, "pre_toggle")
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("pre_toggle mismatch at title+0x4000"));
+        assert!(err.contains("e9, 10, 20, 30, 40"));
     }
 }
