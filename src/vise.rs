@@ -115,9 +115,9 @@ fn prepare_hook_bundles(
     let prepared_vp = match unsafe {
         crate::firstperson::precheck_view_state(base, image_size, &hooks::HOOKS)
     } {
-        Ok(()) => match unsafe {
+        Ok(targets) => match unsafe {
             // SAFETY: all view-state sites were just validated by `precheck_view_state`.
-            crate::firstperson::prepare_view_state_patches(base, &hooks::HOOKS)
+            crate::firstperson::prepare_view_state_patches(base, &hooks::HOOKS, targets)
         } {
             Ok(p) => Some(p),
             Err(reason) => {
