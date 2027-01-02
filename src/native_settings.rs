@@ -225,6 +225,7 @@ pub(crate) struct NativeConfigSnapshot {
     pub third_person_vehicle_slot: u8,
     pub unlock_fov_cap: bool,
     pub check_updates: bool,
+    pub warn_outdated_vise: bool,
     pub language: Option<Lang>,
 }
 
@@ -237,6 +238,7 @@ impl NativeConfigSnapshot {
             third_person_vehicle_slot: fov_sync::third_person_vehicle_slot(),
             unlock_fov_cap: fov_sync::unlock_fov_cap_enabled(),
             check_updates: fov_sync::check_updates_enabled(),
+            warn_outdated_vise: fov_sync::warn_outdated_vise_enabled(),
             language: lang::pinned(),
         }
     }
@@ -305,6 +307,14 @@ struct FovRowPair {
 }
 
 #[derive(Clone, Copy)]
+struct OptionsTabHandles {
+    unlock_cap: u32,
+    update_alerts: u32,
+    warn_outdated_vise: u32,
+    language: u32,
+}
+
+#[derive(Clone, Copy)]
 struct NativePageHandles {
     api: SettingsPagesApi,
     page_id: u32,
@@ -314,6 +324,7 @@ struct NativePageHandles {
     third_person_vehicle: FovRowPair,
     unlock_cap_id: u32,
     update_alerts_id: u32,
+    warn_outdated_vise_id: u32,
     language_id: u32,
     synced_max_fov: u8,
 }
@@ -599,7 +610,7 @@ fn build_options_tab(
     snap: NativeConfigSnapshot,
     strings: &'static SettingsStrings,
     lang_options: &'static [*const c_char; 14],
-) -> Option<(u32, u32, u32)> {
+) -> Option<OptionsTabHandles> {
     let mut tab_options = 0u32;
     let mut sec_opts = 0u32;
     let mut sec_lang = 0u32;
@@ -645,6 +656,16 @@ fn build_options_tab(
                 1,
             ),
         )?;
+        let warn_outdated_vise_id = add_row(
+            api,
+            sec_opts,
+            &make_bool_desc(
+                strings.warn_outdated_vise_label,
+                strings.warn_outdated_vise_help,
+                i32::from(snap.warn_outdated_vise),
+                1,
+            ),
+        )?;
         if (api.section_add)(
             api.ctx,
             tab_options,
@@ -666,7 +687,12 @@ fn build_options_tab(
                 0,
             ),
         )?;
-        Some((unlock_cap_id, update_alerts_id, language_id))
+        Some(OptionsTabHandles {
+            unlock_cap: unlock_cap_id,
+            update_alerts: update_alerts_id,
+            warn_outdated_vise: warn_outdated_vise_id,
+            language: language_id,
+        })
     }
 }
 
@@ -693,20 +719,21 @@ fn build_page(
     }
     let built = build_camera_tab(&api, page_id, snap, max_fov, strings).and_then(
         |(foot, vehicle, third_person, third_person_vehicle)| {
-            build_options_tab(&api, page_id, snap, strings, lang_options).map(
-                |(unlock_cap_id, update_alerts_id, language_id)| NativePageHandles {
+            build_options_tab(&api, page_id, snap, strings, lang_options).map(|opts| {
+                NativePageHandles {
                     api,
                     page_id,
                     foot,
                     vehicle,
                     third_person,
                     third_person_vehicle,
-                    unlock_cap_id,
-                    update_alerts_id,
-                    language_id,
+                    unlock_cap_id: opts.unlock_cap,
+                    update_alerts_id: opts.update_alerts,
+                    warn_outdated_vise_id: opts.warn_outdated_vise,
+                    language_id: opts.language,
                     synced_max_fov: max_fov,
-                },
-            )
+                }
+            })
         },
     );
     if built.is_none() {
@@ -749,6 +776,11 @@ fn sync_handles_from_snapshot(h: &mut NativePageHandles, snap: NativeConfigSnaps
         }
         let _ = (h.api.row_set_int)(h.api.ctx, h.unlock_cap_id, i32::from(snap.unlock_fov_cap));
         let _ = (h.api.row_set_int)(h.api.ctx, h.update_alerts_id, i32::from(snap.check_updates));
+        let _ = (h.api.row_set_int)(
+            h.api.ctx,
+            h.warn_outdated_vise_id,
+            i32::from(snap.warn_outdated_vise),
+        );
         let _ = (h.api.row_set_int)(h.api.ctx, h.language_id, lang_to_list_index(snap.language));
     }
 }
@@ -793,57 +825,67 @@ fn poll_fov_pair(
     (next_slot, next_slot != prev_slot)
 }
 
-fn poll_rows_and_apply(h: &mut NativePageHandles) {
-    let mut snap = NativeConfigSnapshot::from_live();
+fn poll_unlock_fov_cap(h: &mut NativePageHandles, snap: &mut NativeConfigSnapshot) -> bool {
+    let Some((unlock_v, true)) = poll_row(&h.api, h.unlock_cap_id) else {
+        return false;
+    };
+    let enabled = unlock_v != 0;
+    if enabled == snap.unlock_fov_cap {
+        return false;
+    }
+    snap.unlock_fov_cap = enabled;
+    fov_sync::set_unlock_fov_cap_live(enabled);
+    let new_max = snap.max_fov();
+    // SAFETY: `h.api` and slider IDs belong to our live page.
+    unsafe {
+        for pair in [h.foot, h.vehicle, h.third_person, h.third_person_vehicle] {
+            let _ = (h.api.row_set_range)(
+                h.api.ctx,
+                pair.slider_id,
+                i32::from(FOV_MIN),
+                i32::from(new_max),
+                1,
+                0.0,
+                0.0,
+                0.0,
+            );
+        }
+    }
+    h.synced_max_fov = new_max;
     let mut fov_dirty = false;
-
-    if let Some((unlock_v, unlock_ch)) = poll_row(&h.api, h.unlock_cap_id) {
-        if unlock_ch {
-            let enabled = unlock_v != 0;
-            if enabled != snap.unlock_fov_cap {
-                snap.unlock_fov_cap = enabled;
-                fov_sync::set_unlock_fov_cap_live(enabled);
-                let new_max = snap.max_fov();
-                // SAFETY: `h.api` and slider IDs belong to our live page.
-                unsafe {
-                    for pair in [h.foot, h.vehicle, h.third_person, h.third_person_vehicle] {
-                        let _ = (h.api.row_set_range)(
-                            h.api.ctx,
-                            pair.slider_id,
-                            i32::from(FOV_MIN),
-                            i32::from(new_max),
-                            1,
-                            0.0,
-                            0.0,
-                            0.0,
-                        );
-                    }
-                }
-                h.synced_max_fov = new_max;
-                if !enabled {
-                    for slot in [
-                        &mut snap.foot_slot,
-                        &mut snap.vehicle_slot,
-                        &mut snap.third_person_slot,
-                        &mut snap.third_person_vehicle_slot,
-                    ] {
-                        if *slot > FOV_MAX {
-                            *slot = FOV_MAX;
-                            fov_dirty = true;
-                        }
-                    }
-                }
+    if !enabled {
+        for slot in [
+            &mut snap.foot_slot,
+            &mut snap.vehicle_slot,
+            &mut snap.third_person_slot,
+            &mut snap.third_person_vehicle_slot,
+        ] {
+            if *slot > FOV_MAX {
+                *slot = FOV_MAX;
+                fov_dirty = true;
             }
         }
     }
+    fov_dirty
+}
 
-    if let Some((upd_v, upd_ch)) = poll_row(&h.api, h.update_alerts_id) {
-        if upd_ch {
-            let enabled = upd_v != 0;
-            if enabled != snap.check_updates {
-                snap.check_updates = enabled;
-                fov_sync::set_check_updates_live(enabled);
-            }
+fn poll_rows_and_apply(h: &mut NativePageHandles) {
+    let mut snap = NativeConfigSnapshot::from_live();
+    let fov_dirty = poll_unlock_fov_cap(h, &mut snap);
+
+    if let Some((upd_v, true)) = poll_row(&h.api, h.update_alerts_id) {
+        let enabled = upd_v != 0;
+        if enabled != snap.check_updates {
+            snap.check_updates = enabled;
+            fov_sync::set_check_updates_live(enabled);
+        }
+    }
+
+    if let Some((warn_v, true)) = poll_row(&h.api, h.warn_outdated_vise_id) {
+        let enabled = warn_v != 0;
+        if enabled != snap.warn_outdated_vise {
+            snap.warn_outdated_vise = enabled;
+            fov_sync::set_warn_outdated_vise_live(enabled);
         }
     }
 
@@ -924,6 +966,7 @@ pub(crate) fn try_open_from_live_config() -> bool {
         h.third_person_vehicle.slider_id,
         h.unlock_cap_id,
         h.update_alerts_id,
+        h.warn_outdated_vise_id,
         h.language_id,
     ] {
         let _ = poll_row(&h.api, row_id);
