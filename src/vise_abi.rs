@@ -1,8 +1,11 @@
 //! VISE C ABI structs, constants, size-checked draw view, and low-level drawing primitives.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
+
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 use crate::button_icons::{self, IconId};
 use crate::log;
@@ -80,6 +83,7 @@ pub(crate) const BACK_RELEASE_MAX_WAIT_S: f32 = 0.65;
 pub(crate) const PAUSE_TICK_STALE_MS: u64 = 120;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct ViseStrView {
     pub(crate) data: *const u8,
     pub(crate) len: usize,
@@ -625,6 +629,120 @@ pub(crate) type ViseReturnToPauseEntryFn = unsafe extern "C" fn(*mut c_void, Vis
 
 pub(crate) type ViseTickFn = unsafe extern "C" fn(*mut c_void, f64);
 
+pub(crate) const HOST_INFO_OFF: usize = 240;
+
+#[repr(C)]
+pub(crate) struct ViseHostInfoV1 {
+    pub(crate) size: u32,
+    pub(crate) reserved: u32,
+    pub(crate) version: ViseStrView,
+    pub(crate) runner_root: ViseStrView,
+    pub(crate) game_dir: ViseStrView,
+    pub(crate) config_file: ViseStrView,
+    pub(crate) plugins_dir: ViseStrView,
+    pub(crate) scripts_dir: ViseStrView,
+    pub(crate) packages_dir: ViseStrView,
+    pub(crate) mods_dir: ViseStrView,
+    pub(crate) profiles_dir: ViseStrView,
+    pub(crate) features: *const ViseStrView,
+    pub(crate) feature_count: usize,
+}
+
+pub(crate) type ViseHostInfoFn = unsafe extern "C" fn(*mut c_void, *mut ViseHostInfoV1) -> i32;
+type ViseCoreGetHostInfoFn = unsafe extern "C" fn(*mut ViseHostInfoV1) -> i32;
+
+/// Owned snapshot of host paths and release version reported via VISE ABI 1.12 `host_info`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostInfoSnapshot {
+    pub(crate) version: Option<String>,
+    pub(crate) runner_root: Option<PathBuf>,
+    pub(crate) game_dir: Option<PathBuf>,
+    pub(crate) plugins_dir: Option<PathBuf>,
+}
+
+fn str_view_to_string(view: ViseStrView) -> Option<String> {
+    if view.data.is_null() || view.len == 0 || view.len > 4096 {
+        return None;
+    }
+    // SAFETY: `view` is a borrowed UTF-8 view filled by the VISE host for this session.
+    let bytes = unsafe { std::slice::from_raw_parts(view.data, view.len) };
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn snapshot_from_raw_host_info(raw: &ViseHostInfoV1) -> Option<HostInfoSnapshot> {
+    let min_size = std::mem::offset_of!(ViseHostInfoV1, plugins_dir) + size_of::<ViseStrView>();
+    if (raw.size as usize) < min_size {
+        return None;
+    }
+    let snap = HostInfoSnapshot {
+        version: str_view_to_string(raw.version),
+        runner_root: str_view_to_string(raw.runner_root).map(PathBuf::from),
+        game_dir: str_view_to_string(raw.game_dir).map(PathBuf::from),
+        plugins_dir: str_view_to_string(raw.plugins_dir).map(PathBuf::from),
+    };
+    if snap.version.is_none()
+        && snap.runner_root.is_none()
+        && snap.game_dir.is_none()
+        && snap.plugins_dir.is_none()
+    {
+        return None;
+    }
+    Some(snap)
+}
+
+/// Queries VISE ABI 1.12 `host->host_info()`, falling back to `vise_core_get_host_info_v1` when
+/// available on an already-loaded `vise_core.dll`.
+///
+/// # Safety
+/// If non-null, `host` must be a valid VISE host table pointer for the active session.
+pub(crate) unsafe fn query_host_info(host: *const ViseHostHeader) -> Option<HostInfoSnapshot> {
+    const VISE_CORE_W: &[u16] = &[
+        b'v' as u16,
+        b'i' as u16,
+        b's' as u16,
+        b'e' as u16,
+        b'_' as u16,
+        b'c' as u16,
+        b'o' as u16,
+        b'r' as u16,
+        b'e' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    // SAFETY: `ViseHostInfoV1` is a plain C ABI POD struct; caller sets `size` and `reserved = 0`.
+    let mut raw: ViseHostInfoV1 = unsafe { std::mem::zeroed() };
+    raw.size = size_of::<ViseHostInfoV1>() as u32;
+    if let Some(host_info_fn) = host_ptr::<Option<ViseHostInfoFn>>(host, HOST_INFO_OFF).flatten() {
+        // SAFETY: `host` is non-null (`host_ptr` checked it) and `raw` is properly initialized.
+        if unsafe { host_info_fn((*host).ctx, &raw mut raw) } == VISE_OK {
+            if let Some(snap) = snapshot_from_raw_host_info(&raw) {
+                return Some(snap);
+            }
+        }
+    }
+
+    // SAFETY: queries an already-loaded `vise_core.dll` module without loading new DLLs and
+    // invokes the documented `vise_core_get_host_info_v1` ABI 1.12 export if present.
+    unsafe {
+        let h = GetModuleHandleW(VISE_CORE_W.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let raw_fn = GetProcAddress(h, c"vise_core_get_host_info_v1".as_ptr().cast())?;
+        let get_info: ViseCoreGetHostInfoFn = std::mem::transmute(raw_fn);
+        raw = std::mem::zeroed();
+        raw.size = size_of::<ViseHostInfoV1>() as u32;
+        if get_info(&raw mut raw) == VISE_OK {
+            return snapshot_from_raw_host_info(&raw);
+        }
+    }
+    None
+}
+
 #[repr(C)]
 pub struct ViseHostHeader {
     pub(crate) size: u32,
@@ -746,5 +864,35 @@ mod tests {
         assert!(view.draw_text_px().is_none());
         assert!(view.draw_rect_gradient().is_none());
         assert!(view.create_canvas().is_none());
+    }
+
+    #[test]
+    fn vise_host_info_v1_layout_matches_abi_112() {
+        assert_eq!(HOST_INFO_OFF, 240);
+        assert_eq!(size_of::<ViseHostInfoV1>(), 168);
+        assert_eq!(std::mem::offset_of!(ViseHostInfoV1, version), 8);
+        assert_eq!(std::mem::offset_of!(ViseHostInfoV1, runner_root), 24);
+        assert_eq!(std::mem::offset_of!(ViseHostInfoV1, game_dir), 40);
+        assert_eq!(std::mem::offset_of!(ViseHostInfoV1, plugins_dir), 72);
+        assert_eq!(std::mem::offset_of!(ViseHostInfoV1, scripts_dir), 88);
+        assert_eq!(std::mem::offset_of!(ViseHostInfoV1, feature_count), 160);
+
+        // SAFETY: POD struct initialized with valid static UTF-8 views.
+        let mut raw: ViseHostInfoV1 = unsafe { std::mem::zeroed() };
+        raw.size = size_of::<ViseHostInfoV1>() as u32;
+        raw.version = static_view("1.3.0");
+        raw.runner_root = static_view(r"D:\runner");
+        raw.game_dir = static_view(r"D:\game");
+        let snap = snapshot_from_raw_host_info(&raw).expect("valid ABI 1.12 snapshot");
+        assert_eq!(snap.version.as_deref(), Some("1.3.0"));
+        assert_eq!(
+            snap.runner_root.as_deref(),
+            Some(std::path::Path::new(r"D:\runner"))
+        );
+        assert_eq!(
+            snap.game_dir.as_deref(),
+            Some(std::path::Path::new(r"D:\game"))
+        );
+        assert_eq!(snap.plugins_dir, None);
     }
 }

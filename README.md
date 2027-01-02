@@ -29,7 +29,7 @@
 
 ## Install
 
-Requires Windows 10 or 11 x64 and [VISE](https://github.com/letilav0/VISE) `v1.2.0+` recommended, or `v0.9.10+` minimum.
+Requires Windows 10 or 11 x64 and [VISE](https://github.com/letilav0/VISE) `v1.3.0+` recommended, or `v0.9.10+` minimum.
 
 1. Download `NativeFirstPerson-vX.Y.Z.zip` from [Releases](https://github.com/0xAuro/NativeFirstPerson/releases).
 2. Extract `NativeFirstPerson.asi` and `NativeFirstPerson.ini` into your `plugins/` folder.

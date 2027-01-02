@@ -890,6 +890,8 @@ pub unsafe extern "C" fn vise_plugin_init(
         return VISE_ERR_INVALID_ARG;
     };
 
+    // SAFETY: `host` is a valid VISE host table pointer for this init call.
+    crate::set_host_info(unsafe { crate::vise_abi::query_host_info(host) });
     crate::ensure_runtime_init();
 
     let lock = SESSION.get_or_init(|| Mutex::new(None));
@@ -1099,6 +1101,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
     crate::sony_hid::stop();
     crate::game_input::stop(true);
     update_check::shutdown();
+    crate::set_host_info(None);
     clear_toast_state_on_shutdown(&TOAST_STATE);
     clear_toast_state_on_shutdown(&VISE_TOAST_STATE);
     clear_toast_state_on_shutdown(&FEATURE_TOAST_STATE);
