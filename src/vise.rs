@@ -318,14 +318,15 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
     }
     {
         let mut st = PAUSE_PAGE.lock().unwrap_or_else(PoisonError::into_inner);
-        st.open_with(
-            fov_sync::on_foot_slot(),
-            fov_sync::in_vehicle_slot(),
-            fov_sync::third_person_slot(),
-            fov_sync::third_person_vehicle_slot(),
-            fov_sync::unlock_fov_cap_enabled(),
-            fov_sync::check_updates_enabled(),
-        );
+        st.open_with(pause_menu::PauseOpenValues {
+            foot_slot: fov_sync::on_foot_slot(),
+            vehicle_slot: fov_sync::in_vehicle_slot(),
+            third_person_slot: fov_sync::third_person_slot(),
+            third_person_vehicle_slot: fov_sync::third_person_vehicle_slot(),
+            unlock_fov_cap: fov_sync::unlock_fov_cap_enabled(),
+            check_updates: fov_sync::check_updates_enabled(),
+            warn_outdated_vise: fov_sync::warn_outdated_vise_enabled(),
+        });
     }
     pause_menu::capture_open_focus();
     PAD_POLLER

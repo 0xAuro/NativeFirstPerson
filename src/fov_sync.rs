@@ -378,6 +378,13 @@ pub fn set_check_updates_live(enabled: bool) {
     schedule_ini_flush();
 }
 
+/// Updates `warn_outdated_vise` in memory immediately and schedules a debounced INI disk write.
+pub fn set_warn_outdated_vise_live(enabled: bool) {
+    WARN_OUTDATED_VISE.store(enabled, Ordering::Relaxed);
+    CONFIG_GEN.fetch_add(1, Ordering::Release);
+    schedule_ini_flush();
+}
+
 /// Updates pinned `language` (`None` = `auto`) in memory immediately and schedules a debounced INI write.
 pub fn set_language_live(pinned: Option<Lang>) {
     lang::set_pinned(pinned);
@@ -1820,6 +1827,37 @@ mod tests {
         std::fs::write(&ini, "fov_on_foot = 90\nlanguage = auto\n").unwrap();
         assert!(load_native_ini(&ini));
         assert_eq!(lang::pinned(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warn_outdated_vise_live_updates_atomic_and_persists_to_ini() {
+        let _g = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = temp_dir("warn_vise_live");
+        let ini = dir.join("NativeFirstPerson.ini");
+        std::fs::write(
+            &ini,
+            "fov_on_foot = 95\ncheck_updates = true\nwarn_outdated_vise = true\n",
+        )
+        .unwrap();
+        assert!(load_native_ini(&ini));
+        assert!(warn_outdated_vise_enabled());
+
+        let gen_before = CONFIG_GEN.load(Ordering::Acquire);
+        set_warn_outdated_vise_live(false);
+        assert!(!warn_outdated_vise_enabled());
+        assert!(CONFIG_GEN.load(Ordering::Acquire) > gen_before);
+
+        write_ini(&ini, 95, 0, 0, 0);
+        let rewritten = std::fs::read_to_string(&ini).unwrap();
+        assert!(rewritten.contains("warn_outdated_vise = false"));
+        assert!(rewritten.contains("check_updates = true"));
+
+        set_warn_outdated_vise_live(true);
+        assert!(warn_outdated_vise_enabled());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

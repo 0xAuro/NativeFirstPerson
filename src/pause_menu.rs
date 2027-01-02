@@ -17,11 +17,12 @@ pub enum MenuRow {
     ThirdPersonVehicleFov = 3,
     UnlockFovCap = 4,
     UpdateAlerts = 5,
-    ResetDefaults = 6,
+    WarnOutdatedVise = 6,
+    ResetDefaults = 7,
 }
 
 impl MenuRow {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 
     pub fn from_index(idx: usize) -> Self {
         match idx % Self::COUNT {
@@ -31,6 +32,7 @@ impl MenuRow {
             3 => Self::ThirdPersonVehicleFov,
             4 => Self::UnlockFovCap,
             5 => Self::UpdateAlerts,
+            6 => Self::WarnOutdatedVise,
             _ => Self::ResetDefaults,
         }
     }
@@ -60,10 +62,23 @@ pub struct PausePageState {
     pub third_person_vehicle_slot: u8,
     pub unlock_fov_cap: bool,
     pub check_updates: bool,
+    pub warn_outdated_vise: bool,
     pub dirty_fov: bool,
     pub dirty_unlock_cap: bool,
     pub dirty_updates: bool,
+    pub dirty_warn_vise: bool,
     pub close_requested: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseOpenValues {
+    pub foot_slot: u8,
+    pub vehicle_slot: u8,
+    pub third_person_slot: u8,
+    pub third_person_vehicle_slot: u8,
+    pub unlock_fov_cap: bool,
+    pub check_updates: bool,
+    pub warn_outdated_vise: bool,
 }
 
 impl PausePageState {
@@ -77,33 +92,29 @@ impl PausePageState {
             third_person_vehicle_slot: 0,
             unlock_fov_cap: false,
             check_updates: true,
+            warn_outdated_vise: true,
             dirty_fov: false,
             dirty_unlock_cap: false,
             dirty_updates: false,
+            dirty_warn_vise: false,
             close_requested: false,
         }
     }
 
-    pub fn open_with(
-        &mut self,
-        foot_slot: u8,
-        vehicle_slot: u8,
-        third_person_slot: u8,
-        third_person_vehicle_slot: u8,
-        unlock_fov_cap: bool,
-        check_updates: bool,
-    ) {
+    pub fn open_with(&mut self, values: PauseOpenValues) {
         self.open = true;
         self.selected = 0;
-        self.foot_slot = foot_slot;
-        self.vehicle_slot = vehicle_slot;
-        self.third_person_slot = third_person_slot;
-        self.third_person_vehicle_slot = third_person_vehicle_slot;
-        self.unlock_fov_cap = unlock_fov_cap;
-        self.check_updates = check_updates;
+        self.foot_slot = values.foot_slot;
+        self.vehicle_slot = values.vehicle_slot;
+        self.third_person_slot = values.third_person_slot;
+        self.third_person_vehicle_slot = values.third_person_vehicle_slot;
+        self.unlock_fov_cap = values.unlock_fov_cap;
+        self.check_updates = values.check_updates;
+        self.warn_outdated_vise = values.warn_outdated_vise;
         self.dirty_fov = false;
         self.dirty_unlock_cap = false;
         self.dirty_updates = false;
+        self.dirty_warn_vise = false;
         self.close_requested = false;
     }
 
@@ -200,6 +211,10 @@ impl PausePageState {
                         self.check_updates = !self.check_updates;
                         self.dirty_updates = true;
                     }
+                    MenuRow::WarnOutdatedVise => {
+                        self.warn_outdated_vise = !self.warn_outdated_vise;
+                        self.dirty_warn_vise = true;
+                    }
                     MenuRow::ResetDefaults => {}
                 }
             }
@@ -208,6 +223,10 @@ impl PausePageState {
                 MenuRow::UpdateAlerts => {
                     self.check_updates = !self.check_updates;
                     self.dirty_updates = true;
+                }
+                MenuRow::WarnOutdatedVise => {
+                    self.warn_outdated_vise = !self.warn_outdated_vise;
+                    self.dirty_warn_vise = true;
                 }
                 MenuRow::ResetDefaults => {
                     if self.foot_slot != 0
@@ -250,6 +269,10 @@ impl PausePageState {
         if self.dirty_updates {
             fov_sync::set_check_updates_live(self.check_updates);
             self.dirty_updates = false;
+        }
+        if self.dirty_warn_vise {
+            fov_sync::set_warn_outdated_vise_live(self.warn_outdated_vise);
+            self.dirty_warn_vise = false;
         }
     }
 }
@@ -1493,7 +1516,15 @@ mod tests {
     #[test]
     fn pause_page_navigation_adjust_and_reset() {
         let mut st = PausePageState::new();
-        st.open_with(90, 100, 0, 0, false, true);
+        st.open_with(PauseOpenValues {
+            foot_slot: 90,
+            vehicle_slot: 100,
+            third_person_slot: 0,
+            third_person_vehicle_slot: 0,
+            unlock_fov_cap: false,
+            check_updates: true,
+            warn_outdated_vise: true,
+        });
         assert_eq!(st.selected_row(), MenuRow::OnFootFov);
 
         st.apply(MenuAction::Right(5));
@@ -1526,12 +1557,26 @@ mod tests {
         st.apply(MenuAction::Accept);
         assert!(!st.check_updates);
         assert!(st.dirty_updates);
+
+        st.apply(MenuAction::Down);
+        assert_eq!(st.selected_row(), MenuRow::WarnOutdatedVise);
+        st.apply(MenuAction::Accept);
+        assert!(!st.warn_outdated_vise);
+        assert!(st.dirty_warn_vise);
     }
 
     #[test]
     fn pause_page_reset_and_back_actions() {
         let mut st = PausePageState::new();
-        st.open_with(95, 90, 75, 80, false, true);
+        st.open_with(PauseOpenValues {
+            foot_slot: 95,
+            vehicle_slot: 90,
+            third_person_slot: 75,
+            third_person_vehicle_slot: 80,
+            unlock_fov_cap: false,
+            check_updates: true,
+            warn_outdated_vise: true,
+        });
         st.selected = MenuRow::ResetDefaults as usize;
         st.apply(MenuAction::Accept);
         assert_eq!(
@@ -1593,7 +1638,15 @@ mod tests {
     #[test]
     fn pause_page_clamps_bounds_and_keeps_unrelated_settings_isolated() {
         let mut st = PausePageState::new();
-        st.open_with(FOV_MAX, FOV_MIN, 0, 0, false, true);
+        st.open_with(PauseOpenValues {
+            foot_slot: FOV_MAX,
+            vehicle_slot: FOV_MIN,
+            third_person_slot: 0,
+            third_person_vehicle_slot: 0,
+            unlock_fov_cap: false,
+            check_updates: true,
+            warn_outdated_vise: true,
+        });
 
         // Stepping past max clamps at FOV_MAX without affecting other rows.
         st.apply(MenuAction::Right(5));
@@ -1621,12 +1674,20 @@ mod tests {
         assert!(!st.unlock_fov_cap);
         assert_eq!(st.foot_slot, FOV_MAX);
 
-        // Toggling UpdateAlerts does not alter any FOV slot; ResetDefaults preserves check_updates.
+        // Toggling UpdateAlerts / WarnOutdatedVise does not alter any FOV slot;
+        // ResetDefaults preserves both alert toggles.
         st.selected = MenuRow::UpdateAlerts as usize;
         st.apply(MenuAction::Accept);
+        st.selected = MenuRow::WarnOutdatedVise as usize;
+        st.apply(MenuAction::Accept);
         assert_eq!(
-            (st.check_updates, st.foot_slot, st.vehicle_slot),
-            (false, FOV_MAX, 0)
+            (
+                st.check_updates,
+                st.warn_outdated_vise,
+                st.foot_slot,
+                st.vehicle_slot,
+            ),
+            (false, false, FOV_MAX, 0)
         );
         st.selected = MenuRow::ResetDefaults as usize;
         st.apply(MenuAction::Accept);
@@ -1637,8 +1698,9 @@ mod tests {
                 st.third_person_slot,
                 st.third_person_vehicle_slot,
                 st.check_updates,
+                st.warn_outdated_vise,
             ),
-            (0, 0, 0, 0, false)
+            (0, 0, 0, 0, false, false)
         );
     }
 

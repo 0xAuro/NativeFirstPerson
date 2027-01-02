@@ -930,7 +930,7 @@ impl PausePageLayout {
     }
 
     /// Row Y offset relative to `list_top` for the two sections:
-    /// FIELD OF VIEW (`0..=3`) and GENERAL (`4..=6`).
+    /// FIELD OF VIEW (`0..=3`) and GENERAL (`4..=7`).
     fn row_y_rel(&self, idx: usize) -> f32 {
         if idx < 4 {
             self.header_h + (idx as f32) * self.row_h
@@ -1019,7 +1019,10 @@ fn handle_pause_mouse_input(
                         apply_fov_slider_drag(st, idx, mx, layout);
                     }
                 }
-                MenuRow::UnlockFovCap | MenuRow::UpdateAlerts | MenuRow::ResetDefaults => {
+                MenuRow::UnlockFovCap
+                | MenuRow::UpdateAlerts
+                | MenuRow::WarnOutdatedVise
+                | MenuRow::ResetDefaults => {
                     st.apply(MenuAction::Accept);
                 }
             }
@@ -1637,6 +1640,7 @@ unsafe fn draw_pause_rows(
         "Third-Person Vehicle FOV",
         "Unlock Upper FOV Cap",
         "Startup Update Alerts",
+        "Warn Outdated VISE",
         "Reset FOV to Default",
     ];
     let s = layout.s;
@@ -1716,6 +1720,16 @@ unsafe fn draw_pause_rows(
                         Rgba(label_rgba.0, label_rgba.1, label_rgba.2, label_rgba.3),
                     );
                 }
+                MenuRow::WarnOutdatedVise => {
+                    draw_pause_toggle_row(
+                        d,
+                        st.warn_outdated_vise,
+                        ry,
+                        layout,
+                        selected,
+                        Rgba(label_rgba.0, label_rgba.1, label_rgba.2, label_rgba.3),
+                    );
+                }
                 MenuRow::ResetDefaults => {
                     draw_pause_reset_row(d, ry, layout, selected, label_rgba, alpha, input);
                 }
@@ -1774,6 +1788,11 @@ fn pause_row_description(
             "STARTUP UPDATE ALERTS",
             "Shows a brief notification on startup when a newer release is available.",
             "Toggle Off to silence update checks on launch. Saves to NativeFirstPerson.ini.",
+        ),
+        MenuRow::WarnOutdatedVise => (
+            "WARN OUTDATED VISE",
+            "Shows a startup warning if the installed VISE version is below this release's minimum or recommended version.",
+            "Toggle Off to silence outdated VISE notices on launch. Saves to NativeFirstPerson.ini.",
         ),
         MenuRow::ResetDefaults => (
             "RESET FOV TO DEFAULT",
