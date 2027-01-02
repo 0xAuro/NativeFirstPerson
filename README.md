@@ -27,6 +27,10 @@
 
 </div>
 
+<p align="center">
+  <strong>English</strong> | <a href="docs/i18n/README.fr.md">Français</a> | <a href="docs/i18n/README.de.md">Deutsch</a> | <a href="docs/i18n/README.it.md">Italiano</a> | <a href="docs/i18n/README.es.md">Español</a> | <a href="docs/i18n/README.pt.md">Português</a> | <a href="docs/i18n/README.pl.md">Polski</a> | <a href="docs/i18n/README.ru.md">Русский</a> | <a href="docs/i18n/README.ko.md">한국어</a> | <a href="docs/i18n/README.ja.md">日本語</a> | <a href="docs/i18n/README.zh.md">简体中文</a> | <a href="docs/i18n/README.zh-tw.md">繁體中文</a> | <a href="docs/i18n/README.tr.md">Türkçe</a>
+</p>
+
 ## Install
 
 Requires Windows 10 or 11 x64 and [VISE](https://github.com/letilav0/VISE) `v1.2.0+` recommended, or `v0.9.10+` minimum.
