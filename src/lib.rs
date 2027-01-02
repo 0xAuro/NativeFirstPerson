@@ -26,10 +26,22 @@ mod vise;
 mod vise_abi;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Once;
+use std::sync::{Mutex, Once, PoisonError};
 
 pub(crate) static INSTALLED: AtomicBool = AtomicBool::new(false);
 static MODULE: AtomicUsize = AtomicUsize::new(0);
+static HOST_INFO: Mutex<Option<vise_abi::HostInfoSnapshot>> = Mutex::new(None);
+
+pub(crate) fn set_host_info(info: Option<vise_abi::HostInfoSnapshot>) {
+    *HOST_INFO.lock().unwrap_or_else(PoisonError::into_inner) = info;
+}
+
+pub(crate) fn host_info_snapshot() -> Option<vise_abi::HostInfoSnapshot> {
+    HOST_INFO
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
 
 pub(crate) fn module_file_path(module: usize) -> Option<std::path::PathBuf> {
     use std::ffi::OsString;

@@ -1,11 +1,13 @@
 //! Lightweight background update check via GitHub Releases redirect (`HEAD /releases/latest`).
 
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -36,7 +38,7 @@ const REQUESTERS_CACHE_TTL: Duration = Duration::from_secs(1);
 /// Compiled-in fallback minimum VISE version (overridden live by `vise-compat.json` when online).
 pub const MIN_VISE_VERSION: &str = "0.9.10";
 /// Compiled-in fallback recommended VISE version (overridden live by `vise-compat.json` when online).
-pub const RECOMMENDED_VISE_VERSION: &str = "1.2.0";
+pub const RECOMMENDED_VISE_VERSION: &str = "1.3.0";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateNotice {
@@ -394,13 +396,33 @@ pub(crate) fn extract_json_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn vise_manifest_candidates(plugin_dir: Option<&Path>) -> Vec<std::path::PathBuf> {
+fn loaded_vise_core_dir() -> Option<PathBuf> {
+    let name = wide_nul("vise_core.dll");
+    // SAFETY: `name` is NUL-terminated UTF-16 and `GetModuleHandleW` does not alter refcounts.
+    let h = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if h.is_null() {
+        return None;
+    }
+    crate::module_file_path(h as usize).and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+fn vise_manifest_candidates(
+    plugin_dir: Option<&Path>,
+    runner_root: Option<&Path>,
+    vise_core_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut push_unique = |p: std::path::PathBuf| {
+    let mut push_unique = |p: PathBuf| {
         if !out.contains(&p) {
             out.push(p);
         }
     };
+    if let Some(root) = runner_root {
+        if !root.as_os_str().is_empty() {
+            push_unique(root.join("vise-bundle.json"));
+        }
+    }
     if let Some(dir) = plugin_dir {
         for ancestor in dir.ancestors().take(4) {
             if !ancestor.as_os_str().is_empty() {
@@ -408,12 +430,48 @@ fn vise_manifest_candidates(plugin_dir: Option<&Path>) -> Vec<std::path::PathBuf
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
+    if let Some(core_dir) = vise_core_dir {
+        if !core_dir.as_os_str().is_empty() {
+            push_unique(core_dir.join("vise-bundle.json"));
+        }
+    }
+    if let Some(parent) = exe_path.and_then(Path::parent) {
+        if !parent.as_os_str().is_empty() {
             push_unique(parent.join("vise-bundle.json"));
         }
     }
     out
+}
+
+fn resolve_installed_vise_version(
+    plugin_dir: Option<&Path>,
+    host_info: Option<&crate::vise_abi::HostInfoSnapshot>,
+) -> Option<String> {
+    if let Some(ver) = host_info
+        .and_then(|info| info.version.as_deref())
+        .filter(|v| parse_semver(v).is_some())
+    {
+        return Some(ver.to_string());
+    }
+    let runner_root = host_info.and_then(|info| info.runner_root.as_deref());
+    let core_dir = loaded_vise_core_dir();
+    let exe = std::env::current_exe().ok();
+    let Some((path, json)) =
+        vise_manifest_candidates(plugin_dir, runner_root, core_dir.as_deref(), exe.as_deref())
+            .into_iter()
+            .find_map(|p| crate::read_bounded_utf8(&p, MAX_MANIFEST_BYTES).map(|text| (p, text)))
+    else {
+        log::line("NativeFirstPerson: vise-bundle.json not found; skipping VISE version check");
+        return None;
+    };
+    let installed = extract_json_string(&json, "version");
+    if installed.is_none() {
+        log::line(&format!(
+            "NativeFirstPerson: could not read version from {}",
+            path.display()
+        ));
+    }
+    installed
 }
 
 const VISE_REQ_EVENTS: &[(&str, &str)] = &[
@@ -672,25 +730,16 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
     Some(parse_vise_compat_json(text))
 }
 
-/// Checks the installed `vise-bundle.json` version against remote `vise-compat.json`
-/// (with compiled-in fallback when offline) and queues a warning if outdated.
+/// Checks the installed VISE version (preferring ABI 1.12 `host_info`, falling back to
+/// `vise-bundle.json`) against remote `vise-compat.json` (with compiled-in fallback when offline)
+/// and queues a warning if outdated.
 pub fn check_vise_version(plugin_dir: Option<&Path>) {
     if !crate::fov_sync::warn_outdated_vise_enabled() {
         log::line("NativeFirstPerson: VISE version warning disabled (warn_outdated_vise = false)");
         return;
     }
-    let Some((path, json)) = vise_manifest_candidates(plugin_dir)
-        .into_iter()
-        .find_map(|p| crate::read_bounded_utf8(&p, MAX_MANIFEST_BYTES).map(|text| (p, text)))
-    else {
-        log::line("NativeFirstPerson: vise-bundle.json not found; skipping VISE version check");
-        return;
-    };
-    let Some(installed) = extract_json_string(&json, "version") else {
-        log::line(&format!(
-            "NativeFirstPerson: could not read version from {}",
-            path.display()
-        ));
+    let host_info = crate::host_info_snapshot();
+    let Some(installed) = resolve_installed_vise_version(plugin_dir, host_info.as_ref()) else {
         return;
     };
 
@@ -996,16 +1045,34 @@ mod tests {
     }
 
     #[test]
-    fn manifest_candidates_walk_nested_vise_1_package_ancestors() {
+    fn manifest_candidates_prioritize_runner_root_and_core_dir() {
         let nested = Path::new(r"C:\game\plugins\NativeFirstPerson");
-        let cands = vise_manifest_candidates(Some(nested));
-        assert!(cands.contains(&std::path::PathBuf::from(
+        let runner = Path::new(r"D:\runner");
+        let core = Path::new(r"E:\vise_core");
+        let exe = Path::new(r"F:\bin\host.exe");
+        let cands = vise_manifest_candidates(Some(nested), Some(runner), Some(core), Some(exe));
+        assert_eq!(cands[0], PathBuf::from(r"D:\runner\vise-bundle.json"));
+        assert!(cands.contains(&PathBuf::from(
             r"C:\game\plugins\NativeFirstPerson\vise-bundle.json"
         )));
-        assert!(cands.contains(&std::path::PathBuf::from(
-            r"C:\game\plugins\vise-bundle.json"
-        )));
-        assert!(cands.contains(&std::path::PathBuf::from(r"C:\game\vise-bundle.json")));
+        assert!(cands.contains(&PathBuf::from(r"C:\game\plugins\vise-bundle.json")));
+        assert!(cands.contains(&PathBuf::from(r"C:\game\vise-bundle.json")));
+        assert!(cands.contains(&PathBuf::from(r"E:\vise_core\vise-bundle.json")));
+        assert!(cands.contains(&PathBuf::from(r"F:\bin\vise-bundle.json")));
+    }
+
+    #[test]
+    fn resolve_installed_vise_version_prefers_host_info_semver() {
+        let snap = crate::vise_abi::HostInfoSnapshot {
+            version: Some("1.3.0".to_string()),
+            runner_root: None,
+            game_dir: None,
+            plugins_dir: None,
+        };
+        assert_eq!(
+            resolve_installed_vise_version(None, Some(&snap)).as_deref(),
+            Some("1.3.0")
+        );
     }
 
     #[test]

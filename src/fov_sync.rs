@@ -1119,6 +1119,18 @@ fn resolve_settings_ini() -> Option<PathBuf> {
             }
         }
     }
+    if let Some(info) = crate::host_info_snapshot() {
+        if let Some(root) = info.runner_root.as_deref() {
+            if let Some(p) = search_ancestors_for_settings(root, 4) {
+                return Some(p);
+            }
+        }
+        if let Some(game) = info.game_dir.as_deref() {
+            if let Some(p) = search_ancestors_for_settings(game, 3) {
+                return Some(p);
+            }
+        }
+    }
     if let Some(mod_dir) = crate::module_dir() {
         if let Some(p) = search_ancestors_for_settings(&mod_dir, 5) {
             return Some(p);
