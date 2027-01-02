@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2](https://github.com/0xAuro/NativeFirstPerson/compare/v0.7.1...v0.7.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* add the missing Warn Outdated VISE toggle to the in-game settings menu across all 13 languages ([215e7e0](https://github.com/0xAuro/NativeFirstPerson/commit/215e7e02d6a7b260367a06dfff6680066c5931b819f157165644ddd9c743da8b))
+* compatibility patch for newer runners, Wine/macOS, and VISE v1.3.0 (improves startup reliability and separated-folder config and version detection) ([d2c92d8](https://github.com/0xAuro/NativeFirstPerson/commit/d2c92d808c50e0b769adc2b7f27892f68429255c1c0860f89cef46b801c555e9))
+* translate the in-game settings menu into all 13 game languages with automatic language detection and a manual Language selector in the Options tab ([68b5e38](https://github.com/0xAuro/NativeFirstPerson/commit/68b5e381ff021d810accdbe7c9b63b6237234271c36d115c40399409403efdb4))
+
 ## [0.7.1](https://github.com/0xAuro/NativeFirstPerson/compare/v0.7.0...v0.7.1) (2026-12-31)
 
 
