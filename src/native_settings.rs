@@ -14,10 +14,13 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use crate::fov_sync::{
     self, DEFAULT_IN_VEHICLE, DEFAULT_ON_FOOT, FOV_MAX, FOV_MAX_UNLOCKED, FOV_MIN,
 };
+use crate::lang::{self, Lang};
+use crate::settings_lang::{self, SettingsStrings};
 use crate::vise_abi::VISE_OK;
 
 const VISE_SETTINGS_ROW_BOOL: u32 = 0;
 const VISE_SETTINGS_ROW_INT: u32 = 1;
+const VISE_SETTINGS_ROW_LIST: u32 = 3;
 
 const GAMEUI_OFF_SIZE: usize = 0;
 const GAMEUI_OFF_CTX: usize = 16;
@@ -173,6 +176,46 @@ fn read_opt_fn<T: Copy>(buf: &[u8], off: usize) -> Option<T> {
     unsafe { slice.as_ptr().cast::<Option<T>>().read_unaligned() }
 }
 
+/// Pure: maps an optional pinned language to its `language_options` index (`0` = Auto).
+pub(crate) const fn lang_to_list_index(lang: Option<Lang>) -> i32 {
+    match lang {
+        None => 0,
+        Some(Lang::En) => 1,
+        Some(Lang::Fr) => 2,
+        Some(Lang::De) => 3,
+        Some(Lang::It) => 4,
+        Some(Lang::Es) => 5,
+        Some(Lang::Pt) => 6,
+        Some(Lang::Pl) => 7,
+        Some(Lang::Ru) => 8,
+        Some(Lang::Ko) => 9,
+        Some(Lang::Ja) => 10,
+        Some(Lang::Zh) => 11,
+        Some(Lang::ZhTw) => 12,
+        Some(Lang::Tr) => 13,
+    }
+}
+
+/// Pure: maps a `language_options` index back to an optional pinned language (`0` = Auto).
+pub(crate) const fn list_index_to_lang(idx: i32) -> Option<Lang> {
+    match idx {
+        1 => Some(Lang::En),
+        2 => Some(Lang::Fr),
+        3 => Some(Lang::De),
+        4 => Some(Lang::It),
+        5 => Some(Lang::Es),
+        6 => Some(Lang::Pt),
+        7 => Some(Lang::Pl),
+        8 => Some(Lang::Ru),
+        9 => Some(Lang::Ko),
+        10 => Some(Lang::Ja),
+        11 => Some(Lang::Zh),
+        12 => Some(Lang::ZhTw),
+        13 => Some(Lang::Tr),
+        _ => None,
+    }
+}
+
 /// Pure representation of the 4 FOV camera modes plus options for unit-tested reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NativeConfigSnapshot {
@@ -182,6 +225,7 @@ pub(crate) struct NativeConfigSnapshot {
     pub third_person_vehicle_slot: u8,
     pub unlock_fov_cap: bool,
     pub check_updates: bool,
+    pub language: Option<Lang>,
 }
 
 impl NativeConfigSnapshot {
@@ -193,6 +237,7 @@ impl NativeConfigSnapshot {
             third_person_vehicle_slot: fov_sync::third_person_vehicle_slot(),
             unlock_fov_cap: fov_sync::unlock_fov_cap_enabled(),
             check_updates: fov_sync::check_updates_enabled(),
+            language: lang::pinned(),
         }
     }
 
@@ -269,17 +314,41 @@ struct NativePageHandles {
     third_person_vehicle: FovRowPair,
     unlock_cap_id: u32,
     update_alerts_id: u32,
+    language_id: u32,
     synced_max_fov: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageAction {
+    Reuse,
+    BuildFresh,
+    Rebuild,
+}
+
+const fn plan_page_action(
+    has_handles: bool,
+    built_lang: Option<Lang>,
+    target_lang: Lang,
+) -> PageAction {
+    if !has_handles {
+        return PageAction::BuildFresh;
+    }
+    match built_lang {
+        Some(built) if built as u8 == target_lang as u8 => PageAction::Reuse,
+        _ => PageAction::Rebuild,
+    }
 }
 
 struct ControllerState {
     handles: Option<NativePageHandles>,
+    built_lang: Option<Lang>,
     opened_at: Option<Instant>,
     seen_open: bool,
 }
 
 static CONTROLLER: Mutex<ControllerState> = Mutex::new(ControllerState {
     handles: None,
+    built_lang: None,
     opened_at: None,
     seen_open: false,
 });
@@ -336,6 +405,34 @@ fn make_int_desc(
         float_default: 0.0,
         options: std::ptr::null(),
         option_count: 0,
+        flags: 0,
+    }
+}
+
+fn make_list_desc(
+    label: &'static CStr,
+    help: &'static CStr,
+    options: &'static [*const c_char],
+    initial: i32,
+    default: i32,
+) -> ViseGameUiSettingsRowDesc {
+    ViseGameUiSettingsRowDesc {
+        size: size_of::<ViseGameUiSettingsRowDesc>() as u32,
+        kind: VISE_SETTINGS_ROW_LIST,
+        label: label.as_ptr(),
+        help: help.as_ptr(),
+        int_value: initial,
+        int_min: 0,
+        int_max: options.len().saturating_sub(1) as i32,
+        int_step: 1,
+        int_default: default,
+        float_value: 0.0,
+        float_min: 0.0,
+        float_max: 0.0,
+        float_step: 0.0,
+        float_default: 0.0,
+        options: options.as_ptr(),
+        option_count: options.len() as u32,
         flags: 0,
     }
 }
@@ -403,13 +500,19 @@ fn build_camera_tab(
     page_id: u32,
     snap: NativeConfigSnapshot,
     max_fov: u8,
+    strings: &'static SettingsStrings,
 ) -> Option<(FovRowPair, FovRowPair, FovRowPair, FovRowPair)> {
     let mut tab_camera = 0u32;
     let mut sec_first_person = 0u32;
     let mut sec_third_person = 0u32;
     // SAFETY: `api` and `page_id` are valid; all labels/help strings are `'static` CStrs.
     unsafe {
-        if (api.tab_add)(api.ctx, page_id, c"Camera".as_ptr(), &raw mut tab_camera) != VISE_OK
+        if (api.tab_add)(
+            api.ctx,
+            page_id,
+            strings.tab_camera.as_ptr(),
+            &raw mut tab_camera,
+        ) != VISE_OK
             || tab_camera == 0
         {
             return None;
@@ -417,7 +520,7 @@ fn build_camera_tab(
         if (api.section_add)(
             api.ctx,
             tab_camera,
-            c"First-Person FOV".as_ptr(),
+            strings.section_first_person_fov.as_ptr(),
             &raw mut sec_first_person,
         ) != VISE_OK
             || sec_first_person == 0
@@ -428,10 +531,10 @@ fn build_camera_tab(
             api,
             sec_first_person,
             FovPairSpec {
-                custom_label: c"Custom On-Foot FOV",
-                custom_help: c"Override the horizontal field of view while walking or sprinting in first-person. Off uses the default 90 degrees.",
-                slider_label: c"On-Foot FOV",
-                slider_help: c"Horizontal field of view in degrees while on foot in first-person. Moving this slider enables Custom On-Foot FOV automatically.",
+                custom_label: strings.custom_on_foot_label,
+                custom_help: strings.custom_on_foot_help,
+                slider_label: strings.on_foot_fov_label,
+                slider_help: strings.on_foot_fov_help,
                 slot: snap.foot_slot,
                 default_deg: DEFAULT_ON_FOOT,
                 max_fov,
@@ -441,10 +544,10 @@ fn build_camera_tab(
             api,
             sec_first_person,
             FovPairSpec {
-                custom_label: c"Custom In-Vehicle FOV",
-                custom_help: c"Override the horizontal field of view while driving or riding in first-person. Off uses the default 90 degrees.",
-                slider_label: c"In-Vehicle FOV",
-                slider_help: c"Horizontal field of view in degrees while inside a vehicle in first-person. Moving this slider enables Custom In-Vehicle FOV automatically.",
+                custom_label: strings.custom_in_vehicle_label,
+                custom_help: strings.custom_in_vehicle_help,
+                slider_label: strings.in_vehicle_fov_label,
+                slider_help: strings.in_vehicle_fov_help,
                 slot: snap.vehicle_slot,
                 default_deg: DEFAULT_IN_VEHICLE,
                 max_fov,
@@ -453,7 +556,7 @@ fn build_camera_tab(
         if (api.section_add)(
             api.ctx,
             tab_camera,
-            c"Third-Person FOV".as_ptr(),
+            strings.section_third_person_fov.as_ptr(),
             &raw mut sec_third_person,
         ) != VISE_OK
             || sec_third_person == 0
@@ -464,10 +567,10 @@ fn build_camera_tab(
             api,
             sec_third_person,
             FovPairSpec {
-                custom_label: c"Custom Third-Person FOV",
-                custom_help: c"Override the horizontal field of view while on foot in third-person. Off keeps the default game camera.",
-                slider_label: c"Third-Person FOV",
-                slider_help: c"Horizontal field of view in degrees while on foot in third-person. Moving this slider enables Custom Third-Person FOV automatically.",
+                custom_label: strings.custom_third_person_label,
+                custom_help: strings.custom_third_person_help,
+                slider_label: strings.third_person_fov_label,
+                slider_help: strings.third_person_fov_help,
                 slot: snap.third_person_slot,
                 default_deg: DEFAULT_ON_FOOT,
                 max_fov,
@@ -477,10 +580,10 @@ fn build_camera_tab(
             api,
             sec_third_person,
             FovPairSpec {
-                custom_label: c"Custom Vehicle Third-Person FOV",
-                custom_help: c"Use an independent horizontal field of view while driving in third-person. Off inherits Third-Person FOV.",
-                slider_label: c"Vehicle Third-Person FOV",
-                slider_help: c"Horizontal field of view in degrees while driving in third-person. Moving this slider enables Custom Vehicle Third-Person FOV automatically.",
+                custom_label: strings.custom_third_person_vehicle_label,
+                custom_help: strings.custom_third_person_vehicle_help,
+                slider_label: strings.third_person_vehicle_fov_label,
+                slider_help: strings.third_person_vehicle_fov_help,
                 slot: snap.third_person_vehicle_slot,
                 default_deg: DEFAULT_IN_VEHICLE,
                 max_fov,
@@ -494,12 +597,20 @@ fn build_options_tab(
     api: &SettingsPagesApi,
     page_id: u32,
     snap: NativeConfigSnapshot,
-) -> Option<(u32, u32)> {
+    strings: &'static SettingsStrings,
+    lang_options: &'static [*const c_char; 14],
+) -> Option<(u32, u32, u32)> {
     let mut tab_options = 0u32;
     let mut sec_opts = 0u32;
-    // SAFETY: `api` and `page_id` are valid; all labels/help strings are `'static` CStrs.
+    let mut sec_lang = 0u32;
+    // SAFETY: `api` and `page_id` are valid; all labels/help/option pointers are `'static`.
     unsafe {
-        if (api.tab_add)(api.ctx, page_id, c"Options".as_ptr(), &raw mut tab_options) != VISE_OK
+        if (api.tab_add)(
+            api.ctx,
+            page_id,
+            strings.tab_options.as_ptr(),
+            &raw mut tab_options,
+        ) != VISE_OK
             || tab_options == 0
         {
             return None;
@@ -507,7 +618,7 @@ fn build_options_tab(
         if (api.section_add)(
             api.ctx,
             tab_options,
-            c"Settings".as_ptr(),
+            strings.section_settings.as_ptr(),
             &raw mut sec_opts,
         ) != VISE_OK
             || sec_opts == 0
@@ -518,8 +629,8 @@ fn build_options_tab(
             api,
             sec_opts,
             &make_bool_desc(
-                c"Unlock Upper FOV Cap",
-                c"Extend all FOV sliders from 120 degrees up to 150 degrees. Extreme values may clip character geometry.",
+                strings.unlock_fov_cap_label,
+                strings.unlock_fov_cap_help,
                 i32::from(snap.unlock_fov_cap),
                 0,
             ),
@@ -528,31 +639,62 @@ fn build_options_tab(
             api,
             sec_opts,
             &make_bool_desc(
-                c"Update Alerts",
-                c"Check GitHub once per session and show an unobtrusive in-game toast when a newer NativeFirstPerson release is available.",
+                strings.update_alerts_label,
+                strings.update_alerts_help,
                 i32::from(snap.check_updates),
                 1,
             ),
         )?;
-        Some((unlock_cap_id, update_alerts_id))
+        if (api.section_add)(
+            api.ctx,
+            tab_options,
+            strings.section_language.as_ptr(),
+            &raw mut sec_lang,
+        ) != VISE_OK
+            || sec_lang == 0
+        {
+            return None;
+        }
+        let language_id = add_row(
+            api,
+            sec_lang,
+            &make_list_desc(
+                strings.language_label,
+                strings.language_help,
+                lang_options,
+                lang_to_list_index(snap.language),
+                0,
+            ),
+        )?;
+        Some((unlock_cap_id, update_alerts_id, language_id))
     }
 }
 
-fn build_page(api: SettingsPagesApi, snap: NativeConfigSnapshot) -> Option<NativePageHandles> {
+fn build_page(
+    api: SettingsPagesApi,
+    snap: NativeConfigSnapshot,
+    lang: Lang,
+) -> Option<NativePageHandles> {
+    let strings = settings_lang::table(lang);
+    let lang_options = settings_lang::language_option_ptrs(lang);
     let max_fov = snap.max_fov();
     let mut page_id = 0u32;
     // SAFETY: `api` was validated from `vise_core_get_gameui_api` and labels are static CStrs.
     unsafe {
-        if (api.page_create)(api.ctx, c"Native First Person".as_ptr(), &raw mut page_id) != VISE_OK
+        if (api.page_create)(
+            api.ctx,
+            settings_lang::PAGE_TITLE.as_ptr(),
+            &raw mut page_id,
+        ) != VISE_OK
             || page_id == 0
         {
             return None;
         }
     }
-    let built = build_camera_tab(&api, page_id, snap, max_fov).and_then(
+    let built = build_camera_tab(&api, page_id, snap, max_fov, strings).and_then(
         |(foot, vehicle, third_person, third_person_vehicle)| {
-            build_options_tab(&api, page_id, snap).map(|(unlock_cap_id, update_alerts_id)| {
-                NativePageHandles {
+            build_options_tab(&api, page_id, snap, strings, lang_options).map(
+                |(unlock_cap_id, update_alerts_id, language_id)| NativePageHandles {
                     api,
                     page_id,
                     foot,
@@ -561,9 +703,10 @@ fn build_page(api: SettingsPagesApi, snap: NativeConfigSnapshot) -> Option<Nativ
                     third_person_vehicle,
                     unlock_cap_id,
                     update_alerts_id,
+                    language_id,
                     synced_max_fov: max_fov,
-                }
-            })
+                },
+            )
         },
     );
     if built.is_none() {
@@ -606,6 +749,7 @@ fn sync_handles_from_snapshot(h: &mut NativePageHandles, snap: NativeConfigSnaps
         }
         let _ = (h.api.row_set_int)(h.api.ctx, h.unlock_cap_id, i32::from(snap.unlock_fov_cap));
         let _ = (h.api.row_set_int)(h.api.ctx, h.update_alerts_id, i32::from(snap.check_updates));
+        let _ = (h.api.row_set_int)(h.api.ctx, h.language_id, lang_to_list_index(snap.language));
     }
 }
 
@@ -703,6 +847,14 @@ fn poll_rows_and_apply(h: &mut NativePageHandles) {
         }
     }
 
+    if let Some((lang_v, true)) = poll_row(&h.api, h.language_id) {
+        let next_lang = list_index_to_lang(lang_v);
+        if next_lang != snap.language {
+            snap.language = next_lang;
+            fov_sync::set_language_live(next_lang);
+        }
+    }
+
     let max_fov = snap.max_fov();
     let (next_foot, d0) = poll_fov_pair(&h.api, h.foot, snap.foot_slot, max_fov);
     let (next_veh, d1) = poll_fov_pair(&h.api, h.vehicle, snap.vehicle_slot, max_fov);
@@ -718,22 +870,45 @@ fn poll_rows_and_apply(h: &mut NativePageHandles) {
     }
 }
 
+fn destroy_existing_page(guard: &mut ControllerState) -> Option<SettingsPagesApi> {
+    guard.built_lang = None;
+    guard.opened_at = None;
+    guard.seen_open = false;
+    NATIVE_ACTIVE.store(false, Ordering::Release);
+    let old = guard.handles.take()?;
+    // SAFETY: `old.api` and `old.page_id` belong to our live native settings page.
+    unsafe {
+        let _ = (old.api.page_destroy)(old.api.ctx, old.page_id);
+    }
+    Some(old.api)
+}
+
+fn ensure_page_for_lang(
+    guard: &mut ControllerState,
+    snap: NativeConfigSnapshot,
+    target_lang: Lang,
+    resolve_api: impl FnOnce() -> Option<SettingsPagesApi>,
+) -> Option<&mut NativePageHandles> {
+    let api = match plan_page_action(guard.handles.is_some(), guard.built_lang, target_lang) {
+        PageAction::Reuse => return guard.handles.as_mut(),
+        PageAction::Rebuild => destroy_existing_page(guard).or_else(resolve_api)?,
+        PageAction::BuildFresh => resolve_api()?,
+    };
+    let handles = build_page(api, snap, target_lang)?;
+    guard.handles = Some(handles);
+    guard.built_lang = Some(target_lang);
+    guard.handles.as_mut()
+}
+
 /// Attempts to open the native VISE Settings Page for `NativeFirstPerson`.
 /// Returns `true` when the native page open request succeeded (caller should NOT open the
 /// fallback overlay page), or `false` to fall back cleanly on older VISE runtimes.
 pub(crate) fn try_open_from_live_config() -> bool {
     let mut guard = CONTROLLER.lock().unwrap_or_else(PoisonError::into_inner);
     let snap = NativeConfigSnapshot::from_live();
-    if guard.handles.is_none() {
-        let Some(api) = SettingsPagesApi::resolve() else {
-            return false;
-        };
-        let Some(handles) = build_page(api, snap) else {
-            return false;
-        };
-        guard.handles = Some(handles);
-    }
-    let Some(h) = guard.handles.as_mut() else {
+    let Some(h) =
+        ensure_page_for_lang(&mut guard, snap, lang::current(), SettingsPagesApi::resolve)
+    else {
         return false;
     };
     sync_handles_from_snapshot(h, snap);
@@ -749,6 +924,7 @@ pub(crate) fn try_open_from_live_config() -> bool {
         h.third_person_vehicle.slider_id,
         h.unlock_cap_id,
         h.update_alerts_id,
+        h.language_id,
     ] {
         let _ = poll_row(&h.api, row_id);
     }
@@ -817,16 +993,8 @@ pub(crate) fn on_tick_resumed() {
 
 /// Destroys the registered native Settings page on plugin shutdown / hot-reload.
 pub(crate) fn shutdown() {
-    NATIVE_ACTIVE.store(false, Ordering::Release);
     let mut guard = CONTROLLER.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.opened_at = None;
-    guard.seen_open = false;
-    if let Some(h) = guard.handles.take() {
-        // SAFETY: `h.api` and `h.page_id` belong to our live native settings page.
-        unsafe {
-            let _ = (h.api.page_destroy)(h.api.ctx, h.page_id);
-        }
-    }
+    let _ = destroy_existing_page(&mut guard);
 }
 
 #[cfg(test)]
@@ -904,5 +1072,57 @@ mod tests {
             reconcile_fov_pair(105, 0, true, i32::from(DEFAULT_ON_FOOT), true, FOV_MAX),
             (0, None)
         );
+    }
+
+    #[test]
+    fn language_list_round_trips_auto_and_every_language() {
+        let all = [
+            None,
+            Some(Lang::En),
+            Some(Lang::Fr),
+            Some(Lang::De),
+            Some(Lang::It),
+            Some(Lang::Es),
+            Some(Lang::Pt),
+            Some(Lang::Pl),
+            Some(Lang::Ru),
+            Some(Lang::Ko),
+            Some(Lang::Ja),
+            Some(Lang::Zh),
+            Some(Lang::ZhTw),
+            Some(Lang::Tr),
+        ];
+        assert_eq!(
+            all.len(),
+            settings_lang::table(Lang::En).language_options.len()
+        );
+        for (expected_idx, lang) in all.iter().enumerate() {
+            let idx = lang_to_list_index(*lang);
+            assert_eq!(idx, expected_idx as i32);
+            assert_eq!(list_index_to_lang(idx), *lang);
+        }
+        assert_eq!(list_index_to_lang(-1), None);
+        assert_eq!(list_index_to_lang(99), None);
+    }
+
+    #[test]
+    fn page_action_plans_build_reuse_and_rebuild_on_language_change() {
+        assert_eq!(
+            plan_page_action(false, None, Lang::En),
+            PageAction::BuildFresh
+        );
+        assert_eq!(
+            plan_page_action(false, Some(Lang::En), Lang::En),
+            PageAction::BuildFresh
+        );
+        assert_eq!(
+            plan_page_action(true, Some(Lang::En), Lang::En),
+            PageAction::Reuse
+        );
+        assert_eq!(
+            plan_page_action(true, Some(Lang::En), Lang::Zh),
+            PageAction::Rebuild
+        );
+        assert_eq!(plan_page_action(true, None, Lang::En), PageAction::Rebuild);
     }
 }

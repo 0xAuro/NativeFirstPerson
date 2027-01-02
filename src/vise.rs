@@ -83,7 +83,12 @@ pub(crate) static KEY_POLLER: Mutex<KeyboardPoller> = Mutex::new(KeyboardPoller:
 pub(crate) static MOUSE_TRACKER: Mutex<MouseTracker> = Mutex::new(MouseTracker::new());
 static CACHED_HOST: AtomicUsize = AtomicUsize::new(0);
 static CACHED_INVOKE_NATIVE: AtomicUsize = AtomicUsize::new(0);
+static LAST_LANG_POLL_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_RAW_LANG_ID: AtomicU32 = AtomicU32::new(0);
 static PAUSE_ENTRY_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+const LANG_POLL_INTERVAL_MS: u64 = 10_000;
+const LANG_RETRY_INTERVAL_MS: u64 = 1_000;
 
 static TOAST_STATE: Mutex<Option<ToastActiveState>> = Mutex::new(None);
 static VISE_TOAST_STATE: Mutex<Option<ToastActiveState>> = Mutex::new(None);
@@ -672,6 +677,65 @@ fn maybe_show_update_hint(dt: f64) {
     }
 }
 
+fn poll_game_language(now_ms: u64) {
+    let interval = if crate::lang::detected().is_some() {
+        LANG_POLL_INTERVAL_MS
+    } else {
+        LANG_RETRY_INTERVAL_MS
+    };
+    let last = LAST_LANG_POLL_MS.load(Ordering::Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < interval {
+        return;
+    }
+    LAST_LANG_POLL_MS.store(now_ms, Ordering::Relaxed);
+    let host_addr = CACHED_HOST.load(Ordering::Acquire);
+    let invoke_addr = CACHED_INVOKE_NATIVE.load(Ordering::Acquire);
+    if host_addr == 0 || invoke_addr == 0 {
+        return;
+    }
+    let host = host_addr as *const ViseHostHeader;
+    // SAFETY: `invoke_addr` was stored directly from a valid `ViseInvokeNativeFn` in `vise_plugin_init`.
+    let invoke = unsafe { std::mem::transmute::<usize, ViseInvokeNativeFn>(invoke_addr) };
+    let mut call = ViseNativeCtx {
+        size: size_of::<ViseNativeCtx>() as u32,
+        arg_count: 0,
+        return_count: 1,
+        flags: 0,
+        args: [0; 32],
+        returns: [0; 4],
+    };
+    // SAFETY: `host` and `invoke` belong to the active VISE session on the script tick thread.
+    let status = unsafe {
+        invoke(
+            (*host).ctx,
+            crate::lang::GET_CURRENT_LANGUAGE_HASH,
+            &raw mut call,
+        )
+    };
+    if status != VISE_OK || call.return_count < 1 {
+        return;
+    }
+    let raw = call.returns[0] as u32;
+    let prev_raw = LAST_RAW_LANG_ID.swap(raw, Ordering::Relaxed);
+    if let Some(detected) = crate::lang::from_native_id(raw) {
+        let prev_lang = crate::lang::detected();
+        crate::lang::set_detected(detected);
+        if prev_lang != Some(detected) {
+            emit_log(
+                Some(host_addr),
+                VISE_LOG_INFO,
+                &format!("NativeFirstPerson: game language is {}", detected.code()),
+            );
+        }
+    } else if prev_raw != raw {
+        emit_log(
+            Some(host_addr),
+            VISE_LOG_WARN,
+            &format!("NativeFirstPerson: unrecognized game language id {raw:#x}"),
+        );
+    }
+}
+
 fn update_vehicle_state() {
     let host_addr = CACHED_HOST.load(Ordering::Acquire);
     let invoke_addr = CACHED_INVOKE_NATIVE.load(Ordering::Acquire);
@@ -758,6 +822,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     feature_alert::flush_pending_seen();
     sync_pause_entry_registration();
     maybe_show_update_hint(dt);
+    poll_game_language(now_ms);
 
     if crate::INSTALLED.load(Ordering::Acquire) {
         if fov_sync::fov_varies_by_vehicle() {
@@ -1087,6 +1152,8 @@ pub unsafe extern "C" fn vise_plugin_shutdown(host: *const ViseHostHeader) {
     // 3. Flush and stop background threads and shared handles.
     CACHED_HOST.store(0, Ordering::Release);
     CACHED_INVOKE_NATIVE.store(0, Ordering::Release);
+    LAST_LANG_POLL_MS.store(0, Ordering::Release);
+    LAST_RAW_LANG_ID.store(0, Ordering::Release);
     PAUSE_ENTRY_REGISTERED.store(false, Ordering::Release);
     PAUSE_ENTRY_UNSUPPORTED.store(false, Ordering::Release);
     INPUT_DEVICE_INIT.store(false, Ordering::Release);

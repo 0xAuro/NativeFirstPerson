@@ -7,6 +7,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::lang::{self, Lang};
 use crate::log;
 
 /// Title storage id (persistent local storage folder name).
@@ -377,6 +378,13 @@ pub fn set_check_updates_live(enabled: bool) {
     schedule_ini_flush();
 }
 
+/// Updates pinned `language` (`None` = `auto`) in memory immediately and schedules a debounced INI write.
+pub fn set_language_live(pinned: Option<Lang>) {
+    lang::set_pinned(pinned);
+    CONFIG_GEN.fetch_add(1, Ordering::Release);
+    schedule_ini_flush();
+}
+
 /// Updates `unlock_fov_cap` in memory and persists it to `NativeFirstPerson.ini`.
 /// Disabling the toggle clamps any stored FOV slots above `FOV_MAX` back to `FOV_MAX`.
 #[cfg(test)]
@@ -397,7 +405,7 @@ fn ini_header() -> &'static str {
 #[expect(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
-    reason = "formats all eight canonical NativeFirstPerson.ini keys directly"
+    reason = "formats all nine canonical NativeFirstPerson.ini keys directly"
 )]
 fn format_canonical_ini(
     foot: u8,
@@ -408,6 +416,7 @@ fn format_canonical_ini(
     check_updates: bool,
     warn_outdated_vise: bool,
     pause_menu: bool,
+    language: Option<Lang>,
 ) -> String {
     let f = format_slot(foot);
     let v = format_slot(vehicle);
@@ -417,6 +426,7 @@ fn format_canonical_ini(
     let check = if check_updates { "true" } else { "false" };
     let warn_vise = if warn_outdated_vise { "true" } else { "false" };
     let pm = if pause_menu { "true" } else { "false" };
+    let lang_val = language.map_or("auto", Lang::code);
     format!(
         "{}fov_on_foot = {f}\n\
          fov_in_vehicle = {v}\n\
@@ -431,7 +441,9 @@ fn format_canonical_ini(
          ; Show an in-game warning on startup if the installed VISE version is below this release's minimum.\n\
          warn_outdated_vise = {warn_vise}\n\n\
          ; Show the \"Native First Person\" settings page inside the in-game Pause Menu (true/false).\n\
-         pause_menu = {pm}\n",
+         pause_menu = {pm}\n\n\
+         ; Language for the in-game VISE Settings page (auto = follow game language, or en, fr, de, it, es, pt, pl, ru, ko, ja, zh, zh-tw, tr).\n\
+         language = {lang_val}\n",
         ini_header()
     )
 }
@@ -513,6 +525,11 @@ warn_outdated_vise = true",
         "pause_menu",
         "; Show the \"Native First Person\" settings page inside the in-game Pause Menu (true/false).\n\
 pause_menu = true",
+    ),
+    (
+        "language",
+        "; Language for the in-game VISE Settings page (auto = follow game language, or en, fr, de, it, es, pt, pl, ru, ko, ja, zh, zh-tw, tr).\n\
+language = auto",
     ),
 ];
 
@@ -798,7 +815,7 @@ fn rewrite_ini_line_value(raw_line: &str, new_val: &str) -> String {
 #[expect(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
-    reason = "rewrites all eight NativeFirstPerson.ini keys in-place"
+    reason = "rewrites all nine NativeFirstPerson.ini keys in-place"
 )]
 fn update_existing_ini_text(
     existing: &str,
@@ -810,6 +827,7 @@ fn update_existing_ini_text(
     check_updates: bool,
     warn_outdated_vise: bool,
     pause_menu: bool,
+    language: Option<Lang>,
 ) -> String {
     let synced =
         sync_ini_keys(existing, DEPRECATED_KEYS).map_or_else(|| existing.to_string(), |s| s.text);
@@ -825,6 +843,7 @@ fn update_existing_ini_text(
     let check = if check_updates { "true" } else { "false" };
     let warn_vise = if warn_outdated_vise { "true" } else { "false" };
     let pm = if pause_menu { "true" } else { "false" };
+    let lang_val = language.map_or("auto", Lang::code);
 
     let mut out_lines: Vec<String> = Vec::new();
     for raw in body.lines() {
@@ -838,6 +857,7 @@ fn update_existing_ini_text(
             "check_updates" => Some(check),
             "warn_outdated_vise" => Some(warn_vise),
             "pause_menu" => Some(pm),
+            "language" => Some(lang_val),
             _ => None,
         });
         if let Some(val) = replacement {
@@ -861,6 +881,7 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8, third_person: u8, third_person_
     let check = CHECK_UPDATES.load(Ordering::Relaxed);
     let warn_vise = WARN_OUTDATED_VISE.load(Ordering::Relaxed);
     let pm = PAUSE_MENU.load(Ordering::Relaxed);
+    let pinned_lang = lang::pinned();
 
     let body = match crate::read_bounded_utf8(path, MAX_INI_BYTES) {
         Some(existing) if !existing.trim().is_empty() => update_existing_ini_text(
@@ -873,6 +894,7 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8, third_person: u8, third_person_
             check,
             warn_vise,
             pm,
+            pinned_lang,
         ),
         _ => format_canonical_ini(
             foot,
@@ -883,16 +905,18 @@ fn write_ini(path: &Path, foot: u8, vehicle: u8, third_person: u8, third_person_
             check,
             warn_vise,
             pm,
+            pinned_lang,
         ),
     };
     let _ = write_text_file_atomic(path, &body);
 }
 
-fn parse_ini_flags(body: &str) -> (bool, bool, bool, bool) {
+fn parse_ini_flags(body: &str) -> (bool, bool, bool, bool, Option<Lang>) {
     let mut unlock_fov_cap = false;
     let mut check_updates = true;
     let mut warn_outdated_vise = true;
     let mut pause_menu = true;
+    let mut language = None;
 
     for line in body.lines() {
         let Some((key, value)) = entry(line) else {
@@ -919,6 +943,9 @@ fn parse_ini_flags(body: &str) -> (bool, bool, bool, bool) {
                     pause_menu = enabled;
                 }
             }
+            "language" => {
+                language = Lang::parse(value);
+            }
             _ => {}
         }
     }
@@ -927,6 +954,7 @@ fn parse_ini_flags(body: &str) -> (bool, bool, bool, bool) {
         check_updates,
         warn_outdated_vise,
         pause_menu,
+        language,
     )
 }
 
@@ -994,7 +1022,8 @@ fn load_native_ini_checked(path: &Path, expected_gen: Option<u64>) -> bool {
         return false;
     };
     let body = text.trim_start_matches('\u{FEFF}');
-    let (unlock_fov_cap, check_updates, warn_outdated_vise, pause_menu) = parse_ini_flags(body);
+    let (unlock_fov_cap, check_updates, warn_outdated_vise, pause_menu, language) =
+        parse_ini_flags(body);
     let cap = if unlock_fov_cap {
         FOV_MAX_UNLOCKED
     } else {
@@ -1016,6 +1045,7 @@ fn load_native_ini_checked(path: &Path, expected_gen: Option<u64>) -> bool {
     CHECK_UPDATES.store(check_updates, Ordering::Relaxed);
     WARN_OUTDATED_VISE.store(warn_outdated_vise, Ordering::Relaxed);
     PAUSE_MENU.store(pause_menu, Ordering::Relaxed);
+    lang::set_pinned(language);
 
     if invalid {
         log::line("NativeFirstPerson: invalid FOV in ini reset to default");
@@ -1248,7 +1278,14 @@ fn reload_settings_if_changed(force: bool, apply_mirror: bool) {
     }
 }
 
+fn read_vise_menu_language(ini_path: &Path) -> Option<Lang> {
+    let settings_path = ini_path.parent()?.join("vise-menu-settings.json");
+    let json = crate::read_bounded_utf8(&settings_path, MAX_INI_BYTES)?;
+    lang::parse_vise_menu_language(&json)
+}
+
 pub fn init(native_ini: PathBuf) {
+    lang::set_host_fallback(read_vise_menu_language(&native_ini));
     let created_native = !native_ini.exists();
     if created_native {
         let initial = format_canonical_ini(
@@ -1260,6 +1297,7 @@ pub fn init(native_ini: PathBuf) {
             true,
             true,
             true,
+            None,
         );
         let _ = write_text_file_atomic(&native_ini, &initial);
     } else if let Some(existing) = crate::read_bounded_utf8(&native_ini, MAX_INI_BYTES) {
@@ -1500,7 +1538,8 @@ mod tests {
                 "fov_third_person",
                 "fov_third_person_vehicle",
                 "unlock_fov_cap",
-                "warn_outdated_vise"
+                "warn_outdated_vise",
+                "language"
             ]
         );
         let pos_foot = updated.find("fov_on_foot = 105").unwrap();
@@ -1511,6 +1550,7 @@ mod tests {
         let pos_chk = updated.find("check_updates = false").unwrap();
         let pos_warn = updated.find("warn_outdated_vise = true").unwrap();
         let pos_pm = updated.find("pause_menu = false").unwrap();
+        let pos_lang = updated.find("language = auto").unwrap();
         assert!(updated.starts_with("; custom comment\nfov_on_foot = 105\n"));
         assert!(
             pos_foot < pos_veh
@@ -1520,6 +1560,7 @@ mod tests {
                 && pos_unlock < pos_chk
                 && pos_chk < pos_warn
                 && pos_warn < pos_pm
+                && pos_pm < pos_lang
         );
         assert!(!updated.contains("\n\n\n"));
         assert!(append_missing_keys(&updated).is_none());
@@ -1527,7 +1568,7 @@ mod tests {
 
     #[test]
     fn append_missing_keys_handles_bom_case_insensitivity_crlf_and_trailing_blank_lines() {
-        let old = "\u{FEFF}FOV_On_Foot = 100\r\nFov_In_Vehicle = 95\r\nFov_Third_Person = default\r\nFov_Third_Person_Vehicle = default\r\nUnlock_Fov_Cap = false\r\nCheck_Updates = false\r\nWarn_Outdated_Vise = false\r\n\r\n\r\n";
+        let old = "\u{FEFF}FOV_On_Foot = 100\r\nFov_In_Vehicle = 95\r\nFov_Third_Person = default\r\nFov_Third_Person_Vehicle = default\r\nUnlock_Fov_Cap = false\r\nCheck_Updates = false\r\nWarn_Outdated_Vise = false\r\nLanguage = auto\r\n\r\n\r\n";
         let (updated, added) =
             append_missing_keys(old).expect("only pause_menu should be appended");
         assert_eq!(added, vec!["pause_menu"]);
@@ -1542,7 +1583,7 @@ mod tests {
 
     #[test]
     fn sync_ini_keys_prunes_explicitly_deprecated_keys_and_preserves_custom_lines() {
-        let old = "; Header comment\nfov_on_foot = 90\nfov_in_vehicle = 95\nfov_third_person = default\nfov_third_person_vehicle = default\nunlock_fov_cap = false\ncheck_updates = true\nwarn_outdated_vise = true\npause_menu = true\n\n; --- Legacy ---\n; Retired option comment\nlegacy_option = true\n\n; Keep my note\ncustom_note = keep\n";
+        let old = "; Header comment\nfov_on_foot = 90\nfov_in_vehicle = 95\nfov_third_person = default\nfov_third_person_vehicle = default\nunlock_fov_cap = false\ncheck_updates = true\nwarn_outdated_vise = true\npause_menu = true\nlanguage = auto\n\n; --- Legacy ---\n; Retired option comment\nlegacy_option = true\n\n; Keep my note\ncustom_note = keep\n";
         let synced =
             sync_ini_keys(old, &["legacy_option"]).expect("deprecated key should be pruned");
         assert!(synced.added.is_empty());
@@ -1570,6 +1611,7 @@ mod tests {
             true,
             true,
             true,
+            None,
         );
         assert_eq!(generated.trim_end(), example.trim_end());
     }
@@ -1647,7 +1689,8 @@ mod tests {
                    unlock_fov_cap = false\n\
                    check_updates = true\n\
                    warn_outdated_vise = true\n\
-                   pause_menu = true\n";
+                   pause_menu = true\n\
+                   language = auto\n";
         let synced = sync_ini_keys(old, DEPRECATED_KEYS).expect("fov_on_foot should be inserted");
         assert_eq!(synced.added, vec!["fov_on_foot"]);
         let pos_hdr = synced.text.find("; --- Camera ---").unwrap();
@@ -1741,8 +1784,31 @@ mod tests {
             }
         }
         assert!(
-            key_count >= 8,
-            "expected at least 8 keys in NativeFirstPerson.ini.example, found {key_count}"
+            key_count >= 9,
+            "expected at least 9 keys in NativeFirstPerson.ini.example, found {key_count}"
         );
+    }
+
+    #[test]
+    fn language_key_round_trips_and_hot_reloads() {
+        let _g = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = temp_dir("language_roundtrip");
+        let ini = dir.join("NativeFirstPerson.ini");
+        std::fs::write(&ini, "fov_on_foot = 90\nlanguage = zh-tw\n").unwrap();
+        assert!(load_native_ini(&ini));
+        assert_eq!(lang::pinned(), Some(Lang::ZhTw));
+
+        lang::set_pinned(Some(Lang::Ja));
+        write_ini(&ini, 90, 90, 0, 0);
+        let rewritten = std::fs::read_to_string(&ini).unwrap();
+        assert!(rewritten.contains("language = ja"));
+
+        std::fs::write(&ini, "fov_on_foot = 90\nlanguage = auto\n").unwrap();
+        assert!(load_native_ini(&ini));
+        assert_eq!(lang::pinned(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
