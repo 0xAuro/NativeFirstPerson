@@ -92,7 +92,7 @@ All options live in 2 Pause Menu tabs under Pause Menu, VISE Plugins, Native Fir
 | Tab | Options | INI keys |
 | :--- | :--- | :--- |
 | Camera | Custom On-Foot FOV, On-Foot FOV, Custom In-Vehicle FOV, In-Vehicle FOV, Custom Third-Person FOV, Third-Person FOV, Custom Vehicle Third-Person FOV, Vehicle Third-Person FOV | `fov_on_foot`, `fov_in_vehicle`, `fov_third_person`, `fov_third_person_vehicle` |
-| Options | Unlock Upper FOV Cap (70 to 150 degrees), Update Alerts | `unlock_fov_cap`, `check_updates` |
+| Options | Unlock Upper FOV Cap (70 to 150 degrees), Update Alerts, Language | `unlock_fov_cap`, `check_updates`, `language` |
 
 > [!NOTE]
 > Manual edits to `NativeFirstPerson.ini` hot-reload while the game runs, including `warn_outdated_vise` and `pause_menu` to toggle the outdated VISE notice or Pause Menu entry. Every key is listed in [NativeFirstPerson.ini.example](NativeFirstPerson.ini.example). Logs write to `NativeFirstPerson.log` next to the plugin.

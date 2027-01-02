@@ -18,3 +18,6 @@ warn_outdated_vise = true
 
 ; Show the "Native First Person" settings page inside the in-game Pause Menu (true/false).
 pause_menu = true
+
+; Language for the in-game VISE Settings page (auto = follow game language, or en, fr, de, it, es, pt, pl, ru, ko, ja, zh, zh-tw, tr).
+language = auto
